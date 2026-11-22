@@ -1,6 +1,6 @@
 local SCRIPT_INFO = {
     NAME = "Reframe",
-    VERSION = "1.1.1",
+    VERSION = "1.1.2",
     MIN_RESOLVE = "20.0",
 }
 

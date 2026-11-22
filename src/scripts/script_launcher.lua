@@ -1,6 +1,6 @@
 local SCRIPT_INFO = {
     NAME = "Script Launcher",
-    VERSION = "1.0.4",
+    VERSION = "1.1.0",
     MIN_RESOLVE = "20.0",
 }
 -- SPDX-License-Identifier: GPL-3.0-only
