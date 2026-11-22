@@ -15,6 +15,13 @@
 
 local Timeline = {}
 
+-- Module dependency - injected by the ResolveKit facade.
+Timeline._resolveAtLeast = nil  -- (resolve|nil, "major.minor") -> boolean
+
+function Timeline._injectDependencies(resolveAtLeast)
+    Timeline._resolveAtLeast = resolveAtLeast
+end
+
 -- ============================================================================
 -- TIMELINE FUNCTIONS
 -- ============================================================================
@@ -833,21 +840,31 @@ local function isFrameRateKey(key)
     return string.find(key, "FrameRate") ~= nil
 end
 
+-- First Resolve version whose useCustomSettings flip keeps the inherited
+-- project settings by itself
+local FLIP_KEEPS_SETTINGS_FROM = "21.2"
+
 -- Enable custom settings on a timeline, preserving inherited project settings.
--- A raw useCustomSettings flip resets color preferences (color science, color
+-- Does not require the timeline to be current.
+--
+-- Resolve 21.2+: the useCustomSettings flip keeps the inherited settings, so
+-- the flip is the whole job.
+--
+-- Below 21.2 a raw flip resets color preferences (color science, color
 -- spaces, ...) on timelines that had "Use Project Settings" ticked. While that
 -- flag is "0" the timeline's effective settings ARE the project's, so this
 -- snapshots project:GetSetting() before the flip and re-applies the values
 -- afterwards. The timeline's own settings dict defines WHICH keys to restore
 -- (the project dict has project-only keys a timeline won't accept); the
 -- project dict supplies the values, falling back to the timeline dict for
--- timeline-only keys. Does not require the timeline to be current.
+-- timeline-only keys.
 -- Parameters:
 --   project: Project object (source of inherited values)
 --   timeline: Timeline object to enable custom settings on
 -- Returns: stats {wasInherited, preservedCount, skippedCount, failedKeys}, error
 --   wasInherited false means the timeline already used custom settings and
---   nothing was written; skippedCount counts API-limitation skips only
+--   nothing was written; preservedCount counts settings this function wrote
+--   back, so it is 0 on 21.2+; skippedCount counts API-limitation skips only
 function Timeline.enableCustomTimelineSettings(project, timeline)
     if not project or not timeline then
         return nil, "Invalid project or timeline"
@@ -861,6 +878,17 @@ function Timeline.enableCustomTimelineSettings(project, timeline)
         return stats, nil
     end
     stats.wasInherited = true
+
+    if Timeline._resolveAtLeast and Timeline._resolveAtLeast(nil, FLIP_KEEPS_SETTINGS_FROM) then
+        if not timeline:SetSetting("useCustomSettings", "1") then
+            return nil, "Could not enable custom settings"
+        end
+        return stats, nil
+    end
+
+    -- PHASE-OUT: once MIN_RESOLVE reaches 21.2, delete everything from here to
+    -- the end of the function (the flip above is then the whole job), together
+    -- with OUTPUT_COLOR_KEYS, RESTORE_SKIP_KEYS and isFrameRateKey.
 
     -- Snapshot BEFORE the flip, while values are still project-inherited
     local timelineDict = timeline:GetSetting() or {}

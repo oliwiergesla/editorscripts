@@ -191,6 +191,43 @@ function Core.checkResolveVersion(resolve, minVersion)
         " or newer (detected " .. v.major .. "." .. v.minor .. "." .. v.patch .. ")."
 end
 
+-- Session-memoized answers of Core.resolveAtLeast, keyed by version string
+local resolveAtLeastCache = {}
+
+-- True when the running Resolve is at least minVersion ("21.2", "21.1.1").
+-- For gating a behaviour change that no method probe can detect; an optional
+-- API method is still detected with type(obj.Method) == "function".
+-- Parameters:
+--   resolve: Resolve object, or nil to look the connection up
+--   minVersion: "major.minor" or "major.minor.patch" string
+-- Returns: boolean. False when the version cannot be read (not memoized) or
+--   minVersion is malformed, so a caller stays on its old path.
+function Core.resolveAtLeast(resolve, minVersion)
+    local key = tostring(minVersion or "")
+    local cached = resolveAtLeastCache[key]
+    if cached ~= nil then
+        return cached
+    end
+
+    -- checkResolveVersion swaps a malformed pin for DEFAULT_MIN_RESOLVE,
+    -- which would answer true here
+    if not key:match("^%d+") then
+        return false
+    end
+
+    if not resolve then
+        local ok, found = pcall(Core.getResolve)
+        resolve = ok and found or nil
+    end
+    if not resolve or not Core.getResolveVersion(resolve) then
+        return false
+    end
+
+    cached = (Core.checkResolveVersion(resolve, key) == true)
+    resolveAtLeastCache[key] = cached
+    return cached
+end
+
 -- True when err came from checkResolveVersion. Lets the facade title the
 -- error dialog "Please Update Resolve" for version-gate failures without
 -- extra plumbing through the value,err convention.

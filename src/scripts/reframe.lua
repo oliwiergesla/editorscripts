@@ -386,9 +386,14 @@ local function processTimeline(project, timelineInfo, newName, targetResolution,
             (settingsErr and (" (" .. settingsErr .. ")") or ""))
     else
         if settingsStats.wasInherited then
-            local note = "  Preserved " .. settingsStats.preservedCount .. " inherited project setting(s)"
-            if settingsStats.skippedCount > 0 then
-                note = note .. " (" .. settingsStats.skippedCount .. " skipped, API limitation)"
+            -- Resolve 21.2+ keeps the inherited settings itself, so nothing
+            -- is written back there and the count stays 0
+            local note = "  Switched to custom settings (project settings kept)"
+            if settingsStats.preservedCount > 0 then
+                note = "  Preserved " .. settingsStats.preservedCount .. " inherited project setting(s)"
+                if settingsStats.skippedCount > 0 then
+                    note = note .. " (" .. settingsStats.skippedCount .. " skipped, API limitation)"
+                end
             end
             print(note)
         end

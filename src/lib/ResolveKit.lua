@@ -54,6 +54,9 @@ end
 -- images on disk (stylesheets cannot load them from memory)
 UI._injectDependencies(resolveTheme, FileSystem.writeEmbeddedFile)
 
+-- Timeline module needs the Resolve version check for its behaviour gates
+Timeline._injectDependencies(Core.resolveAtLeast)
+
 -- ============================================================================
 -- CREATE FACADE
 -- ============================================================================
@@ -67,6 +70,7 @@ local ResolveKit = {}
 -- Resolve Connection & Initialization
 ResolveKit.initialize = Core.initialize
 ResolveKit.getResolveVersion = Core.getResolveVersion
+ResolveKit.resolveAtLeast = Core.resolveAtLeast
 
 -- Wraps Core.initializeWithUI to surface failures on screen: console output
 -- is invisible when a script is launched from the Scripts menu, so a failed
