@@ -595,6 +595,56 @@ local function getStyles()
         ]]),
 
         STATUS_ICON = STATUS_ICON_STYLE,
+
+        -- ui:Tree as a table or list: set tree.AlternatingRowColors = true
+        -- for the striped rows
+        TREE = fmt([[
+            QTreeWidget {
+                background-color: {btn2Bg};
+                alternate-background-color: {btn3Bg};
+                border: 1px solid {btn2Border};
+                border-radius: 4px;
+                color: {textBody};
+                outline: none;
+            }
+            QTreeWidget::item { padding: 3px 6px; }
+            QTreeWidget::item:selected { background-color: {btnHoverBg}; color: {textBright}; }
+            QHeaderView::section {
+                background-color: {btn3Bg};
+                border: none;
+                border-bottom: 1px solid {btn2Border};
+                padding: 4px 6px;
+                color: {textSubtle};
+            }
+        ]]),
+
+        -- Navigation buttons of a sidebar dialog (createSidebarLayout): the
+        -- page on screen, and the others
+        NAV_ACTIVE = fmt([[
+            QPushButton {
+                background-color: {btnBg};
+                border: 1px solid {btnBorder};
+                border-radius: 4px;
+                padding: 0px 10px;
+                color: {textPrimary};
+                text-align: left;
+            }
+        ]]),
+
+        NAV_INACTIVE = fmt([[
+            QPushButton {
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                padding: 0px 10px;
+                color: {textDim};
+                text-align: left;
+            }
+            QPushButton:hover {
+                background-color: {btn3HoverBg};
+                color: {textHover};
+            }
+        ]]),
     }
     return resolvedStyles
 end
@@ -1204,6 +1254,195 @@ function UI.toggleDialogSections(win, width, sections)
     -- Converge to the exact height (prediction can be off by inter-element
     -- spacing at most); also re-applies the fixed-size lock
     return UI.fitDialogHeight(win, width)
+end
+
+-- ============================================================================
+-- SIDEBAR LAYOUT (dialogs with several pages)
+-- ============================================================================
+-- A column of navigation buttons on the left, a divider, and one page visible
+-- at a time. The window is refitted to the page on every switch.
+--
+--   local pages = {
+--       { id = "PageHours", nav = "Hours", content = { ...elements, top to bottom... } },
+--       { id = "PageSettings", nav = "Settings", content = { ... } },
+--   }
+--   local win = dispatcher:AddWindow({...}, ui:VGroup{
+--       ID = 'DialogContent', MinimumSize = {W, 0}, MaximumSize = {W, 16777215}, Spacing = 0,
+--       utils.createSidebarLayout(ui, { pages = pages }),
+--       ui:VGap(0, 1),
+--       utils.createFooter(ui, {...}),
+--   })
+--   utils.applyDialogPlatformAttributes(win)
+--   local sidebar = utils.wireSidebarPages(win, W, pages, { initial = 1, onShow = function(index, page) end })
+--   utils.fitDialogHeight(win, W)   -- then centerDialogOnScreen and Show as usual
+
+local SIDEBAR = {
+    NAV_WIDTH = 150,
+    NAV_BUTTON_HEIGHT = 26,
+    NAV_PADDING = 16,           -- left of the nav column, and between it and the divider
+    CONTENT_PADDING = 24,       -- between the divider and the page
+    EDGE_PADDING = 28,          -- top, bottom and right edge
+    PREWARM_HEIGHT = 1600,      -- height of the still-hidden window while pages are laid out
+}
+
+local function sidebarNavId(index)
+    return "SidebarNav" .. index
+end
+
+--- Width left for a page in a sidebar dialog of the given width.
+-- @param dialogWidth number Dialog width in px
+-- @param navWidth number|nil Width of the navigation column (default 150)
+-- @return number Page width in px
+function UI.getSidebarContentWidth(dialogWidth, navWidth)
+    return dialogWidth - (SIDEBAR.NAV_PADDING * 2 + (navWidth or SIDEBAR.NAV_WIDTH) + 1
+        + SIDEBAR.CONTENT_PADDING + SIDEBAR.EDGE_PADDING)
+end
+
+--- Builds the body of a dialog with several pages. Use the result as the
+-- first child of the DialogContent root: it is the dialog's MainContent.
+-- Every page starts hidden; wireSidebarPages shows the first one.
+-- @param ui UIManager instance
+-- @param options {
+--     pages: array of { id = <element ID for the page>, nav = <button text>,
+--            content = <array of the page's elements, top to bottom> },
+--     header: element shown above every page (optional),
+--     navWidth: width of the navigation column in px (default 150),
+--   }
+-- @return The MainContent element
+function UI.createSidebarLayout(ui, options)
+    options = options or {}
+    local C, S = getColors(), getStyles()
+    local pages = options.pages or {}
+    local navWidth = options.navWidth or SIDEBAR.NAV_WIDTH
+
+    local navColumn = {
+        ID = "SidebarNav",
+        Weight = 0,
+        Spacing = 2,
+        MinimumSize = {navWidth, 10},
+        MaximumSize = {navWidth, 16777215},
+        ui:VGap(SIDEBAR.EDGE_PADDING - 2),
+    }
+    for index, page in ipairs(pages) do
+        navColumn[#navColumn + 1] = ui:Button{
+            ID = sidebarNavId(index),
+            Text = page.nav,
+            Weight = 0,
+            MinimumSize = {navWidth, SIDEBAR.NAV_BUTTON_HEIGHT},
+            MaximumSize = {navWidth, SIDEBAR.NAV_BUTTON_HEIGHT},
+            Font = ui:Font{ PixelSize = 12 },
+            StyleSheet = S.NAV_INACTIVE,
+        }
+    end
+    navColumn[#navColumn + 1] = ui:VGap(SIDEBAR.EDGE_PADDING - 2)
+    navColumn[#navColumn + 1] = ui:VGap(0, 1)
+
+    local contentColumn = {
+        ID = "SidebarContent",
+        Weight = 1,
+        Spacing = 0,
+        ui:VGap(SIDEBAR.EDGE_PADDING),
+    }
+    if options.header then
+        contentColumn[#contentColumn + 1] = options.header
+    end
+    for _, page in ipairs(pages) do
+        -- One hidden VGroup per page
+        local group = { ID = page.id, Weight = 0, Spacing = 0, Hidden = true }
+        for _, element in ipairs(page.content or {}) do
+            group[#group + 1] = element
+        end
+        contentColumn[#contentColumn + 1] = ui:VGroup(group)
+    end
+    contentColumn[#contentColumn + 1] = ui:VGap(SIDEBAR.EDGE_PADDING)
+    contentColumn[#contentColumn + 1] = ui:VGap(0, 1)
+
+    return ui:HGroup{
+        ID = 'MainContent',
+        Weight = 0,
+        Spacing = 0,
+
+        ui:HGap(SIDEBAR.NAV_PADDING),
+        ui:VGroup(navColumn),
+        ui:HGap(SIDEBAR.NAV_PADDING),
+
+        -- Divider between navigation and page
+        ui:Label{
+            Weight = 0,
+            MinimumSize = {1, 10},
+            MaximumSize = {1, 16777215},
+            StyleSheet = "background-color: " .. C.divider .. ";",
+        },
+
+        ui:HGap(SIDEBAR.CONTENT_PADDING),
+        ui:VGroup(contentColumn),
+        ui:HGap(SIDEBAR.EDGE_PADDING),
+    }
+end
+
+--- Wires the navigation of a createSidebarLayout dialog. Call after
+-- applyDialogPlatformAttributes and BEFORE fitDialogHeight and Show().
+-- Every page is laid out once while the window is still hidden: a widget that
+-- has never been laid out paints its first frame at the window's top-left
+-- corner, and toggleDialogSections needs real sizes to predict the height a
+-- page switch will need. Each page is shown alone, in a window tall enough to
+-- hold it, so it gets its natural size.
+-- @param win Window object returned by disp:AddWindow()
+-- @param width number Dialog width in px (same value the root VGroup is pinned to)
+-- @param pages The page list given to createSidebarLayout
+-- @param options {
+--     initial: index of the page to open on (default 1),
+--     onShow: function(index, page) called after a switch to another page
+--             (not for the initial page),
+--   }
+-- @return table { show = function(index), current = function() -> index }
+function UI.wireSidebarPages(win, width, pages, options)
+    options = options or {}
+    local S = getStyles()
+    local items = win:GetItems()
+    local current = math.max(1, math.min(#pages, tonumber(options.initial) or 1))
+
+    win:Resize({width, SIDEBAR.PREWARM_HEIGHT})
+    for _, page in ipairs(pages) do
+        local element = items[page.id]
+        element.Hidden = false
+        win:RecalcLayout()
+        element.Hidden = true
+    end
+    items[pages[current].id].Hidden = false
+    items[sidebarNavId(current)].StyleSheet = S.NAV_ACTIVE
+    win:RecalcLayout()
+
+    local function show(index)
+        if index == current or not pages[index] then
+            return
+        end
+        local previous = current
+        items[sidebarNavId(previous)].StyleSheet = S.NAV_INACTIVE
+        items[sidebarNavId(index)].StyleSheet = S.NAV_ACTIVE
+        current = index
+        -- Hide one page, show the other and resize the window in one repaint
+        if not UI.toggleDialogSections(win, width, {
+            { element = items[pages[previous].id], hidden = true },
+            { element = items[pages[index].id], hidden = false },
+        }) then
+            win:RecalcLayout()
+        end
+        if options.onShow then
+            options.onShow(index, pages[index])
+        end
+    end
+
+    for index in ipairs(pages) do
+        win.On[sidebarNavId(index)].Clicked = function(ev)
+            show(index)
+        end
+    end
+
+    return {
+        show = show,
+        current = function() return current end,
+    }
 end
 
 -- ============================================================================

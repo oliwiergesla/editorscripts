@@ -13,7 +13,8 @@ local SCRIPT_INFO = {
 
     Logs the time spent in DaVinci Resolve to daily CSV files, in the
     background, with no window open. This script is the control panel:
-    it holds the options and installs or removes the automatic logger.
+    it shows the hours, holds the options and installs or removes the
+    automatic logger.
 
     Features:
         - One CSV row per continuous span of work: state, project,
@@ -21,8 +22,10 @@ local SCRIPT_INFO = {
         - States: active, idle (no input or playback), away (another app
           is in front) and render
         - A second CSV with one row per render job and its duration
-        - Export: for a week, a month or all time, one small summary file
-          (hours per day, project and timeline) and one file of every row
+        - Hours page: the logged time for a day, a week, a month or all
+          time, grouped by project, by day or by page
+        - Export: for the same periods, one small summary file (hours per
+          day, project, timeline and page) and one file of every row
         - Crash safe: the open span is journaled every few seconds and
           recovered on the next start
         - Automatic start: Install writes a small startup hook
@@ -39,14 +42,14 @@ local SCRIPT_INFO = {
         - "run":      headless logger, started by the hook or by Install
         - "status":   prints install and logger status to the console
         - "export":   writes the export files without the dialog. Takes a
-                      period: this_week, last_week, this_month, last_month
-                      or all (this_month when left out)
+                      period: today, this_week, last_week, this_month,
+                      last_month or all (this_month when left out)
         - "selftest": runs the built-in checks, no Resolve needed
 
     Files:
-        - Logs go to the folder chosen in the dialog:
-          YYYY-MM-DD_time.csv, YYYY-MM-DD_renders.csv and a README.md
-          describing the columns
+        - Logs go to Documents/Resolve Time Tracker unless another folder
+          is chosen on the Settings page: YYYY-MM-DD_time.csv,
+          YYYY-MM-DD_renders.csv and a README.md describing the columns
         - Exports go to an Exports folder inside the log folder
         - Internal state lives in .data/ next to this script
           (time_tracker_state.json, _heartbeat, _session, .lock, .log,
@@ -63,9 +66,9 @@ local SCRIPT_INFO = {
 
     Usage:
         1. Run the script from Workspace > Scripts > EditorScripts
-        2. Choose a log folder
-        3. Click Install Automatic Logging
-        4. Click Export whenever the hours are needed
+        2. Click Install Automatic Logging
+        3. Open it again whenever the hours are needed: read them on the
+           Hours page, or click Export for the files
 
 --]]
 
@@ -77,8 +80,11 @@ local STYLES, COLORS = utils.STYLES, utils.COLORS
 -- ============================================================================
 
 local CONFIG = {
-    DIALOG_WIDTH = 420,
-    DIALOG_FALLBACK_HEIGHT = 640,   -- only used if fitDialogHeight fails
+    DIALOG_WIDTH = 800,
+    DIALOG_FALLBACK_HEIGHT = 520,   -- only used if fitDialogHeight fails
+    REPORT_TREE_HEIGHT = 300,       -- Hours page: the table scrolls inside this height
+    REPORT_VALUE_WIDTH = 68,        -- Hours page: width of each of the five hours columns
+    REPORT_MAX_ROWS = 200,          -- Hours page: rows listed before the rest is folded into one
 
     POLL_S = 5,                     -- logger sample interval
     CHECKPOINT_S = 900,             -- flush an unchanged span to the CSV this often
@@ -99,6 +105,7 @@ local CONFIG = {
     RESOLVE_BUNDLE_PREFIX = "com.blackmagic-design.DaVinciResolve",
     HOOK_NAME = "time_tracker.scriptlib",
     NO_PROJECT_NAME = "Untitled Project",   -- Resolve's empty placeholder project
+    DEFAULT_LOG_FOLDER = "Resolve Time Tracker",    -- inside Documents, until another folder is chosen
     EXPORT_FOLDER = "Exports",              -- inside the log folder
 }
 
@@ -108,7 +115,7 @@ local TIME_HEADER = "date,start,end,seconds,state,project,timeline,page,session_
 local RENDER_HEADER = "date,start,end,seconds,status,project,timeline,job_name,output_path,"
     .. "preset,format,codec,resolution,frame_rate,render_ms_reported,note,session_id"
 
-local SUMMARY_HEADER = "date,project,timeline,active_hours,render_hours,idle_hours,away_hours"
+local SUMMARY_HEADER = "date,project,timeline,page,active_hours,render_hours,idle_hours,away_hours"
 
 local STATE_ORDER = { "active", "render", "idle", "away" }
 
@@ -131,7 +138,7 @@ stayed the same.
 | seconds | Length of the span |
 | state | active, idle, away or render (see below) |
 | project | Resolve project name, empty when no project was open |
-| timeline | Current timeline name, empty when none or when timeline tracking is off |
+| timeline | Current timeline name, empty when none was open |
 | page | media, cut, edit, fusion, color, fairlight, deliver or photo |
 | session_id | One value per Resolve launch (start time and process ID) |
 | end_reason | Why the row was closed (see below) |
@@ -188,20 +195,22 @@ two files together.
 
 ## Exports folder
 
-Written by Export in the Time Tracker dialog. An export covers one period (a
-week, a month or all time) and replaces the earlier export of that period.
-The file names end in the period, for example 2026-11-01_to_2026-11-30.
+Written by Export on the Hours page of the Time Tracker window. An export
+covers one period (a day, a week, a month or all time) and replaces the
+earlier export of that period. The file names end in the period, for example
+2026-11-01_to_2026-11-30.
 
 ### time_summary
 
-One row per day, project and timeline, with the hours spent in each state.
-This is the file to open in a spreadsheet and the one to give an AI
-assistant: it is small and already added up.
+One row per day, project, timeline and page, with the hours spent in each
+state. This is the file to open in a spreadsheet and the one to give an AI
+assistant: it is small and already added up. For hours per project or per
+day, add up the rows that share the project or the date.
 
 | Column | Meaning |
 |---|---|
 | date | Local date |
-| project, timeline | As in the time file. Timeline is empty when timeline tracking is off. |
+| project, timeline, page | As in the time file |
 | active_hours, render_hours, idle_hours, away_hours | Decimal hours in each state, rounded to three places: 1.500 is 1 hour 30 minutes |
 
 Only rows already written to the daily files are included. The stretch of
@@ -446,14 +455,31 @@ local function normalizeSettings(raw)
     raw = type(raw) == "table" and raw or {}
     local idle = tonumber(raw.idleMinutes) or CONFIG.DEFAULT_IDLE_MINUTES
     idle = math.max(CONFIG.MIN_IDLE_MINUTES, math.min(CONFIG.MAX_IDLE_MINUTES, idle))
+    local function text(value)
+        return type(value) == "string" and value or ""
+    end
     return {
-        outputDir = type(raw.outputDir) == "string" and raw.outputDir or "",
+        outputDir = text(raw.outputDir),            -- empty: the default folder, see logDir
         idleMinutes = idle,
         trackFocus = raw.trackFocus ~= false,
-        trackTimeline = raw.trackTimeline ~= false,
-        trackRenders = raw.trackRenders ~= false,
-        exportPeriod = type(raw.exportPeriod) == "string" and raw.exportPeriod or "",
+        reportPeriod = text(raw.reportPeriod),      -- Hours page: the period and grouping last shown
+        reportGroup = text(raw.reportGroup),
     }
+end
+
+-- The log folder used until another one is chosen on the Settings page
+local function defaultLogDir(home)
+    return (home or os.getenv("HOME") or "") .. "/Documents/" .. CONFIG.DEFAULT_LOG_FOLDER
+end
+
+-- Where the logs go. An empty outputDir means the default folder, and the
+-- default is never written into the settings: a full path saved there would
+-- still point at the old home folder after an account is renamed or moved.
+local function logDir(settings)
+    if settings.outputDir ~= "" then
+        return settings.outputDir
+    end
+    return defaultLogDir()
 end
 
 local function loadPrefs()
@@ -576,7 +602,7 @@ local function engineStep(E, s, cfg)
         state = "active"
     end
     local project = s.project or ""
-    local timeline = cfg.trackTimeline and (s.timeline or "") or ""
+    local timeline = s.timeline or ""
     local page = s.page or ""
 
     -- 5. Midnight: every daily file stands alone
@@ -1304,7 +1330,7 @@ local function recoverNow(P, log)
     local settings = readSettingsFile(P) or normalizeSettings(nil)
     local pending = {}
     recoverJournal(P, pending, log)
-    local ok, err = flushPending(pending, settings.outputDir)
+    local ok, err = flushPending(pending, logDir(settings))
     if #pending == 0 then
         os.remove(P.journal)
     else
@@ -1427,7 +1453,6 @@ local function runLogger(P)
         return {
             idleSeconds = settings.idleMinutes * 60,
             trackFocus = settings.trackFocus,
-            trackTimeline = settings.trackTimeline,
             checkpointSeconds = CONFIG.CHECKPOINT_S,
             gapSeconds = CONFIG.GAP_S,
         }
@@ -1449,9 +1474,9 @@ local function runLogger(P)
 
     -- Surface an unwritable log folder (missing volume, macOS privacy
     -- refusal) right away instead of at the first row
-    local folderOk, folderErr = ensureOutputDir(settings.outputDir)
+    local folderOk, folderErr = ensureOutputDir(logDir(settings))
     if folderOk then
-        folderOk, folderErr = ensureReadme(settings.outputDir)
+        folderOk, folderErr = ensureReadme(logDir(settings))
     end
     if not folderOk then
         lastFlushError = folderErr
@@ -1471,7 +1496,7 @@ local function runLogger(P)
         saveJournal(P, {
             version = 1, session = session, resolvePid = resolvePid, lastT = t,
             span = engine.span, pending = pending,
-            render = settings.trackRenders and renderJournal(renders) or nil,
+            render = renderJournal(renders),
             status = { apiUp = apiUp and true or false, outputError = lastFlushError },
         })
     end
@@ -1481,7 +1506,7 @@ local function runLogger(P)
     local function commit(t)
         if #pending > 0 then
             journalNow(t)
-            local ok, err = flushPending(pending, settings.outputDir)
+            local ok, err = flushPending(pending, logDir(settings))
             if not ok and err ~= lastFlushError then
                 log.write("Rows held back: " .. tostring(err))
             elseif ok and lastFlushError then
@@ -1522,8 +1547,7 @@ local function runLogger(P)
     end
 
     log.write(string.format("%s v%s logger started, session %s, log folder: %s",
-        SCRIPT_INFO.NAME, SCRIPT_INFO.VERSION, session,
-        settings.outputDir ~= "" and settings.outputDir or "(none chosen)"))
+        SCRIPT_INFO.NAME, SCRIPT_INFO.VERSION, session, logDir(settings)))
 
     while true do
         local t = os.time()
@@ -1553,11 +1577,11 @@ local function runLogger(P)
         local newSettings, newText = readSettingsFile(P)
         if newSettings and newText ~= settingsText then
             settingsText = newText
-            if newSettings.outputDir ~= settings.outputDir then
+            if logDir(newSettings) ~= logDir(settings) then
                 -- Finish the open span in the old folder before switching
                 queueTime(engineClose(engine, t, "change"))
                 commit(t)
-                log.write("Log folder changed to: " .. newSettings.outputDir)
+                log.write("Log folder changed to: " .. logDir(newSettings))
             end
             settings = newSettings
             cfg = engineConfig()
@@ -1601,10 +1625,8 @@ local function runLogger(P)
                 engine.wokeAfter = nil
             end
 
-            if settings.trackRenders then
-                for _, row in ipairs(renderStep(renders, t, api, not everSampledApi)) do
-                    pending[#pending + 1] = renderEntry(row, session)
-                end
+            for _, row in ipairs(renderStep(renders, t, api, not everSampledApi)) do
+                pending[#pending + 1] = renderEntry(row, session)
             end
         end
         if api then
@@ -1628,50 +1650,426 @@ local function runLogger(P)
 end
 
 -- ============================================================================
--- STATUS (shared by the dialog and the "status" argument)
+-- REPORT & EXPORT
+-- The daily files are the store. A report adds them up for a period: the
+-- Hours page shows it, and an export writes it out as one small summary file
+-- next to one file of every row. Picking the period, adding up and grouping
+-- are pure functions.
 -- ============================================================================
 
--- Seconds per state logged today, including the span still open
-local function todayTotals(P, outputDir, journal)
-    local totals, any = {}, false
-    local today = dayOf(os.time())
-    if outputDir and outputDir ~= "" then
-        local text = readFile(utils.joinPath(outputDir, today .. "_time.csv"))
-        if text then
-            local isHeader = true
-            for line in text:gmatch("[^\r\n]+") do
-                if isHeader then
-                    isHeader = false
-                else
-                    local fields = parseCsvLine(line)
-                    local seconds, state = tonumber(fields[4]), fields[5]
-                    if seconds and state then
-                        totals[state] = (totals[state] or 0) + seconds
-                        any = true
-                    end
-                end
+local PERIODS = {
+    { id = "today", label = "Today" },
+    { id = "this_week", label = "This week" },
+    { id = "last_week", label = "Last week" },
+    { id = "this_month", label = "This month" },
+    { id = "last_month", label = "Last month" },
+    { id = "all", label = "All time" },
+}
+local DEFAULT_PERIOD = "this_month"
+
+-- How the Hours page groups a report. Each row has a second level
+-- underneath: a project its timelines, a day or a page its projects.
+local REPORT_GROUPS = {
+    { id = "project", label = "Project", rest = "More projects" },
+    { id = "day", label = "Day", rest = "Earlier days" },
+    { id = "page", label = "Page", rest = "More pages" },
+}
+local DEFAULT_GROUP = "project"
+
+-- Position of an entry in PERIODS or REPORT_GROUPS; nil for an unknown ID
+local function indexOfId(list, id)
+    for i, entry in ipairs(list) do
+        if entry.id == id then
+            return i
+        end
+    end
+    return nil
+end
+
+-- First and last day (YYYY-MM-DD) of a period around now. Weeks run Monday
+-- to Sunday. "all" has no bounds and returns nil, nil.
+local function periodRange(id, now)
+    local d = os.date("*t", now)
+    -- os.time normalizes out-of-range days and months (day 0 is the last
+    -- day of the month before); noon keeps clear of daylight saving shifts
+    local function day(month, dayOfMonth)
+        return os.date("%Y-%m-%d", os.time({ year = d.year, month = month, day = dayOfMonth, hour = 12 }))
+    end
+    if id == "today" then
+        return day(d.month, d.day), day(d.month, d.day)
+    elseif id == "this_week" or id == "last_week" then
+        local monday = d.day - (d.wday + 5) % 7  -- wday: 1 is Sunday
+        if id == "last_week" then
+            monday = monday - 7
+        end
+        return day(d.month, monday), day(d.month, monday + 6)
+    elseif id == "this_month" then
+        return day(d.month, 1), day(d.month + 1, 0)
+    elseif id == "last_month" then
+        return day(d.month - 1, 1), day(d.month, 0)
+    end
+    return nil, nil
+end
+
+-- Daily log files of one kind ("time" or "renders") inside a range of
+-- days, oldest first. Returns { { date, path } } or nil, error.
+local function listLogFiles(outputDir, kind, fromDay, toDay)
+    local entries, err = utils.walkDirectory(outputDir, { recursive = false, extension = "csv" })
+    if not entries then
+        return nil, err
+    end
+    local files = {}
+    for _, entry in ipairs(entries) do
+        local day = entry.name:match("^(%d%d%d%d%-%d%d%-%d%d)_" .. kind .. "%.csv$")
+        if day and (not fromDay or day >= fromDay) and (not toDay or day <= toDay) then
+            files[#files + 1] = { date = day, path = entry.path }
+        end
+    end
+    table.sort(files, function(a, b) return a.date < b.date end)
+    return files, nil
+end
+
+-- Every data line of daily files, oldest file first. Each daily file opens
+-- with its own header line, which is skipped. Returns the number of lines.
+local function eachLogRow(files, onLine)
+    local count = 0
+    for _, file in ipairs(files) do
+        local isFirstLine = true
+        for line in (readFile(file.path) or ""):gmatch("[^\r\n]+") do
+            local isHeader = isFirstLine and line:sub(1, 5) == "date,"
+            isFirstLine = false
+            if not isHeader then
+                count = count + 1
+                onLine(line)
             end
         end
     end
-    -- The engine splits spans at midnight, so an open span from today
-    -- always starts today
-    if type(journal) == "table" and type(journal.span) == "table" and tonumber(journal.lastT)
-            and tonumber(journal.span.start) and journal.span.state
-            and dayOf(journal.span.start) == today and journal.lastT > journal.span.start then
-        local state = journal.span.state
-        totals[state] = (totals[state] or 0) + (journal.lastT - journal.span.start)
-        any = true
-    end
-    return totals, any
+    return count
 end
 
-local function totalsText(totals, any)
-    if not any then
-        return "Today: no time logged yet"
+-- A report holds seconds per state in one cell per day, project, timeline
+-- and page: the finest grain a view or an export needs, and small enough to
+-- regroup at once.
+local function newReport()
+    return {
+        cells = {}, byKey = {}, total = {},
+        rows = 0,           -- time rows added
+        days = 0,           -- daily files read
+        openSeconds = 0,    -- part of the total that is not in a daily file yet
+    }
+end
+
+local function addSeconds(report, date, project, timeline, page, state, seconds)
+    local key = date .. "\n" .. project .. "\n" .. timeline .. "\n" .. page  -- fields never hold a line break
+    local cell = report.byKey[key]
+    if not cell then
+        cell = { date = date, project = project, timeline = timeline, page = page, seconds = {} }
+        report.byKey[key] = cell
+        report.cells[#report.cells + 1] = cell
     end
+    cell.seconds[state] = (cell.seconds[state] or 0) + seconds
+    report.total[state] = (report.total[state] or 0) + seconds
+end
+
+-- Add one time row (parsed fields) to a report. Seconds stay whole here and
+-- are only rounded once, when a summary row is written as hours.
+local function addToReport(report, fields)
+    local date, seconds, state = fields[1], tonumber(fields[4]), fields[5]
+    if not date or not seconds or not state or state == "" then
+        return
+    end
+    addSeconds(report, date, fields[6] or "", fields[7] or "", fields[8] or "", state, seconds)
+    report.rows = report.rows + 1
+end
+
+-- The span a running logger still has open, from its journal: time that is
+-- not in a daily file yet. The engine splits spans at midnight, so the span
+-- lies inside one day. Returns nil when there is none.
+local function openSpan(journal)
+    if type(journal) ~= "table" or type(journal.span) ~= "table" then
+        return nil
+    end
+    local span = journal.span
+    local start, lastT = tonumber(span.start), tonumber(journal.lastT)
+    if not start or not lastT or lastT <= start or type(span.state) ~= "string" or span.state == "" then
+        return nil
+    end
+    return {
+        date = dayOf(start), seconds = lastT - start, state = span.state,
+        project = span.project or "", timeline = span.timeline or "", page = span.page or "",
+    }
+end
+
+-- Add up the daily time files of a range of days (nil, nil: all of them),
+-- plus the span still open when it falls inside the range. A log folder
+-- that does not exist yet gives an empty report. Returns the report or
+-- nil, error.
+local function loadReport(outputDir, fromDay, toDay, journal)
+    local report = newReport()
+    if utils.directoryExists(outputDir) then
+        local files, err = listLogFiles(outputDir, "time", fromDay, toDay)
+        if not files then
+            return nil, err
+        end
+        report.days = #files
+        eachLogRow(files, function(line)
+            addToReport(report, parseCsvLine(line))
+        end)
+    end
+    local open = openSpan(journal)
+    if open and (not fromDay or open.date >= fromDay) and (not toDay or open.date <= toDay) then
+        addSeconds(report, open.date, open.project, open.timeline, open.page, open.state, open.seconds)
+        report.openSeconds = open.seconds
+    end
+    return report, nil
+end
+
+-- Working time: active plus render. Idle and away are never counted.
+local function workSeconds(seconds)
+    return (seconds.active or 0) + (seconds.render or 0)
+end
+
+-- "2026-11-23" as "Mon 23 Nov 2026"
+local function dayLabel(date)
+    local year, month, day = date:match("^(%d+)-(%d+)-(%d+)$")
+    if not year then
+        return date
+    end
+    return os.date("%a %d %b %Y", os.time({
+        year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 12,
+    }))
+end
+
+local EMPTY_NAMES = { project = "(no project)", timeline = "(no timeline)", page = "(no page)" }
+
+-- A report regrouped for the Hours page. groupBy is a REPORT_GROUPS ID.
+-- Returns { rows = { { key, label, seconds, children = { { key, label,
+-- seconds } } } }, total = seconds }. Projects and pages come most worked
+-- first, days newest first; the level underneath always most worked first.
+local function reportView(report, groupBy)
+    local childKind = groupBy == "project" and "timeline" or "project"
+    local function keysOf(cell)
+        if groupBy == "day" then
+            return cell.date, cell.project
+        elseif groupBy == "page" then
+            return cell.page, cell.project
+        end
+        return cell.project, cell.timeline
+    end
+
+    local rows, byKey = {}, {}
+    for _, cell in ipairs(report.cells) do
+        local key, childKey = keysOf(cell)
+        local row = byKey[key]
+        if not row then
+            row = { key = key, seconds = {}, children = {}, childByKey = {} }
+            byKey[key] = row
+            rows[#rows + 1] = row
+        end
+        local child = row.childByKey[childKey]
+        if not child then
+            child = { key = childKey, seconds = {} }
+            row.childByKey[childKey] = child
+            row.children[#row.children + 1] = child
+        end
+        for state, seconds in pairs(cell.seconds) do
+            row.seconds[state] = (row.seconds[state] or 0) + seconds
+            child.seconds[state] = (child.seconds[state] or 0) + seconds
+        end
+    end
+
+    local function mostWorkedFirst(a, b)
+        local workA, workB = workSeconds(a.seconds), workSeconds(b.seconds)
+        if workA ~= workB then
+            return workA > workB
+        end
+        return a.key < b.key
+    end
+    if groupBy == "day" then
+        table.sort(rows, function(a, b) return a.key > b.key end)
+    else
+        table.sort(rows, mostWorkedFirst)
+    end
+    for _, row in ipairs(rows) do
+        row.childByKey = nil
+        table.sort(row.children, mostWorkedFirst)
+        if groupBy == "day" then
+            row.label = dayLabel(row.key)
+        else
+            row.label = row.key ~= "" and row.key or EMPTY_NAMES[groupBy]
+        end
+        for _, child in ipairs(row.children) do
+            child.label = child.key ~= "" and child.key or EMPTY_NAMES[childKind]
+        end
+    end
+    return { rows = rows, total = report.total }
+end
+
+-- The first maxRows rows of a view, with every row after them folded into
+-- one closing row ("Earlier days (163)"), so the length of the history never
+-- decides how long the table takes to fill. Returns the rows to show.
+local function foldRows(rows, maxRows, restLabel)
+    if #rows <= maxRows then
+        return rows
+    end
+    local kept = {}
+    local rest = { label = string.format("%s (%d)", restLabel, #rows - maxRows), seconds = {}, children = {} }
+    for index, row in ipairs(rows) do
+        if index <= maxRows then
+            kept[index] = row
+        else
+            for state, seconds in pairs(row.seconds) do
+                rest.seconds[state] = (rest.seconds[state] or 0) + seconds
+            end
+        end
+    end
+    kept[#kept + 1] = rest
+    return kept
+end
+
+-- Copy the rows of daily files into one file under a single header. onRow,
+-- when given, sees every row as parsed fields. Returns the row count or
+-- nil, error.
+local function mergeLogFiles(files, header, outPath, onRow)
+    local tmp = outPath .. ".tmp"
+    local out = io.open(tmp, "wb")
+    if not out then
+        return nil, "Could not write " .. outPath
+    end
+    out:write(header, "\n")
+    local count = eachLogRow(files, function(line)
+        out:write(line, "\n")
+        if onRow then
+            onRow(parseCsvLine(line))
+        end
+    end)
+    out:close()
+    os.remove(outPath)  -- Windows rename does not replace
+    if not os.rename(tmp, outPath) then
+        os.remove(tmp)
+        return nil, "Could not write " .. outPath
+    end
+    return count, nil
+end
+
+local function hoursText(seconds)
+    return string.format("%.3f", (seconds or 0) / 3600)
+end
+
+-- A report as the summary CSV: one row per day, project, timeline and page
+local function summaryCsv(report)
+    table.sort(report.cells, function(a, b)
+        if a.date ~= b.date then return a.date < b.date end
+        if a.project ~= b.project then return a.project < b.project end
+        if a.timeline ~= b.timeline then return a.timeline < b.timeline end
+        return a.page < b.page
+    end)
+    local lines = { SUMMARY_HEADER }
+    for _, cell in ipairs(report.cells) do
+        local s = cell.seconds
+        lines[#lines + 1] = csvLine({
+            cell.date, cell.project, cell.timeline, cell.page,
+            hoursText(s.active), hoursText(s.render), hoursText(s.idle), hoursText(s.away),
+        })
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+-- Write the export files for one period into the Exports folder inside the
+-- log folder; a later export of the same period replaces them. Only rows
+-- already in the daily files are exported, so the summary always adds up to
+-- the rows file. Returns { dir, from, to, days, files, summary, timeRows,
+-- renderRows } or nil, error.
+local function runExport(outputDir, periodId, now)
+    if not utils.directoryExists(outputDir) then
+        return nil, "No time has been logged yet."
+    end
+    local fromDay, toDay = periodRange(periodId, now)
+    local timeFiles, err = listLogFiles(outputDir, "time", fromDay, toDay)
+    if not timeFiles then
+        return nil, err
+    end
+    if #timeFiles == 0 then
+        return nil, "No time was logged in that period."
+    end
+    local renderFiles = listLogFiles(outputDir, "renders", fromDay, toDay) or {}
+
+    local exportDir = utils.joinPath(outputDir, CONFIG.EXPORT_FOLDER)
+    utils.createDirectory(exportDir)
+    if not utils.directoryExists(exportDir) then
+        return nil, "Could not create " .. exportDir
+    end
+
+    local suffix = fromDay and (fromDay == toDay and fromDay or (fromDay .. "_to_" .. toDay)) or "all"
+    local names = {
+        summary = "time_summary_" .. suffix .. ".csv",
+        timeRows = "time_rows_" .. suffix .. ".csv",
+        renderRows = "render_rows_" .. suffix .. ".csv",
+    }
+    local result = {
+        dir = exportDir,
+        from = fromDay or timeFiles[1].date,
+        to = toDay or timeFiles[#timeFiles].date,
+        days = #timeFiles,
+        files = { names.summary, names.timeRows },
+        summary = newReport(),
+        renderRows = 0,
+    }
+
+    local rows, writeErr = mergeLogFiles(timeFiles, TIME_HEADER, utils.joinPath(exportDir, names.timeRows),
+        function(fields) addToReport(result.summary, fields) end)
+    if not rows then
+        return nil, writeErr
+    end
+    result.timeRows = rows
+
+    local ok
+    ok, writeErr = writeFileAtomic(utils.joinPath(exportDir, names.summary), summaryCsv(result.summary))
+    if not ok then
+        return nil, writeErr
+    end
+
+    if #renderFiles > 0 then
+        rows, writeErr = mergeLogFiles(renderFiles, RENDER_HEADER, utils.joinPath(exportDir, names.renderRows))
+        if not rows then
+            return nil, writeErr
+        end
+        result.renderRows = rows
+        result.files[#result.files + 1] = names.renderRows
+    end
+    return result, nil
+end
+
+-- Hours per project for the console, the most worked-on project first
+local function printExportResult(period, result)
+    local function duration(seconds)
+        return (seconds or 0) > 0 and formatDuration(seconds) or "-"
+    end
+    local view = reportView(result.summary, "project")
+
+    print(string.format("%s: %s to %s, %d day(s) with logged time",
+        period.label, result.from, result.to, result.days))
+    local rowFormat = "  %-36s %10s active %10s render"
+    for _, row in ipairs(view.rows) do
+        print(string.format(rowFormat, shortenMiddle(row.label, 36),
+            duration(row.seconds.active), duration(row.seconds.render)))
+    end
+    print(string.format(rowFormat, "Total", duration(view.total.active), duration(view.total.render)))
+    utils.printSuccess(#result.files .. " files written to " .. result.dir)
+    for _, name in ipairs(result.files) do
+        print("  " .. name)
+    end
+end
+
+-- ============================================================================
+-- STATUS (shared by the dialog and the "status" argument)
+-- ============================================================================
+
+-- "Today: 3h 12m active, 20m render", including the span still open
+local function totalsText(totals)
     local parts = {}
     for _, state in ipairs(STATE_ORDER) do
-        if totals[state] and totals[state] > 0 then
+        if (totals[state] or 0) > 0 then
             parts[#parts + 1] = formatDuration(totals[state]) .. " " .. state
         end
     end
@@ -1681,11 +2079,14 @@ end
 local function getStatus(P, hookPath, prefs)
     local state, session = loggerState(P)
     local alive = state ~= nil
+    -- Only a running logger's journal describes time that is being logged
+    -- now; a dead logger's journal is written out by the next one
     local journal = alive and utils.readJSONFile(P.journal) or nil
     local live = type(journal) == "table" and type(journal.status) == "table" and journal.status or {}
     -- The session ID starts with the logger's start time: YYYYMMDDTHHMMSS-pid
     local hh, mm = (session or ""):match("^%d%d%d%d%d%d%d%dT(%d%d)(%d%d)")
-    local totals, any = todayTotals(P, prefs.outputDir, journal)
+    local today = dayOf(os.time())
+    local report = loadReport(logDir(prefs), today, today, journal)
     local owner, otherDataDir = hookOwner(P, hookPath)
     return {
         installed = owner == "this",
@@ -1696,7 +2097,7 @@ local function getStatus(P, hookPath, prefs)
         since = hh and (hh .. ":" .. mm) or nil,
         apiDown = alive and live.apiUp == false,
         outputError = alive and live.outputError or nil,
-        totals = totalsText(totals, any),
+        totals = totalsText(report and report.total or {}),
     }
 end
 
@@ -1794,257 +2195,19 @@ local function uninstall(P, hookPath)
 end
 
 -- ============================================================================
--- EXPORT
--- The daily files are the store; an export is what people and other tools
--- read: one small summary (hours per day, project and timeline) and one
--- file of every row. Picking the period and adding up are pure functions.
--- ============================================================================
-
-local EXPORT_PERIODS = {
-    { id = "this_week", label = "This week" },
-    { id = "last_week", label = "Last week" },
-    { id = "this_month", label = "This month" },
-    { id = "last_month", label = "Last month" },
-    { id = "all", label = "All time" },
-}
-local DEFAULT_EXPORT_PERIOD = "this_month"
-
--- Position of a period in EXPORT_PERIODS; nil for an unknown ID
-local function exportPeriodIndex(id)
-    for i, period in ipairs(EXPORT_PERIODS) do
-        if period.id == id then
-            return i
-        end
-    end
-    return nil
-end
-
--- First and last day (YYYY-MM-DD) of a period around now. Weeks run Monday
--- to Sunday. "all" has no bounds and returns nil, nil.
-local function periodRange(id, now)
-    local d = os.date("*t", now)
-    -- os.time normalizes out-of-range days and months (day 0 is the last
-    -- day of the month before); noon keeps clear of daylight saving shifts
-    local function day(month, dayOfMonth)
-        return os.date("%Y-%m-%d", os.time({ year = d.year, month = month, day = dayOfMonth, hour = 12 }))
-    end
-    if id == "this_week" or id == "last_week" then
-        local monday = d.day - (d.wday + 5) % 7  -- wday: 1 is Sunday
-        if id == "last_week" then
-            monday = monday - 7
-        end
-        return day(d.month, monday), day(d.month, monday + 6)
-    elseif id == "this_month" then
-        return day(d.month, 1), day(d.month + 1, 0)
-    elseif id == "last_month" then
-        return day(d.month - 1, 1), day(d.month, 0)
-    end
-    return nil, nil
-end
-
--- Daily log files of one kind ("time" or "renders") inside a range of
--- days, oldest first. Returns { { date, path } } or nil, error.
-local function listLogFiles(outputDir, kind, fromDay, toDay)
-    local entries, err = utils.walkDirectory(outputDir, { recursive = false, extension = "csv" })
-    if not entries then
-        return nil, err
-    end
-    local files = {}
-    for _, entry in ipairs(entries) do
-        local day = entry.name:match("^(%d%d%d%d%-%d%d%-%d%d)_" .. kind .. "%.csv$")
-        if day and (not fromDay or day >= fromDay) and (not toDay or day <= toDay) then
-            files[#files + 1] = { date = day, path = entry.path }
-        end
-    end
-    table.sort(files, function(a, b) return a.date < b.date end)
-    return files, nil
-end
-
--- Copy the rows of daily files into one file under a single header. onRow,
--- when given, sees every row as parsed fields. Returns the row count or
--- nil, error.
-local function mergeLogFiles(files, header, outPath, onRow)
-    local tmp = outPath .. ".tmp"
-    local out = io.open(tmp, "wb")
-    if not out then
-        return nil, "Could not write " .. outPath
-    end
-    out:write(header, "\n")
-    local count = 0
-    for _, file in ipairs(files) do
-        local isFirstLine = true
-        for line in (readFile(file.path) or ""):gmatch("[^\r\n]+") do
-            local isHeader = isFirstLine and line:sub(1, 5) == "date,"  -- every daily file has its own
-            isFirstLine = false
-            if not isHeader then
-                out:write(line, "\n")
-                count = count + 1
-                if onRow then
-                    onRow(parseCsvLine(line))
-                end
-            end
-        end
-    end
-    out:close()
-    os.remove(outPath)  -- Windows rename does not replace
-    if not os.rename(tmp, outPath) then
-        os.remove(tmp)
-        return nil, "Could not write " .. outPath
-    end
-    return count, nil
-end
-
-local function newSummary()
-    return { rows = {}, byKey = {}, projects = {}, projectOrder = {}, total = {} }
-end
-
--- Add one time row (parsed fields) to a summary. Seconds stay whole here and
--- are only rounded once, when a summary row is written as hours.
-local function addToSummary(summary, fields)
-    local date, seconds, state = fields[1], tonumber(fields[4]), fields[5]
-    if not date or not seconds or not state or state == "" then
-        return
-    end
-    local project, timeline = fields[6] or "", fields[7] or ""
-    local key = date .. "\n" .. project .. "\n" .. timeline  -- fields never hold a line break
-    local row = summary.byKey[key]
-    if not row then
-        row = { date = date, project = project, timeline = timeline, seconds = {} }
-        summary.byKey[key] = row
-        summary.rows[#summary.rows + 1] = row
-    end
-    row.seconds[state] = (row.seconds[state] or 0) + seconds
-
-    local perProject = summary.projects[project]
-    if not perProject then
-        perProject = {}
-        summary.projects[project] = perProject
-        summary.projectOrder[#summary.projectOrder + 1] = project
-    end
-    perProject[state] = (perProject[state] or 0) + seconds
-    summary.total[state] = (summary.total[state] or 0) + seconds
-end
-
-local function hoursText(seconds)
-    return string.format("%.3f", (seconds or 0) / 3600)
-end
-
--- The summary as CSV text: one row per day, project and timeline
-local function summaryCsv(summary)
-    table.sort(summary.rows, function(a, b)
-        if a.date ~= b.date then return a.date < b.date end
-        if a.project ~= b.project then return a.project < b.project end
-        return a.timeline < b.timeline
-    end)
-    local lines = { SUMMARY_HEADER }
-    for _, row in ipairs(summary.rows) do
-        local s = row.seconds
-        lines[#lines + 1] = csvLine({
-            row.date, row.project, row.timeline,
-            hoursText(s.active), hoursText(s.render), hoursText(s.idle), hoursText(s.away),
-        })
-    end
-    return table.concat(lines, "\n") .. "\n"
-end
-
--- Write the export files for one period into the Exports folder inside the
--- log folder; a later export of the same period replaces them. Returns
--- { dir, from, to, days, files, summary, timeRows, renderRows } or nil, error.
-local function runExport(outputDir, periodId, now)
-    if not outputDir or outputDir == "" or not utils.directoryExists(outputDir) then
-        return nil, "The log folder is not available."
-    end
-    local fromDay, toDay = periodRange(periodId, now)
-    local timeFiles, err = listLogFiles(outputDir, "time", fromDay, toDay)
-    if not timeFiles then
-        return nil, err
-    end
-    if #timeFiles == 0 then
-        return nil, "No time was logged in that period."
-    end
-    local renderFiles = listLogFiles(outputDir, "renders", fromDay, toDay) or {}
-
-    local exportDir = utils.joinPath(outputDir, CONFIG.EXPORT_FOLDER)
-    utils.createDirectory(exportDir)
-    if not utils.directoryExists(exportDir) then
-        return nil, "Could not create " .. exportDir
-    end
-
-    local suffix = fromDay and (fromDay .. "_to_" .. toDay) or "all"
-    local names = {
-        summary = "time_summary_" .. suffix .. ".csv",
-        timeRows = "time_rows_" .. suffix .. ".csv",
-        renderRows = "render_rows_" .. suffix .. ".csv",
-    }
-    local result = {
-        dir = exportDir,
-        from = fromDay or timeFiles[1].date,
-        to = toDay or timeFiles[#timeFiles].date,
-        days = #timeFiles,
-        files = { names.summary, names.timeRows },
-        summary = newSummary(),
-        renderRows = 0,
-    }
-
-    local rows, writeErr = mergeLogFiles(timeFiles, TIME_HEADER, utils.joinPath(exportDir, names.timeRows),
-        function(fields) addToSummary(result.summary, fields) end)
-    if not rows then
-        return nil, writeErr
-    end
-    result.timeRows = rows
-
-    local ok
-    ok, writeErr = writeFileAtomic(utils.joinPath(exportDir, names.summary), summaryCsv(result.summary))
-    if not ok then
-        return nil, writeErr
-    end
-
-    if #renderFiles > 0 then
-        rows, writeErr = mergeLogFiles(renderFiles, RENDER_HEADER, utils.joinPath(exportDir, names.renderRows))
-        if not rows then
-            return nil, writeErr
-        end
-        result.renderRows = rows
-        result.files[#result.files + 1] = names.renderRows
-    end
-    return result, nil
-end
-
--- Hours per project for the console, the most worked-on project first
-local function printExportResult(period, result)
-    local summary = result.summary
-    local function worked(project)
-        local seconds = summary.projects[project]
-        return (seconds.active or 0) + (seconds.render or 0)
-    end
-    local function duration(seconds)
-        return (seconds or 0) > 0 and formatDuration(seconds) or "-"
-    end
-    table.sort(summary.projectOrder, function(a, b)
-        if worked(a) ~= worked(b) then return worked(a) > worked(b) end
-        return a < b
-    end)
-
-    print(string.format("%s: %s to %s, %d day(s) with logged time",
-        period.label, result.from, result.to, result.days))
-    local rowFormat = "  %-36s %10s active %10s render"
-    for _, project in ipairs(summary.projectOrder) do
-        local seconds = summary.projects[project]
-        print(string.format(rowFormat, shortenMiddle(project ~= "" and project or "(no project)", 36),
-            duration(seconds.active), duration(seconds.render)))
-    end
-    print(string.format(rowFormat, "Total", duration(summary.total.active), duration(summary.total.render)))
-    utils.printSuccess(#result.files .. " files written to " .. result.dir)
-    for _, name in ipairs(result.files) do
-        print("  " .. name)
-    end
-end
-
--- ============================================================================
 -- CONTROL DIALOG
+-- Three pages behind a sidebar: Hours (the report and Export), Status (the
+-- logger, Install and Uninstall) and Settings (the options and the log
+-- folder).
 -- ============================================================================
+
+local PAGE_HOURS, PAGE_STATUS = 1, 2  -- positions in the sidebar; Settings is third
+
+local UNBOUNDED = 16777215  -- largest size Qt accepts; "no maximum" in a MaximumSize pair
 
 local SECTION_HEADER_STYLE = "color: " .. COLORS.textSubtle .. ";"
+local TOTAL_STYLE = "color: " .. COLORS.textPrimary .. ";"
+local HINT_STYLE = "color: " .. COLORS.textHint .. ";"
 local CARD_STYLE = [[
     QLabel {
         background-color: ]] .. COLORS.btn2Bg .. [[;
@@ -2058,19 +2221,14 @@ local function escapeHtml(text)
     return (tostring(text):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
 end
 
-local function folderCardHtml(outputDir)
-    if outputDir == "" then
-        return string.format(
-            '<span style="font-size:14px; color:%s;">No folder chosen</span><br/>'
-            .. '<span style="font-size:11px; color:%s;">Choose where the daily CSV logs are saved</span>',
-            COLORS.textDim, COLORS.textHint)
-    end
-    local name = outputDir:match("([^/\\]+)[/\\]?$") or outputDir
+local function folderCardHtml(prefs)
+    local dir = logDir(prefs)
+    local name = dir:match("([^/\\]+)[/\\]?$") or dir
     return string.format(
         '<span style="font-size:14px; color:%s;">%s</span><br/>'
         .. '<span style="font-size:11px; color:%s;">%s</span>',
-        COLORS.textPrimary, escapeHtml(shortenMiddle(name, 38)),
-        COLORS.textHint, escapeHtml(shortenMiddle(outputDir, 52)))
+        COLORS.textPrimary, escapeHtml(shortenMiddle(name, 60)),
+        COLORS.textHint, escapeHtml(shortenMiddle(dir, 84)))
 end
 
 local WARNING_COLOR = "rgb(220, 170, 90)"
@@ -2081,7 +2239,7 @@ local function statusCardHtml(status)
     local line3, line3Color = status.totals, COLORS.textHint
     if status.otherCopy then
         line1, line1Color = "Automatic logging runs from another copy", COLORS.textPrimary
-        line2 = shortenMiddle(status.otherDir or "of Time Tracker", 52)
+        line2 = shortenMiddle(status.otherDir or "of Time Tracker", 84)
         line3, line3Color = "Uninstall it there before installing this one", WARNING_COLOR
     else
         if status.installed then
@@ -2108,6 +2266,260 @@ local function statusCardHtml(status)
         line3Color, escapeHtml(line3))
 end
 
+-- A table cell: "3h 12m", "45m", "<1m", or "-" for nothing
+local function cellDuration(seconds)
+    seconds = seconds or 0
+    if seconds <= 0 then
+        return "-"
+    elseif seconds < 60 then
+        return "<1m"
+    end
+    return formatDuration(seconds)
+end
+
+-- The two lines under the Hours table: the working time, then what it leaves out
+local function totalLines(report)
+    local total = report.total
+    local active, render = total.active or 0, total.render or 0
+    local idle, away = total.idle or 0, total.away or 0
+    if active + render + idle + away <= 0 then
+        return "No time logged in this period", ""
+    end
+
+    local line = "No working time in this period"
+    if active + render > 0 then
+        line = "Work " .. formatDuration(active + render)
+        if active > 0 and render > 0 then
+            line = line .. string.format("   (active %s + render %s)", formatDuration(active), formatDuration(render))
+        end
+    end
+
+    local left = {}
+    if idle > 0 then
+        left[#left + 1] = "idle " .. formatDuration(idle)
+    end
+    if away > 0 then
+        left[#left + 1] = "away " .. formatDuration(away)
+    end
+    local note = #left > 0 and ("Not counted as work: " .. table.concat(left, ", ") .. ".") or ""
+    if report.openSeconds > 0 then
+        note = note .. (note ~= "" and " " or "") .. "Includes " .. formatDuration(report.openSeconds)
+            .. " still in progress, which Export leaves out until it is written."
+    end
+    return line, note
+end
+
+-- A palette color ("rgb(120, 120, 120)") as the table a tree row takes
+local function treeColor(cssColor)
+    local r, g, b = tostring(cssColor):match("rgb%(%s*(%d+)%s*,%s*(%d+)%s*,%s*(%d+)%s*%)")
+    if not r then
+        return nil
+    end
+    return { R = r / 255, G = g / 255, B = b / 255, A = 1 }
+end
+
+-- Seconds on a clock that keeps running while Resolve works, for timing
+local function clockNow()
+    if bmd and bmd.gettime then
+        return bmd.gettime()
+    end
+    return os.clock()
+end
+
+local function sectionLabel(ui, text)
+    return ui:Label{
+        Text = text,
+        Font = ui:Font{ PixelSize = 12 },
+        StyleSheet = SECTION_HEADER_STYLE,
+        Weight = 0,
+    }
+end
+
+-- One line of text with a fixed height. A label normally demands room for
+-- its whole text; the explicit minimum width lifts that, so a line that is
+-- too long is cut off at the right edge instead of widening the window.
+local function lineLabel(ui, id, pixelSize, style)
+    return ui:Label{
+        ID = id,
+        Text = "",
+        Font = ui:Font{ PixelSize = pixelSize },
+        MinimumSize = {100, 20},
+        MaximumSize = {UNBOUNDED, 20},
+        StyleSheet = style,
+        Weight = 0,
+    }
+end
+
+local function hoursPage(ui)
+    return {
+        ui:HGroup{
+            Weight = 0,
+            Spacing = 8,
+            ui:Label{
+                Text = "Period",
+                Font = ui:Font{ PixelSize = 12 },
+                Weight = 0,
+            },
+            ui:ComboBox{
+                ID = "PeriodCombo",
+                MinimumSize = {140, 33},
+                MaximumSize = {140, 33},
+                Weight = 0,
+            },
+            ui:HGap(12),
+            ui:Label{
+                Text = "Group by",
+                Font = ui:Font{ PixelSize = 12 },
+                Weight = 0,
+            },
+            ui:ComboBox{
+                ID = "GroupCombo",
+                MinimumSize = {120, 33},
+                MaximumSize = {120, 33},
+                Weight = 0,
+            },
+            ui:HGap(0, 1),
+            ui:Button{
+                ID = "ExportButton",
+                Text = "Export",
+                MinimumSize = {110, 33},
+                MaximumSize = {110, 33},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.BUTTON_SECONDARY,
+                Weight = 0,
+            },
+        },
+
+        ui:VGap(12),
+
+        ui:Tree{
+            ID = "ReportTree",
+            Weight = 0,
+            SortingEnabled = false,  -- rows are sorted before they are added: Tree sorting compares text
+            Font = ui:Font{ PixelSize = 12 },
+            MinimumSize = {300, CONFIG.REPORT_TREE_HEIGHT},
+            MaximumSize = {UNBOUNDED, CONFIG.REPORT_TREE_HEIGHT},
+            StyleSheet = STYLES.TREE,
+            Events = {
+                ItemExpanded = true,
+            },
+        },
+
+        ui:VGap(10),
+
+        lineLabel(ui, "TotalLabel", 13, TOTAL_STYLE),
+        lineLabel(ui, "TotalNote", 11, HINT_STYLE),
+    }
+end
+
+local function statusPage(ui)
+    return {
+        sectionLabel(ui, "Automatic Logging"),
+
+        ui:VGap(8),
+
+        ui:Label{
+            ID = "StatusCard",
+            Text = "",
+            WordWrap = true,
+            MinimumSize = {330, 76},
+            StyleSheet = CARD_STYLE,
+            Weight = 0,
+        },
+
+        ui:VGap(12),
+
+        ui:HGroup{
+            Weight = 0,
+            ui:Button{
+                ID = "InstallButton",
+                Text = "Install Automatic Logging",
+                MinimumSize = {325, 45},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.BUTTON_PRIMARY,
+            },
+        },
+    }
+end
+
+local function settingsPage(ui, prefs)
+    return {
+        sectionLabel(ui, "Options"),
+
+        ui:VGap(8),
+
+        ui:HGroup{
+            Weight = 0,
+            ui:Label{
+                Text = "Count as idle after",
+                Font = ui:Font{ PixelSize = 12 },
+                Weight = 0,
+            },
+            ui:LineEdit{
+                ID = "IdleEdit",
+                Text = tostring(prefs.idleMinutes),
+                MinimumSize = {56, 33},
+                MaximumSize = {56, 33},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.INPUT,
+                Weight = 0,
+            },
+            ui:Label{
+                Text = "minutes without input",
+                Font = ui:Font{ PixelSize = 12 },
+                Weight = 1,
+            },
+        },
+
+        ui:VGap(8),
+
+        ui:VGroup{
+            Weight = 0,
+            ui:CheckBox{
+                ID = "FocusCheck",
+                Text = "Mark time in other apps as away",
+                Checked = prefs.trackFocus,
+                Font = ui:Font{ PixelSize = 11 },
+            },
+        },
+
+        ui:VGap(20),
+
+        sectionLabel(ui, "Log Folder"),
+
+        ui:VGap(8),
+
+        ui:Label{
+            ID = "FolderCard",
+            Text = folderCardHtml(prefs),
+            MinimumSize = {330, 58},
+            StyleSheet = CARD_STYLE,
+            Weight = 0,
+        },
+
+        ui:VGap(8),
+
+        ui:HGroup{
+            Weight = 0,
+            ui:Button{
+                ID = "ChooseButton",
+                Text = "Change Folder",
+                MinimumSize = {155, 40},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.BUTTON_SECONDARY,
+            },
+            ui:HGap(3),
+            ui:Button{
+                ID = "OpenButton",
+                Text = "Open Folder",
+                MinimumSize = {155, 40},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.BUTTON_TERTIARY,
+            },
+        },
+    }
+end
+
 local function runDialog(ctx, P)
     local ui, dispatcher, fusion = ctx.ui, ctx.dispatcher, ctx.fusion
     local prefs = loadPrefs()
@@ -2123,6 +2535,12 @@ local function runDialog(ctx, P)
         os.remove(hookPath)
     end
 
+    local pages = {
+        { id = "PageHours", nav = "Hours", content = hoursPage(ui) },
+        { id = "PageStatus", nav = "Status", content = statusPage(ui) },
+        { id = "PageSettings", nav = "Settings", content = settingsPage(ui, prefs) },
+    }
+
     local dialog = dispatcher:AddWindow({
         ID = 'TimeTrackerDialog',
         WindowTitle = SCRIPT_INFO.NAME,
@@ -2134,193 +2552,10 @@ local function runDialog(ctx, P)
     }, ui:VGroup{
         ID = 'DialogContent',
         MinimumSize = {CONFIG.DIALOG_WIDTH, 0},
-        MaximumSize = {CONFIG.DIALOG_WIDTH, 16777215},  -- width pinned, height auto (fitDialogHeight)
+        MaximumSize = {CONFIG.DIALOG_WIDTH, UNBOUNDED},  -- width pinned, height auto (fitDialogHeight)
         Spacing = 0,
 
-        ui:HGroup{
-            ID = 'MainContent',
-            Weight = 0,
-            Spacing = 0,
-            ui:HGap(28),
-
-            ui:VGroup{
-                ID = 'root',
-
-                ui:VGap(28),
-
-                ui:Label{
-                    Text = "Log Folder",
-                    Font = ui:Font{ PixelSize = 12 },
-                    StyleSheet = SECTION_HEADER_STYLE,
-                    Weight = 0,
-                },
-
-                ui:VGap(8),
-
-                ui:Label{
-                    ID = "FolderCard",
-                    Text = folderCardHtml(prefs.outputDir),
-                    MinimumSize = {330, 58},
-                    StyleSheet = CARD_STYLE,
-                    Weight = 0,
-                },
-
-                ui:VGap(8),
-
-                ui:HGroup{
-                    Weight = 0,
-                    ui:Button{
-                        ID = "ChooseButton",
-                        Text = "Choose Folder",
-                        MinimumSize = {155, 40},
-                        Font = ui:Font{ PixelSize = 12 },
-                        StyleSheet = STYLES.BUTTON_SECONDARY,
-                    },
-                    ui:HGap(3),
-                    ui:Button{
-                        ID = "OpenButton",
-                        Text = "Open Folder",
-                        MinimumSize = {155, 40},
-                        Font = ui:Font{ PixelSize = 12 },
-                        StyleSheet = STYLES.BUTTON_TERTIARY,
-                    },
-                },
-
-                ui:VGap(20),
-
-                ui:Label{
-                    Text = "Export",
-                    Font = ui:Font{ PixelSize = 12 },
-                    StyleSheet = SECTION_HEADER_STYLE,
-                    Weight = 0,
-                },
-
-                ui:VGap(8),
-
-                ui:HGroup{
-                    Weight = 0,
-                    ui:Label{
-                        Text = "Period:",
-                        Font = ui:Font{ PixelSize = 12 },
-                        MinimumSize = {110, 20},
-                        Weight = 0,
-                    },
-                    ui:ComboBox{
-                        ID = "PeriodCombo",
-                        MinimumSize = {220, 33},
-                        Weight = 1,
-                    },
-                },
-
-                ui:VGap(8),
-
-                ui:HGroup{
-                    Weight = 0,
-                    ui:Button{
-                        ID = "ExportButton",
-                        Text = "Export",
-                        MinimumSize = {325, 40},
-                        Font = ui:Font{ PixelSize = 12 },
-                        StyleSheet = STYLES.BUTTON_SECONDARY,
-                    },
-                },
-
-                ui:VGap(20),
-
-                ui:Label{
-                    Text = "Options",
-                    Font = ui:Font{ PixelSize = 12 },
-                    StyleSheet = SECTION_HEADER_STYLE,
-                    Weight = 0,
-                },
-
-                ui:VGap(8),
-
-                ui:HGroup{
-                    Weight = 0,
-                    ui:Label{
-                        Text = "Count as idle after",
-                        Font = ui:Font{ PixelSize = 12 },
-                        Weight = 0,
-                    },
-                    ui:LineEdit{
-                        ID = "IdleEdit",
-                        Text = tostring(prefs.idleMinutes),
-                        MinimumSize = {56, 33},
-                        MaximumSize = {56, 33},
-                        Font = ui:Font{ PixelSize = 12 },
-                        StyleSheet = STYLES.INPUT,
-                        Weight = 0,
-                    },
-                    ui:Label{
-                        Text = "minutes without input",
-                        Font = ui:Font{ PixelSize = 12 },
-                        Weight = 1,
-                    },
-                },
-
-                ui:VGap(8),
-
-                ui:VGroup{
-                    Weight = 0,
-                    ui:CheckBox{
-                        ID = "FocusCheck",
-                        Text = "Mark time in other apps as away",
-                        Checked = prefs.trackFocus,
-                        Font = ui:Font{ PixelSize = 11 },
-                    },
-                    ui:CheckBox{
-                        ID = "TimelineCheck",
-                        Text = "Track time per timeline",
-                        Checked = prefs.trackTimeline,
-                        Font = ui:Font{ PixelSize = 11 },
-                    },
-                    ui:CheckBox{
-                        ID = "RenderCheck",
-                        Text = "Log render jobs",
-                        Checked = prefs.trackRenders,
-                        Font = ui:Font{ PixelSize = 11 },
-                    },
-                },
-
-                ui:VGap(20),
-
-                ui:Label{
-                    Text = "Status",
-                    Font = ui:Font{ PixelSize = 12 },
-                    StyleSheet = SECTION_HEADER_STYLE,
-                    Weight = 0,
-                },
-
-                ui:VGap(8),
-
-                ui:Label{
-                    ID = "StatusCard",
-                    Text = "",
-                    WordWrap = true,
-                    MinimumSize = {330, 76},
-                    StyleSheet = CARD_STYLE,
-                    Weight = 0,
-                },
-
-                ui:VGap(16),
-
-                ui:HGroup{
-                    Weight = 0,
-                    ui:Button{
-                        ID = "InstallButton",
-                        Text = "Install Automatic Logging",
-                        MinimumSize = {325, 45},
-                        Font = ui:Font{ PixelSize = 12 },
-                        StyleSheet = STYLES.BUTTON_PRIMARY,
-                    },
-                },
-
-                ui:VGap(28),
-            },  -- closes root VGroup
-
-            ui:HGap(28),
-        },  -- closes MainContent HGroup
+        utils.createSidebarLayout(ui, { pages = pages }),  -- the dialog's MainContent
 
         ui:VGap(0, 1),  -- stretch absorbs surplus height, pins footer to bottom
 
@@ -2332,45 +2567,34 @@ local function runDialog(ctx, P)
 
     utils.applyDialogPlatformAttributes(dialog)
 
-    local folderCard = dialog:Find("FolderCard")
+    local periodCombo = dialog:Find("PeriodCombo")
+    local groupCombo = dialog:Find("GroupCombo")
+    local reportTree = dialog:Find("ReportTree")
+    local totalLabel = dialog:Find("TotalLabel")
+    local totalNote = dialog:Find("TotalNote")
     local statusCard = dialog:Find("StatusCard")
-    local openButton = dialog:Find("OpenButton")
     local installButton = dialog:Find("InstallButton")
     local idleEdit = dialog:Find("IdleEdit")
     local focusCheck = dialog:Find("FocusCheck")
-    local timelineCheck = dialog:Find("TimelineCheck")
-    local renderCheck = dialog:Find("RenderCheck")
-    local periodCombo = dialog:Find("PeriodCombo")
-    local exportButton = dialog:Find("ExportButton")
+    local folderCard = dialog:Find("FolderCard")
 
-    for _, period in ipairs(EXPORT_PERIODS) do
+    for _, period in ipairs(PERIODS) do
         periodCombo:AddItem(period.label)
     end
-    periodCombo.CurrentIndex = (exportPeriodIndex(prefs.exportPeriod)
-        or exportPeriodIndex(DEFAULT_EXPORT_PERIOD)) - 1  -- CurrentIndex is 0-based
+    periodCombo.CurrentIndex = (indexOfId(PERIODS, prefs.reportPeriod)
+        or indexOfId(PERIODS, DEFAULT_PERIOD)) - 1  -- CurrentIndex is 0-based
+    for _, group in ipairs(REPORT_GROUPS) do
+        groupCombo:AddItem(group.label)
+    end
+    groupCombo.CurrentIndex = (indexOfId(REPORT_GROUPS, prefs.reportGroup)
+        or indexOfId(REPORT_GROUPS, DEFAULT_GROUP)) - 1
 
     local function selectedPeriod()
-        return EXPORT_PERIODS[(tonumber(periodCombo.CurrentIndex) or 0) + 1] or EXPORT_PERIODS[1]
+        return PERIODS[(tonumber(periodCombo.CurrentIndex) or 0) + 1] or PERIODS[1]
     end
 
-    local function refresh()
-        local status = getStatus(P, hookPath, prefs)
-        folderCard.Text = folderCardHtml(prefs.outputDir)
-        statusCard.Text = statusCardHtml(status)
-        openButton.Enabled = prefs.outputDir ~= ""
-        exportButton.Enabled = prefs.outputDir ~= ""
-        exportButton.StyleSheet = prefs.outputDir ~= "" and STYLES.BUTTON_SECONDARY or STYLES.BUTTON_DISABLED
-        if status.installed then
-            installButton.Text = "Uninstall Automatic Logging"
-            installButton.Enabled = true
-            installButton.StyleSheet = STYLES.BUTTON_SECONDARY
-        else
-            local canInstall = prefs.outputDir ~= "" and not status.otherCopy
-            installButton.Text = "Install Automatic Logging"
-            installButton.Enabled = canInstall
-            installButton.StyleSheet = canInstall and STYLES.BUTTON_PRIMARY or STYLES.BUTTON_DISABLED
-        end
-        return status
+    local function selectedGroup()
+        return REPORT_GROUPS[(tonumber(groupCombo.CurrentIndex) or 0) + 1] or REPORT_GROUPS[1]
     end
 
     -- Every option is saved the moment it changes: the running logger
@@ -2381,16 +2605,126 @@ local function runDialog(ctx, P)
             prefs.idleMinutes = minutes
         end
         prefs.trackFocus = focusCheck.Checked and true or false
-        prefs.trackTimeline = timelineCheck.Checked and true or false
-        prefs.trackRenders = renderCheck.Checked and true or false
-        prefs.exportPeriod = selectedPeriod().id
+        prefs.reportPeriod = selectedPeriod().id
+        prefs.reportGroup = selectedGroup().id
         savePrefs(prefs)
+    end
+
+    -- ------------------------------------------------------------------
+    -- Hours page
+    -- ------------------------------------------------------------------
+
+    -- The name column takes what the five hours columns, the frame and
+    -- the scroll bar leave of the page width
+    local nameColumnWidth = utils.getSidebarContentWidth(CONFIG.DIALOG_WIDTH)
+        - 5 * CONFIG.REPORT_VALUE_WIDTH - 24
+    local dimColor = treeColor(COLORS.textHint)
+    reportTree.AlternatingRowColors = true
+
+    -- What the table shows now. A combo box echoes a change made from code
+    -- as an event, so the handlers compare against this before working.
+    local shown = { period = nil, group = nil, report = nil }
+
+    -- The script runs in its own process, so every cell written is a round
+    -- trip to Resolve. The table therefore starts with as little as it can:
+    -- each row gets only the first line underneath it, enough to make it
+    -- openable, and the rest are added when the row is opened.
+    local unopened = {}  -- row label -> { item, children } still waiting to be added
+
+    -- Text goes on before the line joins the tree
+    local function addReportLine(row, parent)
+        local item = reportTree:NewItem()
+        item.Text[0] = row.label
+        item.Text[1] = cellDuration(workSeconds(row.seconds))
+        item.Text[2] = cellDuration(row.seconds.active)
+        item.Text[3] = cellDuration(row.seconds.render)
+        item.Text[4] = cellDuration(row.seconds.idle)
+        item.Text[5] = cellDuration(row.seconds.away)
+        if parent then
+            parent:AddChild(item)
+        else
+            reportTree:AddTopLevelItem(item)
+        end
+        return item
+    end
+
+    -- Returns the number of lines added
+    local function fillReportTree(view, group)
+        reportTree:Clear()
+        reportTree:SetHeaderLabels({ group.label, "Work", "Active", "Render", "Idle", "Away" })
+        reportTree.ColumnWidth[0] = nameColumnWidth
+        for column = 1, 4 do
+            reportTree.ColumnWidth[column] = CONFIG.REPORT_VALUE_WIDTH
+        end
+
+        unopened = {}
+        local lines = 0
+        for _, row in ipairs(foldRows(view.rows, CONFIG.REPORT_MAX_ROWS, group.rest)) do
+            local item = addReportLine(row, nil)
+            lines = lines + 1
+            if dimColor then
+                -- Idle and away are not working time
+                item.TextColor[4] = dimColor
+                item.TextColor[5] = dimColor
+            end
+            if row.children[1] then
+                addReportLine(row.children[1], item)
+                lines = lines + 1
+            end
+            if #row.children > 1 then
+                unopened[row.label] = { item = item, children = row.children }
+            end
+        end
+        return lines
+    end
+
+    -- A row is opened for the first time: add the lines that were left out
+    function dialog.On.ReportTree.ItemExpanded(ev)
+        local label = ev.item and tostring(ev.item.Text[0])
+        local waiting = label and unopened[label]
+        if not waiting then
+            return
+        end
+        unopened[label] = nil
+        for index = 2, #waiting.children do
+            addReportLine(waiting.children[index], waiting.item)
+        end
+    end
+
+    -- Fill the table for the chosen period and grouping. reload reads the
+    -- daily files again; without it the report in memory is regrouped.
+    local function showReport(reload)
+        local period, group = selectedPeriod(), selectedGroup()
+        local started = clockNow()
+        local wasRead = false
+        if reload or not shown.report or shown.period ~= period.id then
+            local fromDay, toDay = periodRange(period.id, os.time())
+            local journal = loggerState(P) and utils.readJSONFile(P.journal) or nil
+            local report, err = loadReport(logDir(prefs), fromDay, toDay, journal)
+            if not report then
+                utils.printWarning("Could not read the log folder: " .. tostring(err))
+                report = newReport()
+            end
+            shown.report = report
+            wasRead = true
+        end
+        local readDone = clockNow()
+
+        local report = shown.report
+        local lines = fillReportTree(reportView(report, group.id), group)
+        shown.period, shown.group = period.id, group.id
+        totalLabel.Text, totalNote.Text = totalLines(report)
+
+        print(string.format("Hours: %s by %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms",
+            period.label, group.label:lower(), report.days, report.rows,
+            wasRead and string.format(" read in %.0f ms", (readDone - started) * 1000) or "",
+            lines, (clockNow() - readDone) * 1000))
     end
 
     local function exportLogs()
         collectAndSave()
         local period = selectedPeriod()
-        local result, err = runExport(prefs.outputDir, period.id, os.time())
+        local result, err = runExport(logDir(prefs), period.id, os.time())
         if not result then
             utils.printWarning(err)
             utils.showWarningDialog(ui, dispatcher, err, SCRIPT_INFO.NAME)
@@ -2400,28 +2734,56 @@ local function runDialog(ctx, P)
         utils.openFolder(result.dir)
     end
 
-    local function chooseFolder()
-        local path = utils.promptForOutputDirectory(fusion)
-        if not path then
-            return
+    function dialog.On.PeriodCombo.CurrentIndexChanged(ev)
+        if selectedPeriod().id ~= shown.period then
+            showReport(true)
+            collectAndSave()
         end
-        prefs.outputDir = path
-        collectAndSave()
-        print("Log folder: " .. path)
-        refresh()
+    end
+
+    function dialog.On.GroupCombo.CurrentIndexChanged(ev)
+        if selectedGroup().id ~= shown.group then
+            showReport(false)
+            collectAndSave()
+        end
+    end
+
+    function dialog.On.ExportButton.Clicked(ev)
+        utils.runWithDialogBusy(dialog, exportLogs)
+    end
+
+    -- ------------------------------------------------------------------
+    -- Status page
+    -- ------------------------------------------------------------------
+
+    local function refreshStatus()
+        local status = getStatus(P, hookPath, prefs)
+        statusCard.Text = statusCardHtml(status)
+        if status.installed then
+            installButton.Text = "Uninstall Automatic Logging"
+            installButton.Enabled = true
+            installButton.StyleSheet = STYLES.BUTTON_SECONDARY
+        else
+            local canInstall = not status.otherCopy
+            installButton.Text = "Install Automatic Logging"
+            installButton.Enabled = canInstall
+            installButton.StyleSheet = canInstall and STYLES.BUTTON_PRIMARY or STYLES.BUTTON_DISABLED
+        end
+        return status
     end
 
     local function toggleInstall()
         local hookOwnedBy = hookOwner(P, hookPath)
         if hookOwnedBy == "other" then
-            refresh()  -- another copy installed its hook while this dialog was open
+            refreshStatus()  -- another copy installed its hook while this dialog was open
             return
         end
         if hookOwnedBy == "this" then
             uninstall(P, hookPath)
             utils.printSuccess("Automatic logging removed")
         else
-            local ok, err = ensureOutputDir(prefs.outputDir)
+            collectAndSave()  -- the logger reads the options from the settings file
+            local ok, err = ensureOutputDir(logDir(prefs))
             if ok then
                 ok, err = installHook(P, hookPath)
             end
@@ -2431,13 +2793,14 @@ local function runDialog(ctx, P)
             end
             if not ok then
                 utils.printError(err)
-                refresh()
+                refreshStatus()
                 utils.showErrorDialog(ui, dispatcher, err, SCRIPT_INFO.NAME)
                 return
             end
             utils.printSuccess("Logger started")
+            print("Log folder: " .. logDir(prefs))
         end
-        local status = refresh()
+        local status = refreshStatus()
         if status.outputError then
             utils.showWarningDialog(ui, dispatcher,
                 "The logger cannot write to the log folder. Check that the folder exists and that macOS allows "
@@ -2446,38 +2809,74 @@ local function runDialog(ctx, P)
         end
     end
 
+    function dialog.On.InstallButton.Clicked(ev)
+        utils.runWithDialogBusy(dialog, toggleInstall)
+    end
+
+    -- ------------------------------------------------------------------
+    -- Settings page
+    -- ------------------------------------------------------------------
+
+    local function chooseFolder()
+        local path = utils.promptForOutputDirectory(fusion)
+        if not path then
+            return
+        end
+        -- The default folder is stored as "no choice", see logDir
+        prefs.outputDir = path ~= defaultLogDir() and path or ""
+        collectAndSave()
+        print("Log folder: " .. logDir(prefs))
+        folderCard.Text = folderCardHtml(prefs)
+        shown.report = nil  -- the Hours page reads the new folder
+    end
+
+    local function openLogFolder()
+        local dir = logDir(prefs)
+        local ok, err = ensureOutputDir(dir)  -- the folder may not exist before the first Install
+        if not ok then
+            utils.printWarning(err)
+            utils.showWarningDialog(ui, dispatcher, err, SCRIPT_INFO.NAME)
+            return
+        end
+        utils.openFolder(dir)
+    end
+
+    function dialog.On.IdleEdit.TextChanged(ev) collectAndSave() end
+    function dialog.On.FocusCheck.Clicked(ev) collectAndSave() end
+
     function dialog.On.ChooseButton.Clicked(ev)
         utils.runWithDialogBusy(dialog, chooseFolder)
     end
 
     function dialog.On.OpenButton.Clicked(ev)
-        if prefs.outputDir ~= "" and utils.directoryExists(prefs.outputDir) then
-            utils.openFolder(prefs.outputDir)
-        end
+        utils.runWithDialogBusy(dialog, openLogFolder)
     end
 
-    function dialog.On.IdleEdit.TextChanged(ev) collectAndSave() end
-    function dialog.On.FocusCheck.Clicked(ev) collectAndSave() end
-    function dialog.On.TimelineCheck.Clicked(ev) collectAndSave() end
-    function dialog.On.RenderCheck.Clicked(ev) collectAndSave() end
-
-    function dialog.On.InstallButton.Clicked(ev)
-        utils.runWithDialogBusy(dialog, toggleInstall)
-    end
-
-    function dialog.On.ExportButton.Clicked(ev)
-        utils.runWithDialogBusy(dialog, exportLogs)
-    end
+    -- ------------------------------------------------------------------
 
     function dialog.On.TimeTrackerDialog.Close(ev)
         collectAndSave()
         dispatcher:ExitLoop()
     end
 
-    local status = refresh()
+    local status = refreshStatus()
     print(installLine(status))
     print(loggerLine(status))
     print(status.totals)
+
+    -- Opens on the hours once logging is set up, on the Install button before
+    utils.wireSidebarPages(dialog, CONFIG.DIALOG_WIDTH, pages, {
+        initial = status.installed and PAGE_HOURS or PAGE_STATUS,
+        onShow = function(index)
+            -- Every visit shows current numbers
+            if index == PAGE_HOURS then
+                showReport(true)
+            elseif index == PAGE_STATUS then
+                refreshStatus()
+            end
+        end,
+    })
+    showReport(true)
 
     if not utils.fitDialogHeight(dialog, CONFIG.DIALOG_WIDTH) then
         dialog:Resize({CONFIG.DIALOG_WIDTH, CONFIG.DIALOG_FALLBACK_HEIGHT})
@@ -2491,7 +2890,7 @@ local function runDialog(ctx, P)
 end
 
 -- ============================================================================
--- SELF TEST (span engine and CSV helpers; needs no Resolve)
+-- SELF TEST (span engine, CSV helpers and reports; needs no Resolve)
 -- ============================================================================
 
 local function runSelfTest()
@@ -2506,7 +2905,7 @@ local function runSelfTest()
         end
     end
 
-    local cfg = { idleSeconds = 300, trackFocus = true, trackTimeline = true, checkpointSeconds = 900, gapSeconds = 120 }
+    local cfg = { idleSeconds = 300, trackFocus = true, checkpointSeconds = 900, gapSeconds = 120 }
     -- Noon on a fixed local date keeps most cases clear of midnight
     local base = os.time({ year = 2026, month = 3, day = 10, hour = 12, min = 0, sec = 0 })
 
@@ -2547,13 +2946,12 @@ local function runSelfTest()
     E, rows = drive(base, base + 10, function() return { front = false, idle = 999 } end)
     check("away outranks idle", E.span.state == "away")
     E, rows = drive(base, base + 10, function() return { front = false } end, nil,
-        { idleSeconds = 300, trackFocus = false, trackTimeline = true, checkpointSeconds = 900, gapSeconds = 120 })
+        { idleSeconds = 300, trackFocus = false, checkpointSeconds = 900, gapSeconds = 120 })
     check("focus tracking off: other apps count as active", E.span.state == "active")
 
-    -- Timeline tracking off
-    E, rows = drive(base, base + 100, function(t) return { timeline = t < base + 50 and "T1" or "T2" } end, nil,
-        { idleSeconds = 300, trackFocus = true, trackTimeline = false, checkpointSeconds = 900, gapSeconds = 120 })
-    check("timeline tracking off: no split, blank column", #rows == 0 and E.span.timeline == "")
+    -- A timeline change always splits the span
+    E, rows = drive(base, base + 100, function(t) return { timeline = t < base + 50 and "T1" or "T2" } end)
+    check("timeline change closes one row", #rows == 1 and rows[1].timeline == "T1" and E.span.timeline == "T2")
 
     -- Checkpoint
     E, rows = drive(base, base + 1000, function() return {} end)
@@ -2718,7 +3116,7 @@ local function runSelfTest()
         readFile(hookFile) == nil and not utils.directoryExists(orphan.dataDir))
     os.remove(hookFile)
 
-    -- Export periods (21 November 2026 is a Saturday)
+    -- Periods (21 November 2026 is a Saturday)
     local function range(id, year, month, dayOfMonth)
         local from, to = periodRange(id, os.time({ year = year, month = month, day = dayOfMonth, hour = 9 }))
         return tostring(from) .. ".." .. tostring(to)
@@ -2733,24 +3131,142 @@ local function runSelfTest()
     check("last month can cross the year", range("last_month", 2027, 1, 1) == "2026-12-01..2026-12-31",
         range("last_month", 2027, 1, 1))
     check("all time has no bounds", range("all", 2026, 11, 21) == "nil..nil")
+    check("today is a single day", range("today", 2026, 11, 21) == "2026-11-21..2026-11-21")
 
-    -- Export summary: one row per day, project and timeline
-    local summary = newSummary()
-    for _, line in ipairs({
+    -- Log folder: the default until another one is chosen
+    check("no folder chosen means the default folder", logDir(normalizeSettings(nil)) == defaultLogDir()
+        and defaultLogDir("/Users/x") == "/Users/x/Documents/Resolve Time Tracker", defaultLogDir("/Users/x"))
+    check("a chosen folder is used as it is",
+        logDir(normalizeSettings({ outputDir = "/Volumes/Work/Logs" })) == "/Volumes/Work/Logs")
+
+    -- Report: one cell per day, project, timeline and page
+    local timeLines = {
         csvLine({ "2026-03-10", "s", "e", 1800, "active", "Acme, Spring", "Cut 1", "edit", "id", "change" }),
         csvLine({ "2026-03-10", "s", "e", 5400, "active", "Acme, Spring", "Cut 1", "color", "id", "change" }),
+        csvLine({ "2026-03-10", "s", "e", 3600, "active", "Acme, Spring", "Cut 1", "edit", "id", "checkpoint" }),
         csvLine({ "2026-03-10", "s", "e", 900, "render", "Acme, Spring", "Cut 1", "deliver", "id", "change" }),
         csvLine({ "2026-03-10", "s", "e", 600, "away", "Acme, Spring", "Cut 2", "edit", "id", "change" }),
         csvLine({ "2026-03-11", "s", "e", 3600, "idle", "Other", "", "edit", "id", "stopped" }),
-    }) do
-        addToSummary(summary, parseCsvLine(line))
+        csvLine({ "2026-03-11", "s", "e", 7200, "active", "Other", "", "edit", "id", "stopped" }),
+    }
+    local report = newReport()
+    for _, line in ipairs(timeLines) do
+        addToReport(report, parseCsvLine(line))
     end
-    local summaryText = summaryCsv(summary)
-    check("summary groups by day, project and timeline", #summary.rows == 3, #summary.rows)
-    check("summary hours add up",
-        summaryText:find('2026-03-10,"Acme, Spring",Cut 1,2.000,0.250,0.000,0.000\n', 1, true) ~= nil, summaryText)
-    check("summary totals hold every second", summary.total.active == 7200 and summary.total.render == 900
-        and summary.total.away == 600 and summary.total.idle == 3600)
+    check("report keeps one cell per day, project, timeline and page", #report.cells == 5 and report.rows == 7,
+        #report.cells)
+    check("report totals hold every second", report.total.active == 18000 and report.total.render == 900
+        and report.total.away == 600 and report.total.idle == 3600)
+
+    local summaryText = summaryCsv(report)
+    check("summary carries the page",
+        summaryText:find(SUMMARY_HEADER .. "\n", 1, true) == 1
+        and summaryText:find('2026-03-10,"Acme, Spring",Cut 1,edit,1.500,0.000,0.000,0.000\n', 1, true) ~= nil
+        and summaryText:find('2026-03-10,"Acme, Spring",Cut 1,deliver,0.000,0.250,0.000,0.000\n', 1, true) ~= nil,
+        summaryText)
+
+    -- Views of the same report
+    local function addsUp(view)
+        local sums = {}
+        for _, row in ipairs(view.rows) do
+            local childSums = {}
+            for _, child in ipairs(row.children) do
+                for state, seconds in pairs(child.seconds) do
+                    childSums[state] = (childSums[state] or 0) + seconds
+                end
+            end
+            for state, seconds in pairs(row.seconds) do
+                sums[state] = (sums[state] or 0) + seconds
+                if childSums[state] ~= seconds then
+                    return false
+                end
+            end
+        end
+        for _, state in ipairs(STATE_ORDER) do
+            if (sums[state] or 0) ~= (report.total[state] or 0) then
+                return false
+            end
+        end
+        return true
+    end
+
+    local byProject = reportView(report, "project")
+    check("by project: most worked first, timelines underneath", #byProject.rows == 2
+        and byProject.rows[1].label == "Acme, Spring" and workSeconds(byProject.rows[1].seconds) == 11700
+        and #byProject.rows[1].children == 2 and byProject.rows[1].children[1].label == "Cut 1"
+        and byProject.rows[1].children[2].seconds.away == 600)
+    check("a row without a timeline is named", byProject.rows[2].children[1].label == "(no timeline)",
+        byProject.rows[2].children[1].label)
+
+    local byDay = reportView(report, "day")
+    check("by day: newest first, projects underneath", #byDay.rows == 2 and byDay.rows[1].key == "2026-03-11"
+        and byDay.rows[1].label:match("^%a+ 11 %a+ 2026$") ~= nil and #byDay.rows[2].children == 1
+        and byDay.rows[2].children[1].label == "Acme, Spring", byDay.rows[1].label)
+
+    local byPage = reportView(report, "page")
+    check("by page: most worked first, projects underneath", #byPage.rows == 3 and byPage.rows[1].label == "edit"
+        and workSeconds(byPage.rows[1].seconds) == 12600 and byPage.rows[2].label == "color"
+        and byPage.rows[3].label == "deliver" and byPage.rows[1].children[1].label == "Other")
+    check("every view adds up to the report total", addsUp(byProject) and addsUp(byDay) and addsUp(byPage))
+    local folded = foldRows(byPage.rows, 1, "More pages")
+    check("a long view folds its tail into one row", #folded == 2 and folded[1].label == "edit"
+        and folded[2].label == "More pages (2)" and folded[2].seconds.active == 5400
+        and folded[2].seconds.render == 900 and #folded[2].children == 0
+        and foldRows(byPage.rows, 3, "More pages") == byPage.rows, folded[2] and folded[2].label)
+
+    -- The span a running logger still has open
+    local openJournal = {
+        lastT = base + 600,
+        span = { start = base, state = "active", project = "P", timeline = "T", page = "edit" },
+    }
+    local open = openSpan(openJournal)
+    check("the open span is read from the journal", open ~= nil and open.seconds == 600
+        and open.date == "2026-03-10" and open.project == "P" and open.page == "edit")
+    check("no open span, nothing to add", openSpan(nil) == nil and openSpan({ lastT = base }) == nil
+        and openSpan({ lastT = base, span = { start = base, state = "active" } }) == nil)
+
+    -- Daily files on disk: report, open span and export
+    local logFolder = os.tmpname()
+    os.remove(logFolder)
+    utils.createDirectory(logFolder)
+    local dayOne, dayTwo = { TIME_HEADER }, { TIME_HEADER }
+    for index, line in ipairs(timeLines) do
+        local target = index <= 5 and dayOne or dayTwo
+        target[#target + 1] = line
+    end
+    writeFileAtomic(utils.joinPath(logFolder, "2026-03-10_time.csv"), table.concat(dayOne, "\n") .. "\n")
+    writeFileAtomic(utils.joinPath(logFolder, "2026-03-11_time.csv"), table.concat(dayTwo, "\n") .. "\n")
+
+    local fromDisk = loadReport(logFolder, nil, nil, nil)
+    check("report from daily files", fromDisk ~= nil and fromDisk.days == 2 and fromDisk.rows == 7
+        and fromDisk.total.active == 18000 and fromDisk.openSeconds == 0, fromDisk and fromDisk.rows)
+    local oneDay = loadReport(logFolder, "2026-03-10", "2026-03-10", openJournal)
+    check("a range reads its own days, plus the open span inside it", oneDay ~= nil and oneDay.days == 1
+        and oneDay.total.active == 10800 + 600 and oneDay.openSeconds == 600, oneDay and oneDay.total.active)
+    local otherDay = loadReport(logFolder, "2026-03-11", "2026-03-11", openJournal)
+    check("an open span outside the range is left out", otherDay ~= nil and otherDay.total.active == 7200
+        and otherDay.openSeconds == 0)
+    local nowhere = loadReport(logFolder .. "_missing", nil, nil, nil)
+    check("a log folder that does not exist yet is an empty report", nowhere ~= nil and nowhere.rows == 0
+        and #nowhere.cells == 0)
+
+    local exported, exportErr = runExport(logFolder, "all", base)
+    local exportDir = utils.joinPath(logFolder, CONFIG.EXPORT_FOLDER)
+    local exportedSummary = readFile(utils.joinPath(exportDir, "time_summary_all.csv")) or ""
+    local exportedRows = readFile(utils.joinPath(exportDir, "time_rows_all.csv")) or ""
+    check("export writes the summary and the rows", exported ~= nil and exported.timeRows == 7
+        and exported.days == 2 and #exported.files == 2 and exportedSummary == summaryText
+        and exportedRows == TIME_HEADER .. "\n" .. table.concat(timeLines, "\n") .. "\n", exportErr)
+    check("export of a period without logs says so", runExport(logFolder, "today", base + 30 * 86400) == nil)
+
+    for _, name in ipairs({ "time_summary_all.csv", "time_rows_all.csv" }) do
+        os.remove(utils.joinPath(exportDir, name))
+    end
+    os.remove(exportDir)
+    os.remove(utils.joinPath(logFolder, "2026-03-10_time.csv"))
+    os.remove(utils.joinPath(logFolder, "2026-03-11_time.csv"))
+    os.remove(logFolder)
+    check("the test log folder is cleaned up", not utils.directoryExists(logFolder))
 
     print()
     if failures == 0 then
@@ -2803,14 +3319,14 @@ if mode == "status" or mode == "export" then
     local prefs = readSettingsFile(PATHS) or normalizeSettings(nil)
 
     if mode == "export" then
-        local wanted = type(arg[2]) == "string" and arg[2] or DEFAULT_EXPORT_PERIOD
-        local period = EXPORT_PERIODS[exportPeriodIndex(wanted) or 0]
+        local wanted = type(arg[2]) == "string" and arg[2] or DEFAULT_PERIOD
+        local period = PERIODS[indexOfId(PERIODS, wanted) or 0]
         if not period then
             utils.printError("Unknown period: " .. wanted
-                .. ". Use this_week, last_week, this_month, last_month or all.")
+                .. ". Use today, this_week, last_week, this_month, last_month or all.")
             return
         end
-        local result, exportErr = runExport(prefs.outputDir, period.id, os.time())
+        local result, exportErr = runExport(logDir(prefs), period.id, os.time())
         if not result then
             utils.printError(exportErr)
             return
@@ -2825,7 +3341,7 @@ if mode == "status" or mode == "export" then
     if status.outputError then
         utils.printWarning("The logger cannot write to the log folder: " .. tostring(status.outputError))
     end
-    print("Log folder: " .. (prefs.outputDir ~= "" and prefs.outputDir or "(none chosen)"))
+    print("Log folder: " .. logDir(prefs))
     print(status.totals)
     return
 end

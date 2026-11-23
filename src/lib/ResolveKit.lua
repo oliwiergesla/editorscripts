@@ -220,6 +220,9 @@ ResolveKit.createFooter = UI.createFooter
 ResolveKit.fitDialogHeight = UI.fitDialogHeight
 ResolveKit.prewarmDialogSections = UI.prewarmDialogSections
 ResolveKit.toggleDialogSections = UI.toggleDialogSections
+ResolveKit.createSidebarLayout = UI.createSidebarLayout
+ResolveKit.wireSidebarPages = UI.wireSidebarPages
+ResolveKit.getSidebarContentWidth = UI.getSidebarContentWidth
 
 -- Theming (eager: detection is cached and pcall-guarded, worst case "gray").
 -- Scripts use `local STYLES, COLORS = utils.STYLES, utils.COLORS`.
