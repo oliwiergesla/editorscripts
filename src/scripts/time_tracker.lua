@@ -13,8 +13,8 @@ local SCRIPT_INFO = {
 
     Logs the time spent in DaVinci Resolve to daily CSV files, in the
     background, with no window open. This script is the control panel:
-    it shows the hours, holds the options and installs or removes the
-    automatic logger.
+    it shows the hours, holds the options and turns the automatic
+    logger on or off.
 
     Features:
         - One CSV row per continuous span of work: state, project,
@@ -23,14 +23,16 @@ local SCRIPT_INFO = {
           is in front) and render
         - A second CSV with one row per render job and its duration
         - Hours page: the logged time for a day, a week, a month or all
-          time, grouped by project, by day or by page
-        - Export: for the same periods, one small summary file (hours per
-          day, project, timeline and page) and one file of every row
+          time, grouped by project, by day or by page. Projects under a
+          chosen number of minutes can be left out of the table
+        - Export CSV: for the same periods, one small summary file (hours
+          per day, project, timeline and page) and one file of every row,
+          written to a folder chosen at export
         - Crash safe: the open span is journaled every few seconds and
           recovered on the next start
-        - Automatic start: Install writes a small startup hook
-          (time_tracker.scriptlib) into Resolve's Scripts folder. Resolve
-          loads it at launch, and it starts the logger as its own
+        - Automatic start: Enable Automatic Logging writes a small startup
+          hook (time_tracker.scriptlib) into Resolve's Scripts folder.
+          Resolve loads it at launch, and it starts the logger as its own
           background process (a loop inside Resolve would freeze it)
         - The logger never holds up a quit: it reads Resolve's own log
           before every script call and makes none for a few seconds once
@@ -39,18 +41,22 @@ local SCRIPT_INFO = {
 
     How it runs:
         - No arguments (Workspace > Scripts): opens the control dialog
-        - "run":      headless logger, started by the hook or by Install
-        - "status":   prints install and logger status to the console
+        - "run":      headless logger, started by the hook or when
+                      logging is enabled
+        - "status":   prints whether logging is on and what the logger is
+                      doing
         - "export":   writes the export files without the dialog. Takes a
                       period: today, this_week, last_week, this_month,
-                      last_month or all (this_month when left out)
+                      last_month or all (this_month when left out), then
+                      a folder (an Exports folder inside the log folder
+                      when left out)
         - "selftest": runs the built-in checks, no Resolve needed
 
     Files:
         - Logs go to Documents/Resolve Time Tracker unless another folder
           is chosen on the Settings page: YYYY-MM-DD_time.csv,
           YYYY-MM-DD_renders.csv and a README.md describing the columns
-        - Exports go to an Exports folder inside the log folder
+        - Exports go to the folder chosen at export
         - Internal state lives in .data/ next to this script
           (time_tracker_state.json, _heartbeat, _session, .lock, .log,
           _boot.log)
@@ -66,9 +72,10 @@ local SCRIPT_INFO = {
 
     Usage:
         1. Run the script from Workspace > Scripts > EditorScripts
-        2. Click Install Automatic Logging
+        2. Click Enable Automatic Logging. This is done once: logging
+           then starts with Resolve every time
         3. Open it again whenever the hours are needed: read them on the
-           Hours page, or click Export for the files
+           Hours page, or click Export CSV for the files
 
 --]]
 
@@ -80,9 +87,12 @@ local STYLES, COLORS = utils.STYLES, utils.COLORS
 -- ============================================================================
 
 local CONFIG = {
-    DIALOG_WIDTH = 800,
-    DIALOG_FALLBACK_HEIGHT = 520,   -- only used if fitDialogHeight fails
-    REPORT_TREE_HEIGHT = 300,       -- Hours page: the table scrolls inside this height
+    DIALOG_WIDTH = 800,             -- the width the window opens at, and its minimum
+    DIALOG_FALLBACK_HEIGHT = 520,   -- only used if the page heights cannot be read
+    DIALOG_MAX_EXTRA_WIDTH = 120,   -- how much wider than that the window can be dragged
+    DIALOG_MAX_EXTRA_HEIGHT = 300,  -- and how much taller
+    REPORT_TREE_HEIGHT = 300,       -- Hours page: height of the table when the window opens
+    REPORT_TREE_MIN_HEIGHT = 250,   -- ...and the least it gives up to the logging banner above it
     REPORT_VALUE_WIDTH = 68,        -- Hours page: width of each of the five hours columns
     REPORT_MAX_ROWS = 200,          -- Hours page: rows listed before the rest is folded into one
 
@@ -101,12 +111,13 @@ local CONFIG = {
     DEFAULT_IDLE_MINUTES = 5,
     MIN_IDLE_MINUTES = 1,
     MAX_IDLE_MINUTES = 240,
+    MAX_HIDE_MINUTES = 600,         -- the most "Hide projects under" accepts
 
     RESOLVE_BUNDLE_PREFIX = "com.blackmagic-design.DaVinciResolve",
     HOOK_NAME = "time_tracker.scriptlib",
     NO_PROJECT_NAME = "Untitled Project",   -- Resolve's empty placeholder project
     DEFAULT_LOG_FOLDER = "Resolve Time Tracker",    -- inside Documents, until another folder is chosen
-    EXPORT_FOLDER = "Exports",              -- inside the log folder
+    EXPORT_FOLDER = "Exports",              -- inside the log folder: where "export" writes without a folder
 }
 
 local SETTINGS_KEY = "timeTracker"
@@ -193,11 +204,12 @@ with no matching job in the render queue, for example a Quick Export.
 Render time is also present in the time file as state render. Do not add the
 two files together.
 
-## Exports folder
+## Exported files
 
-Written by Export on the Hours page of the Time Tracker window. An export
-covers one period (a day, a week, a month or all time) and replaces the
-earlier export of that period. The file names end in the period, for example
+Written by Export CSV on the Hours page of the Time Tracker window, into a
+folder chosen at export. An export covers one period (a day, a week, a month
+or all time) and replaces an earlier export of that period in the same
+folder. The file names end in the period, for example
 2026-11-01_to_2026-11-30.
 
 ### time_summary
@@ -455,6 +467,8 @@ local function normalizeSettings(raw)
     raw = type(raw) == "table" and raw or {}
     local idle = tonumber(raw.idleMinutes) or CONFIG.DEFAULT_IDLE_MINUTES
     idle = math.max(CONFIG.MIN_IDLE_MINUTES, math.min(CONFIG.MAX_IDLE_MINUTES, idle))
+    local hide = math.floor(tonumber(raw.hideUnderMinutes) or 0)
+    hide = math.max(0, math.min(CONFIG.MAX_HIDE_MINUTES, hide))
     local function text(value)
         return type(value) == "string" and value or ""
     end
@@ -464,6 +478,8 @@ local function normalizeSettings(raw)
         trackFocus = raw.trackFocus ~= false,
         reportPeriod = text(raw.reportPeriod),      -- Hours page: the period and grouping last shown
         reportGroup = text(raw.reportGroup),
+        hideUnderMinutes = hide,                    -- Hours page: projects with less working time are left out
+        exportDir = text(raw.exportDir),            -- the folder the last export went to
     }
 end
 
@@ -1152,7 +1168,7 @@ local function buildHookContent(P, hookPath)
     return table.concat({
         "-- Generated by " .. SCRIPT_INFO.NAME .. " v" .. SCRIPT_INFO.VERSION .. " - do not edit.",
         "-- Starts the Time Tracker logger when Resolve launches or runs a script.",
-        "-- Remove it with Uninstall in the Time Tracker dialog, or delete this file.",
+        "-- Remove it with Disable Automatic Logging in the Time Tracker window, or delete this file.",
         "pcall(function()",
         '    if os.getenv("TIME_TRACKER_CHILD") == "1" then return end',
         "    local script = io.open(" .. string.format("%q", P.scriptPath) .. ', "rb")',
@@ -1324,7 +1340,7 @@ local function recoverJournal(P, pending, log)
     end
 end
 
--- Write a dead logger's journal out to the CSVs (used by Uninstall; a
+-- Write a dead logger's journal out to the CSVs (used when logging is disabled; a
 -- starting logger does the same for its predecessor)
 local function recoverNow(P, log)
     local settings = readSettingsFile(P) or normalizeSettings(nil)
@@ -1829,6 +1845,45 @@ local function workSeconds(seconds)
     return (seconds.active or 0) + (seconds.render or 0)
 end
 
+-- A report without the projects that have less than minSeconds of working
+-- time in it. Returns the report to show and what was left out:
+-- { projects = count, seconds = { state = seconds } }. The report given is
+-- returned as it is when nothing is hidden, and is never changed.
+local function hideSmallProjects(report, minSeconds)
+    local hidden = { projects = 0, seconds = {} }
+    if (minSeconds or 0) <= 0 then
+        return report, hidden
+    end
+
+    local work = {}
+    for _, cell in ipairs(report.cells) do
+        work[cell.project] = (work[cell.project] or 0) + workSeconds(cell.seconds)
+    end
+    local small = {}
+    for project, seconds in pairs(work) do
+        if seconds < minSeconds then
+            small[project] = true
+            hidden.projects = hidden.projects + 1
+        end
+    end
+    if hidden.projects == 0 then
+        return report, hidden
+    end
+
+    local shown = newReport()
+    shown.rows, shown.days, shown.openSeconds = report.rows, report.days, report.openSeconds
+    for _, cell in ipairs(report.cells) do
+        for state, seconds in pairs(cell.seconds) do
+            if small[cell.project] then
+                hidden.seconds[state] = (hidden.seconds[state] or 0) + seconds
+            else
+                addSeconds(shown, cell.date, cell.project, cell.timeline, cell.page, state, seconds)
+            end
+        end
+    end
+    return shown, hidden
+end
+
 -- "2026-11-23" as "Mon 23 Nov 2026"
 local function dayLabel(date)
     local year, month, day = date:match("^(%d+)-(%d+)-(%d+)$")
@@ -1975,12 +2030,10 @@ local function summaryCsv(report)
     return table.concat(lines, "\n") .. "\n"
 end
 
--- Write the export files for one period into the Exports folder inside the
--- log folder; a later export of the same period replaces them. Only rows
--- already in the daily files are exported, so the summary always adds up to
--- the rows file. Returns { dir, from, to, days, files, summary, timeRows,
--- renderRows } or nil, error.
-local function runExport(outputDir, periodId, now)
+-- The daily files an export of one period reads. Returns { fromDay, toDay,
+-- time = files, renders = files }, or nil, error when there is nothing to
+-- export. The window asks this before it asks for a folder.
+local function exportSources(outputDir, periodId, now)
     if not utils.directoryExists(outputDir) then
         return nil, "No time has been logged yet."
     end
@@ -1992,9 +2045,30 @@ local function runExport(outputDir, periodId, now)
     if #timeFiles == 0 then
         return nil, "No time was logged in that period."
     end
-    local renderFiles = listLogFiles(outputDir, "renders", fromDay, toDay) or {}
+    return {
+        fromDay = fromDay, toDay = toDay, time = timeFiles,
+        renders = listLogFiles(outputDir, "renders", fromDay, toDay) or {},
+    }, nil
+end
 
-    local exportDir = utils.joinPath(outputDir, CONFIG.EXPORT_FOLDER)
+-- Where the "export" argument writes when it is given no folder
+local function defaultExportDir(outputDir)
+    return utils.joinPath(outputDir, CONFIG.EXPORT_FOLDER)
+end
+
+-- Write the export files for one period into exportDir; a later export of
+-- the same period into the same folder replaces them. Only rows already in
+-- the daily files are exported, so the summary always adds up to the rows
+-- file. Returns { dir, from, to, days, files, summary, timeRows,
+-- renderRows } or nil, error.
+local function runExport(outputDir, exportDir, periodId, now)
+    local sources, err = exportSources(outputDir, periodId, now)
+    if not sources then
+        return nil, err
+    end
+    local fromDay, toDay = sources.fromDay, sources.toDay
+    local timeFiles, renderFiles = sources.time, sources.renders
+
     utils.createDirectory(exportDir)
     if not utils.directoryExists(exportDir) then
         return nil, "Could not create " .. exportDir
@@ -2161,9 +2235,9 @@ local function stopLogger(P)
     os.remove(P.heartbeat)
 end
 
--- Start a fresh logger now (Install does not wait for the next launch)
+-- Start a fresh logger now (enabling does not wait for the next launch)
 local function startLogger(P)
-    stopLogger(P)  -- a logger from an earlier install runs old code
+    stopLogger(P)  -- a logger left running from before runs old code
     os.remove(P.stop)
     local code = os.execute(spawnCommand(P, 10, false))
     if not execSucceeded(code) then
@@ -2196,14 +2270,17 @@ end
 
 -- ============================================================================
 -- CONTROL DIALOG
--- Three pages behind a sidebar: Hours (the report and Export), Status (the
--- logger, Install and Uninstall) and Settings (the options and the log
--- folder).
+-- Three pages behind a sidebar: Hours (the report and Export CSV), Status
+-- (the logger, and turning automatic logging on or off) and Settings (the
+-- options and the log folder). One window size for all three, which the user
+-- can drag larger: the Hours table takes the extra room.
 -- ============================================================================
 
 local PAGE_HOURS, PAGE_STATUS = 1, 2  -- positions in the sidebar; Settings is third
 
 local UNBOUNDED = 16777215  -- largest size Qt accepts; "no maximum" in a MaximumSize pair
+
+local WARNING_COLOR = "rgb(220, 170, 90)"  -- amber: something for the user to act on
 
 local SECTION_HEADER_STYLE = "color: " .. COLORS.textSubtle .. ";"
 local TOTAL_STYLE = "color: " .. COLORS.textPrimary .. ";"
@@ -2214,6 +2291,25 @@ local CARD_STYLE = [[
         border: 1px solid ]] .. COLORS.btn2Border .. [[;
         border-radius: 6px;
         padding: 10px 14px;
+    }
+]]
+-- The status card while automatic logging is off
+local ALERT_CARD_STYLE = [[
+    QLabel {
+        background-color: ]] .. COLORS.btn2Bg .. [[;
+        border: 1px solid ]] .. WARNING_COLOR .. [[;
+        border-radius: 6px;
+        padding: 10px 14px;
+    }
+]]
+-- The same alert as one line above the Hours and Settings pages
+local BANNER_STYLE = [[
+    QLabel {
+        color: ]] .. WARNING_COLOR .. [[;
+        background-color: ]] .. COLORS.btn2Bg .. [[;
+        border: 1px solid ]] .. WARNING_COLOR .. [[;
+        border-radius: 6px;
+        padding: 0px 12px;
     }
 ]]
 
@@ -2231,27 +2327,35 @@ local function folderCardHtml(prefs)
         COLORS.textHint, escapeHtml(shortenMiddle(dir, 84)))
 end
 
-local WARNING_COLOR = "rgb(220, 170, 90)"
+-- Nothing is logging and nothing will start: automatic logging is not
+-- enabled here, and no other copy of the script has it on
+local function isLoggingOff(status)
+    return not status.installed and not status.otherCopy
+end
 
 local function statusCardHtml(status)
-    local line1, line1Color = "Automatic logging is off", COLORS.textDim
+    local line1, line1Color = "Automatic logging is on", COLORS.textPrimary
     local line2, line2Color = loggerLine(status), COLORS.textHint
     local line3, line3Color = status.totals, COLORS.textHint
     if status.otherCopy then
-        line1, line1Color = "Automatic logging runs from another copy", COLORS.textPrimary
+        line1 = "Automatic logging runs from another copy"
         line2 = shortenMiddle(status.otherDir or "of Time Tracker", 84)
-        line3, line3Color = "Uninstall it there before installing this one", WARNING_COLOR
+        line3, line3Color = "Disable it there before enabling it here", WARNING_COLOR
     else
-        if status.installed then
-            line1, line1Color = "Automatic logging is on", COLORS.textPrimary
-        end
         if status.running then
             line2Color = COLORS.accentSuccess
         elseif status.waiting then
             line2Color = status.apiDown and WARNING_COLOR or COLORS.textDim
         end
-        -- A problem the user can fix matters more than today's totals
-        if status.outputError then
+        if isLoggingOff(status) then
+            -- The alert. A logger left running from before keeps its own line.
+            line1, line1Color = "Automatic logging is off", WARNING_COLOR
+            if not status.running and not status.waiting then
+                line2, line2Color = "Time in Resolve is not being recorded.", COLORS.textDim
+            end
+            line3 = "Enable it once and it starts with Resolve every time."
+        elseif status.outputError then
+            -- A problem the user can fix matters more than today's totals
             line3, line3Color = "The logger cannot write to the log folder", WARNING_COLOR
         elseif status.apiDown then
             line3, line3Color = "Set External scripting to Local in Preferences > System", WARNING_COLOR
@@ -2277,8 +2381,10 @@ local function cellDuration(seconds)
     return formatDuration(seconds)
 end
 
--- The two lines under the Hours table: the working time, then what it leaves out
-local function totalLines(report)
+-- The two lines under the Hours table: the working time of the whole
+-- period, then what the table and that number leave out. hidden is what
+-- hideSmallProjects took off the table.
+local function totalLines(report, hidden, hideMinutes)
     local total = report.total
     local active, render = total.active or 0, total.render or 0
     local idle, away = total.idle or 0, total.away or 0
@@ -2294,6 +2400,13 @@ local function totalLines(report)
         end
     end
 
+    local notes = {}
+    if hidden and hidden.projects > 0 then
+        local work = workSeconds(hidden.seconds)
+        notes[#notes + 1] = string.format("%d project%s under %dm hidden (%s).",
+            hidden.projects, hidden.projects == 1 and "" or "s", hideMinutes or 0,
+            work > 0 and (formatDuration(work) .. " of work") or "no working time")
+    end
     local left = {}
     if idle > 0 then
         left[#left + 1] = "idle " .. formatDuration(idle)
@@ -2301,12 +2414,13 @@ local function totalLines(report)
     if away > 0 then
         left[#left + 1] = "away " .. formatDuration(away)
     end
-    local note = #left > 0 and ("Not counted as work: " .. table.concat(left, ", ") .. ".") or ""
-    if report.openSeconds > 0 then
-        note = note .. (note ~= "" and " " or "") .. "Includes " .. formatDuration(report.openSeconds)
-            .. " still in progress, which Export leaves out until it is written."
+    if #left > 0 then
+        notes[#notes + 1] = "Not counted: " .. table.concat(left, ", ") .. "."
     end
-    return line, note
+    if report.openSeconds > 0 then
+        notes[#notes + 1] = formatDuration(report.openSeconds) .. " still in progress, not in exports yet."
+    end
+    return line, table.concat(notes, " ")
 end
 
 -- A palette color ("rgb(120, 120, 120)") as the table a tree row takes
@@ -2381,7 +2495,7 @@ local function hoursPage(ui)
             ui:HGap(0, 1),
             ui:Button{
                 ID = "ExportButton",
-                Text = "Export",
+                Text = "Export CSV",
                 MinimumSize = {110, 33},
                 MaximumSize = {110, 33},
                 Font = ui:Font{ PixelSize = 12 },
@@ -2394,11 +2508,10 @@ local function hoursPage(ui)
 
         ui:Tree{
             ID = "ReportTree",
-            Weight = 0,
+            Weight = 1,              -- the page's stretch element: the table grows with the window
             SortingEnabled = false,  -- rows are sorted before they are added: Tree sorting compares text
             Font = ui:Font{ PixelSize = 12 },
-            MinimumSize = {300, CONFIG.REPORT_TREE_HEIGHT},
-            MaximumSize = {UNBOUNDED, CONFIG.REPORT_TREE_HEIGHT},
+            MinimumSize = {300, CONFIG.REPORT_TREE_MIN_HEIGHT},
             StyleSheet = STYLES.TREE,
             Events = {
                 ItemExpanded = true,
@@ -2433,12 +2546,16 @@ local function statusPage(ui)
             Weight = 0,
             ui:Button{
                 ID = "InstallButton",
-                Text = "Install Automatic Logging",
+                Text = "Enable Automatic Logging",
                 MinimumSize = {325, 45},
                 Font = ui:Font{ PixelSize = 12 },
                 StyleSheet = STYLES.BUTTON_PRIMARY,
             },
         },
+
+        ui:VGap(8),
+
+        lineLabel(ui, "InstallHint", 11, HINT_STYLE),
     }
 end
 
@@ -2483,6 +2600,31 @@ local function settingsPage(ui, prefs)
             },
         },
 
+        ui:VGap(12),
+
+        ui:HGroup{
+            Weight = 0,
+            ui:Label{
+                Text = "Hide projects under",
+                Font = ui:Font{ PixelSize = 12 },
+                Weight = 0,
+            },
+            ui:LineEdit{
+                ID = "HideEdit",
+                Text = tostring(prefs.hideUnderMinutes),
+                MinimumSize = {56, 33},
+                MaximumSize = {56, 33},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.INPUT,
+                Weight = 0,
+            },
+            ui:Label{
+                Text = "minutes of work on the Hours page (0 shows every project)",
+                Font = ui:Font{ PixelSize = 12 },
+                Weight = 1,
+            },
+        },
+
         ui:VGap(20),
 
         sectionLabel(ui, "Log Folder"),
@@ -2520,6 +2662,39 @@ local function settingsPage(ui, prefs)
     }
 end
 
+-- Shown above the Hours and Settings pages while automatic logging is off.
+-- The gap underneath belongs to it, so both go when it is hidden.
+local function loggingBanner(ui)
+    return ui:VGroup{
+        ID = "LoggingBanner",
+        Weight = 0,
+        Spacing = 0,
+        Hidden = true,
+        ui:HGroup{
+            Weight = 0,
+            Spacing = 8,
+            ui:Label{
+                Text = "Automatic logging is off. Nothing is being recorded.",
+                Font = ui:Font{ PixelSize = 12 },
+                MinimumSize = {100, 34},
+                MaximumSize = {UNBOUNDED, 34},
+                StyleSheet = BANNER_STYLE,
+                Weight = 1,
+            },
+            ui:Button{
+                ID = "BannerEnableButton",
+                Text = "Enable Automatic Logging",
+                MinimumSize = {186, 34},
+                MaximumSize = {186, 34},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.BUTTON_PRIMARY,
+                Weight = 0,
+            },
+        },
+        ui:VGap(12),
+    }
+end
+
 local function runDialog(ctx, P)
     local ui, dispatcher, fusion = ctx.ui, ctx.dispatcher, ctx.fusion
     local prefs = loadPrefs()
@@ -2536,7 +2711,8 @@ local function runDialog(ctx, P)
     end
 
     local pages = {
-        { id = "PageHours", nav = "Hours", content = hoursPage(ui) },
+        { id = "PageHours", nav = "Hours", content = hoursPage(ui),
+            stretch = { id = "ReportTree", height = CONFIG.REPORT_TREE_HEIGHT } },
         { id = "PageStatus", nav = "Status", content = statusPage(ui) },
         { id = "PageSettings", nav = "Settings", content = settingsPage(ui, prefs) },
     }
@@ -2548,16 +2724,17 @@ local function runDialog(ctx, P)
         StyleSheet = STYLES.WINDOW,
         Events = {
             Close = true,
+            Resize = true,  -- the table's name column follows the window's width
         },
     }, ui:VGroup{
         ID = 'DialogContent',
         MinimumSize = {CONFIG.DIALOG_WIDTH, 0},
-        MaximumSize = {CONFIG.DIALOG_WIDTH, UNBOUNDED},  -- width pinned, height auto (fitDialogHeight)
+        MaximumSize = {CONFIG.DIALOG_WIDTH, UNBOUNDED},  -- sized and locked by wireSidebarPages
         Spacing = 0,
 
-        utils.createSidebarLayout(ui, { pages = pages }),  -- the dialog's MainContent
-
-        ui:VGap(0, 1),  -- stretch absorbs surplus height, pins footer to bottom
+        -- The dialog's MainContent. One window size for every page, so it
+        -- takes all the height above the footer and no stretch gap follows.
+        utils.createSidebarLayout(ui, { pages = pages, header = loggingBanner(ui), fixedSize = true }),
 
         utils.createFooter(ui, {
             scriptName = SCRIPT_INFO.NAME,
@@ -2574,8 +2751,11 @@ local function runDialog(ctx, P)
     local totalNote = dialog:Find("TotalNote")
     local statusCard = dialog:Find("StatusCard")
     local installButton = dialog:Find("InstallButton")
+    local installHint = dialog:Find("InstallHint")
+    local banner = dialog:Find("LoggingBanner")
     local idleEdit = dialog:Find("IdleEdit")
     local focusCheck = dialog:Find("FocusCheck")
+    local hideEdit = dialog:Find("HideEdit")
     local folderCard = dialog:Find("FolderCard")
 
     for _, period in ipairs(PERIODS) do
@@ -2605,6 +2785,10 @@ local function runDialog(ctx, P)
             prefs.idleMinutes = minutes
         end
         prefs.trackFocus = focusCheck.Checked and true or false
+        local hide = tonumber(hideEdit.Text)
+        if hide and hide >= 0 and hide <= CONFIG.MAX_HIDE_MINUTES then
+            prefs.hideUnderMinutes = math.floor(hide)
+        end
         prefs.reportPeriod = selectedPeriod().id
         prefs.reportGroup = selectedGroup().id
         savePrefs(prefs)
@@ -2615,9 +2799,16 @@ local function runDialog(ctx, P)
     -- ------------------------------------------------------------------
 
     -- The name column takes what the five hours columns, the frame and
-    -- the scroll bar leave of the page width
-    local nameColumnWidth = utils.getSidebarContentWidth(CONFIG.DIALOG_WIDTH)
-        - 5 * CONFIG.REPORT_VALUE_WIDTH - 24
+    -- the scroll bar leave of the table's width, which follows the window
+    local function nameColumnWidth()
+        local ok, size = pcall(function() return reportTree:Size() end)
+        local width = ok and type(size) == "table" and tonumber(size[1]) or nil
+        if not width or width < 300 then    -- not laid out yet
+            width = utils.getSidebarContentWidth(CONFIG.DIALOG_WIDTH)
+        end
+        return math.floor(width - 5 * CONFIG.REPORT_VALUE_WIDTH - 24)
+    end
+    local nameWidthSet = nil    -- the width the name column has now
     local dimColor = treeColor(COLORS.textHint)
     reportTree.AlternatingRowColors = true
 
@@ -2652,7 +2843,8 @@ local function runDialog(ctx, P)
     local function fillReportTree(view, group)
         reportTree:Clear()
         reportTree:SetHeaderLabels({ group.label, "Work", "Active", "Render", "Idle", "Away" })
-        reportTree.ColumnWidth[0] = nameColumnWidth
+        nameWidthSet = nameColumnWidth()
+        reportTree.ColumnWidth[0] = nameWidthSet
         for column = 1, 4 do
             reportTree.ColumnWidth[column] = CONFIG.REPORT_VALUE_WIDTH
         end
@@ -2691,6 +2883,15 @@ local function runDialog(ctx, P)
         end
     end
 
+    -- The window was resized: extra width goes to the names
+    function dialog.On.TimeTrackerDialog.Resize(ev)
+        local width = nameColumnWidth()
+        if width ~= nameWidthSet then
+            nameWidthSet = width
+            reportTree.ColumnWidth[0] = width
+        end
+    end
+
     -- Fill the table for the chosen period and grouping. reload reads the
     -- daily files again; without it the report in memory is regrouped.
     local function showReport(reload)
@@ -2710,24 +2911,44 @@ local function runDialog(ctx, P)
         end
         local readDone = clockNow()
 
+        -- Small projects leave the table; the total line stays the whole period
         local report = shown.report
-        local lines = fillReportTree(reportView(report, group.id), group)
+        local visible, hidden = hideSmallProjects(report, prefs.hideUnderMinutes * 60)
+        local lines = fillReportTree(reportView(visible, group.id), group)
         shown.period, shown.group = period.id, group.id
-        totalLabel.Text, totalNote.Text = totalLines(report)
+        totalLabel.Text, totalNote.Text = totalLines(report, hidden, prefs.hideUnderMinutes)
 
-        print(string.format("Hours: %s by %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms",
+        print(string.format("Hours: %s by %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
             period.label, group.label:lower(), report.days, report.rows,
             wasRead and string.format(" read in %.0f ms", (readDone - started) * 1000) or "",
-            lines, (clockNow() - readDone) * 1000))
+            lines, (clockNow() - readDone) * 1000,
+            hidden.projects > 0 and string.format("; %d project(s) hidden", hidden.projects) or ""))
     end
 
+    -- Nothing to export is said before a folder is asked for
     local function exportLogs()
         collectAndSave()
         local period = selectedPeriod()
-        local result, err = runExport(logDir(prefs), period.id, os.time())
-        if not result then
+        local sources, err = exportSources(logDir(prefs), period.id, os.time())
+        if not sources then
             utils.printWarning(err)
             utils.showWarningDialog(ui, dispatcher, err, SCRIPT_INFO.NAME)
+            return
+        end
+
+        local lastFolder = prefs.exportDir ~= "" and utils.directoryExists(prefs.exportDir) and prefs.exportDir or nil
+        local folder = utils.promptForOutputDirectory(fusion, lastFolder)
+        if not folder then
+            print("Export cancelled: no folder chosen")
+            return
+        end
+        prefs.exportDir = folder
+        savePrefs(prefs)
+
+        local result, exportErr = runExport(logDir(prefs), folder, period.id, os.time())
+        if not result then
+            utils.printWarning(exportErr)
+            utils.showWarningDialog(ui, dispatcher, exportErr, SCRIPT_INFO.NAME)
             return
         end
         printExportResult(period, result)
@@ -2756,31 +2977,53 @@ local function runDialog(ctx, P)
     -- Status page
     -- ------------------------------------------------------------------
 
+    local sidebar = nil         -- the page switcher, set once the pages are wired
+    local loggingOff = false    -- as of the last status read
+    local bannerShown = false
+
+    -- The banner asks for logging to be enabled on the pages that do not
+    -- show the status card. It takes its height from the Hours table; the
+    -- window keeps its size.
+    local function updateBanner()
+        local wanted = loggingOff and sidebar ~= nil and sidebar.current() ~= PAGE_STATUS
+        if wanted ~= bannerShown then
+            bannerShown = wanted
+            banner.Hidden = not wanted
+            dialog:RecalcLayout()
+        end
+    end
+
     local function refreshStatus()
         local status = getStatus(P, hookPath, prefs)
+        loggingOff = isLoggingOff(status)
         statusCard.Text = statusCardHtml(status)
+        statusCard.StyleSheet = loggingOff and ALERT_CARD_STYLE or CARD_STYLE
         if status.installed then
-            installButton.Text = "Uninstall Automatic Logging"
+            installButton.Text = "Disable Automatic Logging"
             installButton.Enabled = true
             installButton.StyleSheet = STYLES.BUTTON_SECONDARY
+            installHint.Text = "Starts with Resolve every time. Disabling it keeps your logs."
         else
-            local canInstall = not status.otherCopy
-            installButton.Text = "Install Automatic Logging"
-            installButton.Enabled = canInstall
-            installButton.StyleSheet = canInstall and STYLES.BUTTON_PRIMARY or STYLES.BUTTON_DISABLED
+            local canEnable = not status.otherCopy
+            installButton.Text = "Enable Automatic Logging"
+            installButton.Enabled = canEnable
+            installButton.StyleSheet = canEnable and STYLES.BUTTON_PRIMARY or STYLES.BUTTON_DISABLED
+            installHint.Text = ""
         end
+        updateBanner()
         return status
     end
 
-    local function toggleInstall()
+    -- enableOnly: from the banner, which never turns logging off
+    local function toggleInstall(enableOnly)
         local hookOwnedBy = hookOwner(P, hookPath)
-        if hookOwnedBy == "other" then
-            refreshStatus()  -- another copy installed its hook while this dialog was open
+        if hookOwnedBy == "other" or (enableOnly and hookOwnedBy == "this") then
+            refreshStatus()  -- the hook changed hands while this dialog was open
             return
         end
         if hookOwnedBy == "this" then
             uninstall(P, hookPath)
-            utils.printSuccess("Automatic logging removed")
+            utils.printSuccess("Automatic logging disabled")
         else
             collectAndSave()  -- the logger reads the options from the settings file
             local ok, err = ensureOutputDir(logDir(prefs))
@@ -2797,7 +3040,7 @@ local function runDialog(ctx, P)
                 utils.showErrorDialog(ui, dispatcher, err, SCRIPT_INFO.NAME)
                 return
             end
-            utils.printSuccess("Logger started")
+            utils.printSuccess("Automatic logging enabled, logger started")
             print("Log folder: " .. logDir(prefs))
         end
         local status = refreshStatus()
@@ -2811,6 +3054,15 @@ local function runDialog(ctx, P)
 
     function dialog.On.InstallButton.Clicked(ev)
         utils.runWithDialogBusy(dialog, toggleInstall)
+    end
+
+    function dialog.On.BannerEnableButton.Clicked(ev)
+        utils.runWithDialogBusy(dialog, function()
+            toggleInstall(true)
+            if sidebar.current() == PAGE_HOURS then
+                showReport(true)  -- the logger's first minutes show from here on
+            end
+        end)
     end
 
     -- ------------------------------------------------------------------
@@ -2832,7 +3084,7 @@ local function runDialog(ctx, P)
 
     local function openLogFolder()
         local dir = logDir(prefs)
-        local ok, err = ensureOutputDir(dir)  -- the folder may not exist before the first Install
+        local ok, err = ensureOutputDir(dir)  -- the folder may not exist before logging is first enabled
         if not ok then
             utils.printWarning(err)
             utils.showWarningDialog(ui, dispatcher, err, SCRIPT_INFO.NAME)
@@ -2843,6 +3095,7 @@ local function runDialog(ctx, P)
 
     function dialog.On.IdleEdit.TextChanged(ev) collectAndSave() end
     function dialog.On.FocusCheck.Clicked(ev) collectAndSave() end
+    function dialog.On.HideEdit.TextChanged(ev) collectAndSave() end  -- the Hours page applies it on its next visit
 
     function dialog.On.ChooseButton.Clicked(ev)
         utils.runWithDialogBusy(dialog, chooseFolder)
@@ -2864,10 +3117,14 @@ local function runDialog(ctx, P)
     print(loggerLine(status))
     print(status.totals)
 
-    -- Opens on the hours once logging is set up, on the Install button before
-    utils.wireSidebarPages(dialog, CONFIG.DIALOG_WIDTH, pages, {
+    -- Opens on the hours once logging is on, on the Enable button before.
+    -- The window gets one size for all three pages: the Hours page's.
+    sidebar = utils.wireSidebarPages(dialog, CONFIG.DIALOG_WIDTH, pages, {
+        fixedSize = true,
+        fallbackHeight = CONFIG.DIALOG_FALLBACK_HEIGHT,
         initial = status.installed and PAGE_HOURS or PAGE_STATUS,
         onShow = function(index)
+            updateBanner()
             -- Every visit shows current numbers
             if index == PAGE_HOURS then
                 showReport(true)
@@ -2876,14 +3133,15 @@ local function runDialog(ctx, P)
             end
         end,
     })
+    utils.prewarmDialogSections(dialog, { banner })  -- hidden until now: laid out once before it can show
+    updateBanner()
     showReport(true)
 
-    if not utils.fitDialogHeight(dialog, CONFIG.DIALOG_WIDTH) then
-        dialog:Resize({CONFIG.DIALOG_WIDTH, CONFIG.DIALOG_FALLBACK_HEIGHT})
-        dialog:RecalcLayout()
-    end
     utils.centerDialogOnScreen(dialog, ui, dispatcher)
     dialog:Show()
+    -- From here the edges can be dragged, up to these limits. The size the
+    -- window opened at is its minimum.
+    sidebar.allowResize(CONFIG.DIALOG_MAX_EXTRA_WIDTH, CONFIG.DIALOG_MAX_EXTRA_HEIGHT)
 
     dispatcher:RunLoop()
     dialog:Hide()
@@ -3138,6 +3396,14 @@ local function runSelfTest()
         and defaultLogDir("/Users/x") == "/Users/x/Documents/Resolve Time Tracker", defaultLogDir("/Users/x"))
     check("a chosen folder is used as it is",
         logDir(normalizeSettings({ outputDir = "/Volumes/Work/Logs" })) == "/Volumes/Work/Logs")
+    local tidy = normalizeSettings({ hideUnderMinutes = "7.9", exportDir = 5 })
+    check("hide setting: off by default, whole minutes, within its limits",
+        normalizeSettings(nil).hideUnderMinutes == 0 and tidy.hideUnderMinutes == 7
+        and normalizeSettings({ hideUnderMinutes = -3 }).hideUnderMinutes == 0
+        and normalizeSettings({ hideUnderMinutes = 99999 }).hideUnderMinutes == CONFIG.MAX_HIDE_MINUTES,
+        tidy.hideUnderMinutes)
+    check("the last export folder is kept as text", tidy.exportDir == ""
+        and normalizeSettings({ exportDir = "/Volumes/Out" }).exportDir == "/Volumes/Out")
 
     -- Report: one cell per day, project, timeline and page
     local timeLines = {
@@ -3214,6 +3480,47 @@ local function runSelfTest()
         and folded[2].seconds.render == 900 and #folded[2].children == 0
         and foldRows(byPage.rows, 3, "More pages") == byPage.rows, folded[2] and folded[2].label)
 
+    -- Hiding projects with little working time: "Acme, Spring" has 3h 15m
+    -- of it here, "Other" exactly 2h
+    local everything, nothingHidden = hideSmallProjects(report, 0)
+    check("a hide setting of 0 shows every project", everything == report and nothingHidden.projects == 0)
+    local atLimit, noneSmall = hideSmallProjects(report, 120 * 60)
+    check("a project at the limit stays", atLimit == report and noneSmall.projects == 0)
+    local kept, hidden = hideSmallProjects(report, 121 * 60)
+    check("a project under the limit leaves the report", hidden.projects == 1 and #kept.cells == 4
+        and kept.total.active == 10800 and kept.total.render == 900 and kept.total.idle == nil
+        and hidden.seconds.active == 7200 and hidden.seconds.idle == 3600, hidden.projects)
+    local function shownPlusHidden(groupBy)
+        local sums = {}
+        for _, row in ipairs(reportView(kept, groupBy).rows) do
+            for state, seconds in pairs(row.seconds) do
+                sums[state] = (sums[state] or 0) + seconds
+            end
+        end
+        for _, state in ipairs(STATE_ORDER) do
+            if (sums[state] or 0) + (hidden.seconds[state] or 0) ~= (report.total[state] or 0) then
+                return false
+            end
+        end
+        return true
+    end
+    check("shown plus hidden is the whole period in every view",
+        shownPlusHidden("project") and shownPlusHidden("day") and shownPlusHidden("page"))
+    check("a day with only hidden projects leaves the day view", #reportView(kept, "day").rows == 1
+        and #reportView(kept, "project").rows == 1)
+    check("hiding leaves the full report as it was", #report.cells == 5 and report.total.active == 18000
+        and report.total.idle == 3600)
+    local nothingLeft, allHidden = hideSmallProjects(report, 24 * 3600)
+    check("every project can be hidden", #nothingLeft.cells == 0 and allHidden.projects == 2
+        and workSeconds(allHidden.seconds) == 18900)
+    local workLine, noteLine = totalLines(report, hidden, 121)
+    check("the total stays the whole period and the note names what is hidden",
+        workLine:find("Work 5h 15m", 1, true) == 1
+        and noteLine:find("1 project under 121m hidden (2h 00m of work).", 1, true) == 1,
+        workLine .. " // " .. noteLine)
+    check("nothing hidden, nothing said about it",
+        select(2, totalLines(report, nothingHidden, 0)):find("hidden", 1, true) == nil)
+
     -- The span a running logger still has open
     local openJournal = {
         lastT = base + 600,
@@ -3250,14 +3557,25 @@ local function runSelfTest()
     check("a log folder that does not exist yet is an empty report", nowhere ~= nil and nowhere.rows == 0
         and #nowhere.cells == 0)
 
-    local exported, exportErr = runExport(logFolder, "all", base)
-    local exportDir = utils.joinPath(logFolder, CONFIG.EXPORT_FOLDER)
+    -- Export into a chosen folder, outside the log folder
+    local exportDir = logFolder .. "_export"
+    check("nothing to export is known before a folder is chosen",
+        exportSources(logFolder, "today", base + 30 * 86400) == nil
+        and exportSources(logFolder .. "_missing", "all", base) == nil
+        and exportSources(logFolder, "all", base) ~= nil)
+    check("export of a period without logs writes nothing",
+        runExport(logFolder, exportDir, "today", base + 30 * 86400) == nil
+        and not utils.directoryExists(exportDir))
+    local exported, exportErr = runExport(logFolder, exportDir, "all", base)
     local exportedSummary = readFile(utils.joinPath(exportDir, "time_summary_all.csv")) or ""
     local exportedRows = readFile(utils.joinPath(exportDir, "time_rows_all.csv")) or ""
-    check("export writes the summary and the rows", exported ~= nil and exported.timeRows == 7
+    check("export writes the summary and the rows into the chosen folder", exported ~= nil
+        and exported.dir == exportDir and exported.timeRows == 7
         and exported.days == 2 and #exported.files == 2 and exportedSummary == summaryText
         and exportedRows == TIME_HEADER .. "\n" .. table.concat(timeLines, "\n") .. "\n", exportErr)
-    check("export of a period without logs says so", runExport(logFolder, "today", base + 30 * 86400) == nil)
+    check("export leaves the log folder alone",
+        not utils.directoryExists(utils.joinPath(logFolder, CONFIG.EXPORT_FOLDER))
+        and loadReport(logFolder, nil, nil, nil).rows == 7)
 
     for _, name in ipairs({ "time_summary_all.csv", "time_rows_all.csv" }) do
         os.remove(utils.joinPath(exportDir, name))
@@ -3266,7 +3584,8 @@ local function runSelfTest()
     os.remove(utils.joinPath(logFolder, "2026-03-10_time.csv"))
     os.remove(utils.joinPath(logFolder, "2026-03-11_time.csv"))
     os.remove(logFolder)
-    check("the test log folder is cleaned up", not utils.directoryExists(logFolder))
+    check("the test folders are cleaned up", not utils.directoryExists(logFolder)
+        and not utils.directoryExists(exportDir))
 
     print()
     if failures == 0 then
@@ -3326,7 +3645,8 @@ if mode == "status" or mode == "export" then
                 .. ". Use today, this_week, last_week, this_month, last_month or all.")
             return
         end
-        local result, exportErr = runExport(logDir(prefs), period.id, os.time())
+        local folder = type(arg[3]) == "string" and arg[3] ~= "" and arg[3] or defaultExportDir(logDir(prefs))
+        local result, exportErr = runExport(logDir(prefs), folder, period.id, os.time())
         if not result then
             utils.printError(exportErr)
             return

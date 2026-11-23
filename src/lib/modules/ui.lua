@@ -658,9 +658,21 @@ function UI.getTheme() getColors(); return resolvedTheme end
 -- UI FUNCTIONS
 -- ============================================================================
 
--- Prompt user for output directory using system dialog
-function UI.promptForOutputDirectory(fusion)
-    local path = fusion:RequestDir()
+-- Prompt user for output directory using system dialog.
+-- startPath (optional): the folder the dialog opens in.
+function UI.promptForOutputDirectory(fusion, startPath)
+    local path
+    if type(startPath) == "string" and startPath ~= "" then
+        -- Named with a trailing separator, so it reads as a folder and not
+        -- as an entry inside its parent
+        local last = startPath:sub(-1)
+        if last ~= "/" and last ~= "\\" then
+            startPath = startPath .. (startPath:find("\\", 1, true) and "\\" or "/")
+        end
+        path = fusion:RequestDir(startPath)
+    else
+        path = fusion:RequestDir()
+    end
 
     if not path or path == "" then
         return nil, "No directory selected"
@@ -1260,7 +1272,9 @@ end
 -- SIDEBAR LAYOUT (dialogs with several pages)
 -- ============================================================================
 -- A column of navigation buttons on the left, a divider, and one page visible
--- at a time. The window is refitted to the page on every switch.
+-- at a time. The window is sized in one of two ways.
+--
+-- Fitted (the default): the window is refitted to the page on every switch.
 --
 --   local pages = {
 --       { id = "PageHours", nav = "Hours", content = { ...elements, top to bottom... } },
@@ -1275,6 +1289,29 @@ end
 --   utils.applyDialogPlatformAttributes(win)
 --   local sidebar = utils.wireSidebarPages(win, W, pages, { initial = 1, onShow = function(index, page) end })
 --   utils.fitDialogHeight(win, W)   -- then centerDialogOnScreen and Show as usual
+--
+-- Fixed size (fixedSize = true in BOTH calls): one window size for every page,
+-- the height of the tallest one, which the user may then be allowed to drag
+-- larger. For a dialog with a page that holds a table. MainContent takes all
+-- the height above the footer, so the root has NO ui:VGap(0, 1), and
+-- fitDialogHeight is NOT called:
+--
+--   local pages = {
+--       -- stretch: this page's own element (built with Weight = 1) takes the
+--       -- spare height; height is what that element gets when the window opens
+--       { id = "PageHours", nav = "Hours", content = { ... }, stretch = { id = "ReportTree", height = 300 } },
+--       { id = "PageSettings", nav = "Settings", content = { ... } },   -- spare height stays empty underneath
+--   }
+--   local win = dispatcher:AddWindow({...}, ui:VGroup{
+--       ID = 'DialogContent', MinimumSize = {W, 0}, MaximumSize = {W, 16777215}, Spacing = 0,
+--       utils.createSidebarLayout(ui, { pages = pages, fixedSize = true }),
+--       utils.createFooter(ui, {...}),
+--   })
+--   utils.applyDialogPlatformAttributes(win)
+--   local sidebar = utils.wireSidebarPages(win, W, pages, { fixedSize = true, fallbackHeight = H, initial = 1 })
+--   utils.centerDialogOnScreen(win, ui, dispatcher)
+--   win:Show()
+--   sidebar.allowResize(120, 300)   -- optional, AFTER Show: px the user may add to the width and the height
 
 local SIDEBAR = {
     NAV_WIDTH = 150,
@@ -1283,10 +1320,48 @@ local SIDEBAR = {
     CONTENT_PADDING = 24,       -- between the divider and the page
     EDGE_PADDING = 28,          -- top, bottom and right edge
     PREWARM_HEIGHT = 1600,      -- height of the still-hidden window while pages are laid out
+    FALLBACK_HEIGHT = 520,      -- fixed size: used when the page heights cannot be read and none is given
 }
 
 local function sidebarNavId(index)
     return "SidebarNav" .. index
+end
+
+-- Fixed size: the group that holds a page's content at its natural height
+local function sidebarBodyId(page)
+    return page.id .. "Body"
+end
+
+-- Laid-out height of an element in px, nil when it cannot be read
+local function elementHeight(element)
+    if not element then
+        return nil
+    end
+    local ok, size = pcall(function() return element:Size() end)
+    local height = ok and type(size) == "table" and tonumber(size[2]) or nil
+    return height and height > 0 and height or nil
+end
+
+-- Fixed size: the height MainContent needs for one page, read while that page
+-- is the only one shown in a window taller than it needs. MainContent is
+-- stretched to the window there, so the spare height is taken off again: it
+-- sits in the page's stretch element, or underneath the page's body.
+local function sidebarPageHeight(items, page)
+    local mainHeight = elementHeight(items.MainContent)
+    local spare = nil
+    if page.stretch then
+        local grown = elementHeight(items[page.stretch.id])
+        local opensAt = tonumber(page.stretch.height)
+        spare = grown and opensAt and (grown - opensAt) or nil
+    else
+        local pageHeight = elementHeight(items[page.id])
+        local bodyHeight = elementHeight(items[sidebarBodyId(page)])
+        spare = pageHeight and bodyHeight and (pageHeight - bodyHeight) or nil
+    end
+    if not mainHeight or not spare or spare < 0 then
+        return nil
+    end
+    return mainHeight - spare
 end
 
 --- Width left for a page in a sidebar dialog of the given width.
@@ -1304,9 +1379,13 @@ end
 -- @param ui UIManager instance
 -- @param options {
 --     pages: array of { id = <element ID for the page>, nav = <button text>,
---            content = <array of the page's elements, top to bottom> },
+--            content = <array of the page's elements, top to bottom>,
+--            stretch = { id = <ID of the element that takes the page's spare
+--            height>, height = <px it gets when the window opens> } (fixed
+--            size only, optional) },
 --     header: element shown above every page (optional),
 --     navWidth: width of the navigation column in px (default 150),
+--     fixedSize: true for one window size for every page (see above),
 --   }
 -- @return The MainContent element
 function UI.createSidebarLayout(ui, options)
@@ -1314,6 +1393,7 @@ function UI.createSidebarLayout(ui, options)
     local C, S = getColors(), getStyles()
     local pages = options.pages or {}
     local navWidth = options.navWidth or SIDEBAR.NAV_WIDTH
+    local fixedSize = options.fixedSize and true or false
 
     local navColumn = {
         ID = "SidebarNav",
@@ -1347,19 +1427,31 @@ function UI.createSidebarLayout(ui, options)
         contentColumn[#contentColumn + 1] = options.header
     end
     for _, page in ipairs(pages) do
-        -- One hidden VGroup per page
-        local group = { ID = page.id, Weight = 0, Spacing = 0, Hidden = true }
+        -- One hidden VGroup per page. Fixed size: the page fills the column,
+        -- and its spare height goes to its stretch element or stays empty
+        -- under a body group that keeps the content at its natural height.
+        local group = { ID = page.id, Weight = fixedSize and 1 or 0, Spacing = 0, Hidden = true }
+        local holder = group
+        if fixedSize and not page.stretch then
+            holder = { ID = sidebarBodyId(page), Weight = 0, Spacing = 0 }
+        end
         for _, element in ipairs(page.content or {}) do
-            group[#group + 1] = element
+            holder[#holder + 1] = element
+        end
+        if holder ~= group then
+            group[#group + 1] = ui:VGroup(holder)
+            group[#group + 1] = ui:VGap(0, 1)
         end
         contentColumn[#contentColumn + 1] = ui:VGroup(group)
     end
     contentColumn[#contentColumn + 1] = ui:VGap(SIDEBAR.EDGE_PADDING)
-    contentColumn[#contentColumn + 1] = ui:VGap(0, 1)
+    if not fixedSize then
+        contentColumn[#contentColumn + 1] = ui:VGap(0, 1)
+    end
 
     return ui:HGroup{
         ID = 'MainContent',
-        Weight = 0,
+        Weight = fixedSize and 1 or 0,
         Spacing = 0,
 
         ui:HGap(SIDEBAR.NAV_PADDING),
@@ -1381,12 +1473,15 @@ function UI.createSidebarLayout(ui, options)
 end
 
 --- Wires the navigation of a createSidebarLayout dialog. Call after
--- applyDialogPlatformAttributes and BEFORE fitDialogHeight and Show().
+-- applyDialogPlatformAttributes and BEFORE Show() (fitted: also before
+-- fitDialogHeight).
 -- Every page is laid out once while the window is still hidden: a widget that
 -- has never been laid out paints its first frame at the window's top-left
 -- corner, and toggleDialogSections needs real sizes to predict the height a
 -- page switch will need. Each page is shown alone, in a window tall enough to
 -- hold it, so it gets its natural size.
+-- Fixed size: the same pass reads the height each page needs, and the window
+-- is locked to the tallest. A page switch then never resizes the window.
 -- @param win Window object returned by disp:AddWindow()
 -- @param width number Dialog width in px (same value the root VGroup is pinned to)
 -- @param pages The page list given to createSidebarLayout
@@ -1394,24 +1489,62 @@ end
 --     initial: index of the page to open on (default 1),
 --     onShow: function(index, page) called after a switch to another page
 --             (not for the initial page),
+--     fixedSize: true when createSidebarLayout was given fixedSize,
+--     fallbackHeight: fixed size: client height in px when the page heights
+--             cannot be read,
 --   }
--- @return table { show = function(index), current = function() -> index }
+-- @return table { show = function(index), current = function() -> index,
+--     height = <fixed size: client height the window is locked to>,
+--     allowResize = function(extraWidth, extraHeight) -> boolean }
 function UI.wireSidebarPages(win, width, pages, options)
     options = options or {}
     local S = getStyles()
     local items = win:GetItems()
     local current = math.max(1, math.min(#pages, tonumber(options.initial) or 1))
+    local fixedSize = options.fixedSize and true or false
 
     win:Resize({width, SIDEBAR.PREWARM_HEIGHT})
+    local tallest, allRead = 0, true
     for _, page in ipairs(pages) do
         local element = items[page.id]
         element.Hidden = false
         win:RecalcLayout()
+        if fixedSize then
+            local needed = sidebarPageHeight(items, page)
+            if needed then
+                tallest = math.max(tallest, needed)
+            else
+                allRead = false
+            end
+        end
         element.Hidden = true
     end
     items[pages[current].id].Hidden = false
     items[sidebarNavId(current)].StyleSheet = S.NAV_ACTIVE
     win:RecalcLayout()
+
+    -- Fixed size: size the window for the tallest page, then lock it. As in
+    -- fitDialogHeight, Min == Max on the root is what makes the client width
+    -- exact; allowResize lifts the maximum again once the window is shown.
+    local root, fixedHeight = nil, nil
+    if fixedSize then
+        root = win:Find("DialogContent")
+        local footerHeight = elementHeight(win:Find("FooterSection"))
+        if allRead and tallest > 0 and footerHeight then
+            fixedHeight = tallest + footerHeight
+        else
+            fixedHeight = tonumber(options.fallbackHeight) or SIDEBAR.FALLBACK_HEIGHT
+        end
+        local deltaW, deltaH = computeDialogFrameDelta(win, root)
+        win:Resize({width + deltaW, fixedHeight + deltaH})
+        win:RecalcLayout()
+        if root then
+            root.MinimumSize = {width, fixedHeight}
+            root.MaximumSize = {width, fixedHeight}
+            win:Resize({width + deltaW, fixedHeight + deltaH})
+            win:RecalcLayout()
+        end
+    end
 
     local function show(index)
         if index == current or not pages[index] then
@@ -1421,8 +1554,15 @@ function UI.wireSidebarPages(win, width, pages, options)
         items[sidebarNavId(previous)].StyleSheet = S.NAV_INACTIVE
         items[sidebarNavId(index)].StyleSheet = S.NAV_ACTIVE
         current = index
-        -- Hide one page, show the other and resize the window in one repaint
-        if not UI.toggleDialogSections(win, width, {
+        if fixedSize then
+            -- The window keeps its size. Hide first: two pages laid out
+            -- together could need more height than the window has, and a
+            -- shown window that has grown never shrinks back.
+            items[pages[previous].id].Hidden = true
+            items[pages[index].id].Hidden = false
+            win:RecalcLayout()
+        elseif not UI.toggleDialogSections(win, width, {
+            -- Hide one page, show the other and resize the window in one repaint
             { element = items[pages[previous].id], hidden = true },
             { element = items[pages[index].id], hidden = false },
         }) then
@@ -1439,9 +1579,25 @@ function UI.wireSidebarPages(win, width, pages, options)
         end
     end
 
+    -- Fixed size, after Show(): let the user drag the window larger, by at
+    -- most this many px. The size it opened at stays the minimum.
+    local function allowResize(extraWidth, extraHeight)
+        if not root or not fixedHeight then
+            return false
+        end
+        root.MaximumSize = {
+            width + math.max(0, tonumber(extraWidth) or 0),
+            fixedHeight + math.max(0, tonumber(extraHeight) or 0),
+        }
+        win:RecalcLayout()
+        return true
+    end
+
     return {
         show = show,
         current = function() return current end,
+        height = fixedHeight,
+        allowResize = allowResize,
     }
 end
 
