@@ -1,0 +1,2852 @@
+local SCRIPT_INFO = {
+    NAME = "Time Tracker",
+    VERSION = "0.1.0",
+    MIN_RESOLVE = "21.1",
+}
+
+-- SPDX-License-Identifier: GPL-3.0-only
+-- Copyright (C) 2026 Oliwier Gesla
+
+--[[
+
+    Time Tracker
+
+    Logs the time spent in DaVinci Resolve to daily CSV files, in the
+    background, with no window open. This script is the control panel:
+    it holds the options and installs or removes the automatic logger.
+
+    Features:
+        - One CSV row per continuous span of work: state, project,
+          timeline, page, start, end and seconds
+        - States: active, idle (no input or playback), away (another app
+          is in front) and render
+        - A second CSV with one row per render job and its duration
+        - Export: for a week, a month or all time, one small summary file
+          (hours per day, project and timeline) and one file of every row
+        - Crash safe: the open span is journaled every few seconds and
+          recovered on the next start
+        - Automatic start: Install writes a small startup hook
+          (time_tracker.scriptlib) into Resolve's Scripts folder. Resolve
+          loads it at launch, and it starts the logger as its own
+          background process (a loop inside Resolve would freeze it)
+        - The logger never holds up a quit: it reads Resolve's own log
+          before every script call and makes none for a few seconds once
+          a project closes. Script calls that land while Resolve is
+          shutting down stop it from exiting
+
+    How it runs:
+        - No arguments (Workspace > Scripts): opens the control dialog
+        - "run":      headless logger, started by the hook or by Install
+        - "status":   prints install and logger status to the console
+        - "export":   writes the export files without the dialog. Takes a
+                      period: this_week, last_week, this_month, last_month
+                      or all (this_month when left out)
+        - "selftest": runs the built-in checks, no Resolve needed
+
+    Files:
+        - Logs go to the folder chosen in the dialog:
+          YYYY-MM-DD_time.csv, YYYY-MM-DD_renders.csv and a README.md
+          describing the columns
+        - Exports go to an Exports folder inside the log folder
+        - Internal state lives in .data/ next to this script
+          (time_tracker_state.json, _heartbeat, _session, .lock, .log,
+          _boot.log)
+
+    Limitations:
+        - macOS only for now
+        - Quick Export renders are not in the render queue, so they are
+          logged as one "Unlisted" render row
+        - Time with no project open is not logged, and up to 15 seconds
+          are missed after switching projects
+        - After the computer wakes, logging resumes at the first keyboard
+          or mouse input
+
+    Usage:
+        1. Run the script from Workspace > Scripts > EditorScripts
+        2. Choose a log folder
+        3. Click Install Automatic Logging
+        4. Click Export whenever the hours are needed
+
+--]]
+
+local utils = require("ResolveKit")
+local STYLES, COLORS = utils.STYLES, utils.COLORS
+
+-- ============================================================================
+-- CONFIG
+-- ============================================================================
+
+local CONFIG = {
+    DIALOG_WIDTH = 420,
+    DIALOG_FALLBACK_HEIGHT = 640,   -- only used if fitDialogHeight fails
+
+    POLL_S = 5,                     -- logger sample interval
+    CHECKPOINT_S = 900,             -- flush an unchanged span to the CSV this often
+    GAP_S = 120,                    -- unexplained hole between polls: credit nothing
+    WAKE_INPUT_SLACK_S = 2,         -- input this close before a wake counts as "since the wake"
+    QUIET_S = 15,                   -- no API calls this long after a project closes or a quit begins
+    HEARTBEAT_FRESH_S = 20,         -- heartbeat younger than this = logger alive
+    HUNG_AFTER_S = 90,              -- heartbeat older than this = kill before respawn
+    LOG_MAX_BYTES = 262144,
+    MAX_PENDING_ROWS = 5000,        -- rows held while the log folder is unavailable
+    TAIL_BYTES = 8192,              -- CSV tail scanned to avoid duplicate recovery rows
+    LOG_SCAN_BYTES = 262144,        -- most of Resolve's log read per poll
+
+    DEFAULT_IDLE_MINUTES = 5,
+    MIN_IDLE_MINUTES = 1,
+    MAX_IDLE_MINUTES = 240,
+
+    RESOLVE_BUNDLE_PREFIX = "com.blackmagic-design.DaVinciResolve",
+    HOOK_NAME = "time_tracker.scriptlib",
+    NO_PROJECT_NAME = "Untitled Project",   -- Resolve's empty placeholder project
+    EXPORT_FOLDER = "Exports",              -- inside the log folder
+}
+
+local SETTINGS_KEY = "timeTracker"
+
+local TIME_HEADER = "date,start,end,seconds,state,project,timeline,page,session_id,end_reason"
+local RENDER_HEADER = "date,start,end,seconds,status,project,timeline,job_name,output_path,"
+    .. "preset,format,codec,resolution,frame_rate,render_ms_reported,note,session_id"
+
+local SUMMARY_HEADER = "date,project,timeline,active_hours,render_hours,idle_hours,away_hours"
+
+local STATE_ORDER = { "active", "render", "idle", "away" }
+
+local README_TEXT = [==[
+# Resolve time logs
+
+Written by the Time Tracker script for DaVinci Resolve. Each file covers one
+calendar day in local time. The script rewrites this file, so notes added
+here are lost.
+
+## YYYY-MM-DD_time.csv
+
+One row per continuous span in which state, project, timeline and page all
+stayed the same.
+
+| Column | Meaning |
+|---|---|
+| date | Local date of the span start |
+| start, end | Local ISO 8601 timestamps with UTC offset |
+| seconds | Length of the span |
+| state | active, idle, away or render (see below) |
+| project | Resolve project name, empty when no project was open |
+| timeline | Current timeline name, empty when none or when timeline tracking is off |
+| page | media, cut, edit, fusion, color, fairlight, deliver or photo |
+| session_id | One value per Resolve launch (start time and process ID) |
+| end_reason | Why the row was closed (see below) |
+
+States, by priority:
+
+- render: a render was in progress, wherever the user was
+- away: Resolve was not the frontmost app, or the screen was locked
+- idle: Resolve was in front but there was no keyboard or mouse input and no
+  playhead movement for the idle threshold. Idle starts at the last input.
+- active: Resolve was in front and in use, including hands-off playback
+
+End reasons: change (state, timeline or page changed), checkpoint (periodic
+flush of a long span), midnight (span split at 00:00), project_closed (the
+project was closed or switched), resolve_exit (Resolve quit or crashed),
+sleep (the computer slept), gap (the logger was not sampling), stopped
+(logging was turned off), recovered (the logger itself died and the span was
+restored from its journal).
+
+Rules that always hold:
+
+- Rows never overlap.
+- Summing seconds over any group of rows is valid.
+- Consecutive rows with the same state, project, timeline and page are one
+  stretch of work that was split by a checkpoint or by midnight.
+- Time during sleep or after Resolve quit is not logged at all.
+- After the computer wakes, logging resumes at the first keyboard or mouse
+  input. macOS also wakes a sleeping computer briefly for background work;
+  those wakes are not logged.
+- Time with no project open (the Project Manager) is not logged.
+- Up to 15 seconds are not logged after switching projects.
+
+Typical totals: working time is active, optionally plus render. Idle and away
+are recorded so they can be excluded or reviewed.
+
+## YYYY-MM-DD_renders.csv
+
+One row per render job, filed under the day the job started. Only present on
+days with renders.
+
+| Column | Meaning |
+|---|---|
+| start, end, seconds | Observed wall-clock times, accurate to about 5 seconds |
+| status | Complete, Cancelled, Failed, Interrupted or Unlisted |
+| render_ms_reported | Resolve's own render time in milliseconds, when available. Prefer it over seconds. |
+| note | estimated (start derived from the reported time), partial (logging began mid-render) or the error text of a failed job |
+
+Interrupted means the render ended without a final status, for example
+because Resolve or the logger stopped during it. Unlisted means a render ran
+with no matching job in the render queue, for example a Quick Export.
+
+Render time is also present in the time file as state render. Do not add the
+two files together.
+
+## Exports folder
+
+Written by Export in the Time Tracker dialog. An export covers one period (a
+week, a month or all time) and replaces the earlier export of that period.
+The file names end in the period, for example 2026-11-01_to_2026-11-30.
+
+### time_summary
+
+One row per day, project and timeline, with the hours spent in each state.
+This is the file to open in a spreadsheet and the one to give an AI
+assistant: it is small and already added up.
+
+| Column | Meaning |
+|---|---|
+| date | Local date |
+| project, timeline | As in the time file. Timeline is empty when timeline tracking is off. |
+| active_hours, render_hours, idle_hours, away_hours | Decimal hours in each state, rounded to three places: 1.500 is 1 hour 30 minutes |
+
+Only rows already written to the daily files are included. The stretch of
+work in progress is written within 15 minutes.
+
+### time_rows and render_rows
+
+Every row of the daily time files, and of the daily render files, for the
+period in one file. Same columns as the daily files.
+]==]
+
+-- ============================================================================
+-- PLATFORM & PATHS
+-- ============================================================================
+
+local FUSCRIPT_MAC = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fuscript"
+local MODULES_SUFFIX = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Modules/Lua/?.lua"
+local RESOLVE_LOG_SUFFIX = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/logs/davinci_resolve.log"
+local SCRIPTS_SUFFIX = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/"
+
+-- FuPLATFORM_* globals (behind utils.IS_*) are not guaranteed under bare
+-- fuscript, so fall back to sniffing the filesystem.
+local function detectOS()
+    if utils.IS_MACOS then return "mac" end
+    if utils.IS_WINDOWS then return "windows" end
+    if utils.IS_LINUX then return "linux" end
+    if package.config:sub(1, 1) == "\\" then return "windows" end
+    if utils.fileExists(FUSCRIPT_MAC) then return "mac" end
+    return "unknown"
+end
+
+-- fuscript's LuaJIT is built with 5.2 compat, so os.execute returns
+-- (true|nil, "exit", code) - never the plain 5.1 integer status.
+local function execSucceeded(code)
+    return code == true or code == 0
+end
+
+-- All internal file locations. TIME_TRACKER_DATA_DIR redirects them for
+-- test runs so a test logger never touches the real journal or settings;
+-- TIME_TRACKER_RESOLVE_LOG points the shutdown check at a stand-in log.
+local function buildPaths()
+    local scriptPath, err = utils.getScriptPath()
+    if not scriptPath then
+        return nil, err
+    end
+    local scriptDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
+    local dataDir = os.getenv("TIME_TRACKER_DATA_DIR")
+    if not dataDir or dataDir == "" then
+        dataDir = scriptDir .. "/.data"
+    end
+    local resolveLog = os.getenv("TIME_TRACKER_RESOLVE_LOG")
+    if not resolveLog or resolveLog == "" then
+        resolveLog = (os.getenv("HOME") or "") .. RESOLVE_LOG_SUFFIX
+    end
+    return {
+        scriptPath = scriptPath,
+        dataDir = dataDir,
+        resolveLog = resolveLog,
+        session = dataDir .. "/time_tracker_session",
+        settings = dataDir .. "/user_preferences.json",
+        journal = dataDir .. "/time_tracker_state.json",
+        heartbeat = dataDir .. "/time_tracker_heartbeat",
+        lock = dataDir .. "/time_tracker.lock",
+        stop = dataDir .. "/time_tracker_stop",
+        log = dataDir .. "/time_tracker.log",
+        bootLog = dataDir .. "/time_tracker_boot.log",
+    }, nil
+end
+
+-- ============================================================================
+-- FILE & TEXT HELPERS
+-- ============================================================================
+
+local function readFile(path)
+    local f = io.open(path, "rb")
+    if not f then
+        return nil
+    end
+    local content = f:read("*a")
+    f:close()
+    return content
+end
+
+-- Write via a temp file and rename so a reader (or a crash) never sees a
+-- half-written file. Returns true or nil, error.
+local function writeFileAtomic(path, content)
+    local tmp = path .. ".tmp"
+    local f = io.open(tmp, "wb")
+    if not f then
+        return nil, "Could not write " .. tmp
+    end
+    local ok = f:write(content)
+    f:close()
+    if not ok then
+        os.remove(tmp)
+        return nil, "Could not write " .. tmp
+    end
+    if not os.rename(tmp, path) then
+        os.remove(path)  -- Windows rename does not replace
+        if not os.rename(tmp, path) then
+            return nil, "Could not replace " .. path
+        end
+    end
+    return true, nil
+end
+
+-- Write content to path only when the existing bytes differ.
+-- Returns true if written, false if already up to date, nil, error on failure.
+local function writeFileIfChanged(path, content)
+    if readFile(path) == content then
+        return false, nil
+    end
+    local out = io.open(path, "wb")
+    if not out then
+        return nil, "Could not write " .. path
+    end
+    out:write(content)
+    out:close()
+    return true, nil
+end
+
+local function parentDir(path)
+    return path:match("^(.*)[/\\][^/\\]+[/\\]?$")
+end
+
+-- Run a shell command and return its stdout (nil if it could not start)
+local function shellCapture(command)
+    local handle = io.popen(command)
+    if not handle then
+        return nil
+    end
+    local output = handle:read("*a")
+    handle:close()
+    return output
+end
+
+-- Local ISO 8601 timestamp with UTC offset, e.g. 2026-10-01T09:14:05+10:00
+local function isoTime(t)
+    local offset = os.date("%z", t) or ""
+    local sign, hh, mm = offset:match("^([+-])(%d%d)(%d%d)$")
+    local suffix = sign and (sign .. hh .. ":" .. mm) or ""
+    return os.date("%Y-%m-%dT%H:%M:%S", t) .. suffix
+end
+
+local function dayOf(t)
+    return os.date("%Y-%m-%d", t)
+end
+
+-- Epoch of the first midnight after t (isdst left unset so the C library
+-- resolves daylight saving for that date)
+local function nextMidnight(t)
+    local d = os.date("*t", t)
+    return os.time({ year = d.year, month = d.month, day = d.day + 1, hour = 0, min = 0, sec = 0 })
+end
+
+-- One CSV field: control characters flattened so a record is always one
+-- physical line, then RFC 4180 quoting when needed.
+local function csvField(value)
+    local s = tostring(value == nil and "" or value)
+    s = s:gsub("[\r\n\t]", " ")
+    if s:find('[,"]') or s:find("^%s") or s:find("%s$") then
+        s = '"' .. s:gsub('"', '""') .. '"'
+    end
+    return s
+end
+
+local function csvLine(fields)
+    local out = {}
+    for i = 1, #fields do
+        out[i] = csvField(fields[i])
+    end
+    return table.concat(out, ",")
+end
+
+-- Parse one CSV line (RFC 4180 quoting) into an array of fields
+local function parseCsvLine(line)
+    local fields, pos, len = {}, 1, #line
+    while pos <= len + 1 do
+        if line:sub(pos, pos) == '"' then
+            local value, i = {}, pos + 1
+            while i <= len do
+                local c = line:sub(i, i)
+                if c == '"' then
+                    if line:sub(i + 1, i + 1) == '"' then
+                        value[#value + 1] = '"'
+                        i = i + 2
+                    else
+                        i = i + 1
+                        break
+                    end
+                else
+                    value[#value + 1] = c
+                    i = i + 1
+                end
+            end
+            fields[#fields + 1] = table.concat(value)
+            pos = i + 1  -- skip the comma after the closing quote
+        else
+            local comma = line:find(",", pos, true)
+            if comma then
+                fields[#fields + 1] = line:sub(pos, comma - 1)
+                pos = comma + 1
+            else
+                fields[#fields + 1] = line:sub(pos)
+                break
+            end
+        end
+    end
+    return fields
+end
+
+-- Cut the middle out of a long name or path. A path has no break
+-- opportunities for a wrapping label, so it would widen the dialog instead.
+local function shortenMiddle(text, maxChars)
+    if #text <= maxChars then
+        return text
+    end
+    local keep = math.floor((maxChars - 3) / 2)
+    return text:sub(1, keep) .. "..." .. text:sub(-keep)
+end
+
+-- "3h 12m", "45m", "under 1m"
+local function formatDuration(seconds)
+    local minutes = math.floor((seconds or 0) / 60)
+    if minutes < 1 then
+        return "under 1m"
+    end
+    local hours = math.floor(minutes / 60)
+    if hours > 0 then
+        return string.format("%dh %02dm", hours, minutes % 60)
+    end
+    return string.format("%dm", minutes)
+end
+
+-- ============================================================================
+-- SETTINGS
+-- The dialog is the only writer (through the shared preferences file). The
+-- logger only reads, so it can never clobber another script's settings.
+-- ============================================================================
+
+local function normalizeSettings(raw)
+    raw = type(raw) == "table" and raw or {}
+    local idle = tonumber(raw.idleMinutes) or CONFIG.DEFAULT_IDLE_MINUTES
+    idle = math.max(CONFIG.MIN_IDLE_MINUTES, math.min(CONFIG.MAX_IDLE_MINUTES, idle))
+    return {
+        outputDir = type(raw.outputDir) == "string" and raw.outputDir or "",
+        idleMinutes = idle,
+        trackFocus = raw.trackFocus ~= false,
+        trackTimeline = raw.trackTimeline ~= false,
+        trackRenders = raw.trackRenders ~= false,
+        exportPeriod = type(raw.exportPeriod) == "string" and raw.exportPeriod or "",
+    }
+end
+
+local function loadPrefs()
+    local settings = utils.loadSettings() or {}
+    return normalizeSettings(settings[SETTINGS_KEY])
+end
+
+local function savePrefs(prefs)
+    local settings = utils.loadSettings() or {}
+    settings[SETTINGS_KEY] = prefs
+    utils.saveSettings(settings)
+end
+
+-- Logger-side read: straight from the file so the test data dir applies.
+-- Returns settings, rawText - or nil when the file is missing or mid-write.
+local function readSettingsFile(P)
+    local text = readFile(P.settings)
+    if not text or text == "" then
+        return nil, text
+    end
+    local decoded = utils.decodeJSON(text)
+    if type(decoded) ~= "table" then
+        return nil, text
+    end
+    return normalizeSettings(decoded[SETTINGS_KEY]), text
+end
+
+-- ============================================================================
+-- SPAN ENGINE
+-- Pure function of samples: no Resolve, no files. A sample is
+--   { t, front, idle, wake, rendering, tc, project, timeline, page }
+-- and each step returns the rows that just closed.
+-- ============================================================================
+
+local function newEngine()
+    return {
+        span = nil, lastT = nil, lastActivity = nil, lastTc = nil, lastTcTimeline = nil,
+        asleep = false,     -- woke from sleep and nobody has touched the computer yet
+        wakes = 0,          -- wakes since someone was last there
+        wokeAfter = nil,    -- set for one step when logging resumes: the wakes it took
+    }
+end
+
+local function closedRow(span, startT, endT, reason)
+    return {
+        start = startT, finish = endT, reason = reason,
+        state = span.state, project = span.project, timeline = span.timeline, page = span.page,
+    }
+end
+
+local function engineStep(E, s, cfg)
+    local rows = {}
+    local t = s.t
+
+    local function emit(startT, endT, reason)
+        if endT > startT then
+            rows[#rows + 1] = closedRow(E.span, startT, endT, reason)
+        end
+    end
+
+    -- 1. Holes in sampling: close at the last good sample, credit nothing
+    if E.lastT then
+        local gapReason = nil
+        if t < E.lastT then
+            gapReason = "gap"                                   -- clock moved backwards
+        elseif s.wake and s.wake > E.lastT then
+            gapReason = "sleep"                                 -- computer slept between polls
+        elseif t - E.lastT > cfg.gapSeconds then
+            gapReason = "gap"                                   -- logger was not sampling
+        end
+        if gapReason then
+            if E.span then
+                emit(E.span.start, E.lastT, gapReason)
+            end
+            E.span, E.lastActivity, E.lastTc, E.lastTcTimeline = nil, nil, nil, nil
+            if gapReason == "sleep" then
+                E.asleep = true
+                E.wakes = (E.wakes or 0) + 1
+            end
+        end
+    end
+
+    -- 2. After a wake nothing is logged until someone is there. macOS wakes
+    -- a sleeping computer briefly, and often, for background work; those
+    -- wakes bring no keyboard or mouse input. A render counts as someone
+    -- being there. Without an idle reading there is no way to tell, so
+    -- logging resumes at once.
+    if E.asleep then
+        local lastInput = t - (s.idle or 0)
+        if s.rendering or not s.wake or lastInput >= s.wake - CONFIG.WAKE_INPUT_SLACK_S then
+            E.asleep = false
+            E.wokeAfter, E.wakes = E.wakes, 0
+        else
+            E.lastT = t
+            return rows
+        end
+    end
+
+    -- 3. Last activity: system input, or playhead movement on the same timeline
+    local activity = t - (s.idle or 0)
+    if s.tc and E.lastTc and s.tc ~= E.lastTc and s.timeline == E.lastTcTimeline then
+        activity = t
+    end
+    if not E.lastActivity or activity > E.lastActivity then
+        E.lastActivity = activity
+    end
+    if E.lastActivity > t then
+        E.lastActivity = t
+    end
+
+    -- 4. State by priority
+    local state
+    if s.rendering then
+        state = "render"
+    elseif cfg.trackFocus and s.front == false then
+        state = "away"
+    elseif t - E.lastActivity >= cfg.idleSeconds then
+        state = "idle"
+    else
+        state = "active"
+    end
+    local project = s.project or ""
+    local timeline = cfg.trackTimeline and (s.timeline or "") or ""
+    local page = s.page or ""
+
+    -- 5. Midnight: every daily file stands alone
+    if E.span then
+        local midnight = nextMidnight(E.span.start)
+        while midnight <= t do
+            emit(E.span.start, midnight, "midnight")
+            E.span.start = midnight
+            midnight = nextMidnight(midnight)
+        end
+    end
+
+    -- 6. Change of state, project, timeline or page
+    if E.span and (E.span.state ~= state or E.span.project ~= project
+            or E.span.timeline ~= timeline or E.span.page ~= page) then
+        local cut = t
+        if state == "idle" and E.span.state == "active" then
+            -- Idle is backdated: the active span ends at the last input
+            cut = math.min(t, math.max(E.span.start, E.lastActivity))
+        end
+        emit(E.span.start, cut, "change")
+        E.span = { start = cut, state = state, project = project, timeline = timeline, page = page }
+    elseif not E.span then
+        E.span = { start = t, state = state, project = project, timeline = timeline, page = page }
+    end
+
+    -- 7. Checkpoint: keep the CSV current during long unchanged spans. An
+    -- active span is only committed up to the last input, so a later idle
+    -- backdate can never overlap a row that is already written.
+    if t - E.span.start >= cfg.checkpointSeconds then
+        local cut = t
+        if E.span.state == "active" then
+            cut = math.min(t, math.max(E.span.start, E.lastActivity))
+        end
+        if cut > E.span.start then
+            emit(E.span.start, cut, "checkpoint")
+            E.span.start = cut
+        end
+    end
+
+    E.lastT, E.lastTc, E.lastTcTimeline = t, s.tc, s.timeline
+    return rows
+end
+
+-- Close the open span at endT (splitting at midnight) and return its rows
+local function engineClose(E, endT, reason)
+    local rows = {}
+    if not E.span then
+        return rows
+    end
+    local startT = E.span.start
+    local midnight = nextMidnight(startT)
+    while midnight < endT do
+        rows[#rows + 1] = closedRow(E.span, startT, midnight, "midnight")
+        startT = midnight
+        midnight = nextMidnight(midnight)
+    end
+    if endT > startT then
+        rows[#rows + 1] = closedRow(E.span, startT, endT, reason)
+    end
+    E.span = nil
+    return rows
+end
+
+-- ============================================================================
+-- CSV OUTPUT
+-- Rows are queued as ready-made lines, journaled, then appended. A row only
+-- leaves the queue once its append succeeded, so an unavailable log folder
+-- delays rows instead of losing them.
+-- ============================================================================
+
+local function timeEntry(row, session)
+    return {
+        kind = "time",
+        date = dayOf(row.start),
+        line = csvLine({
+            dayOf(row.start), isoTime(row.start), isoTime(row.finish), row.finish - row.start,
+            row.state, row.project, row.timeline, row.page, session, row.reason,
+        }),
+    }
+end
+
+local function renderEntry(r, session)
+    return {
+        kind = "renders",
+        date = dayOf(r.start),
+        line = csvLine({
+            dayOf(r.start), isoTime(r.start), isoTime(r.finish), math.max(0, r.finish - r.start),
+            r.status, r.project, r.timeline, r.jobName, r.outputPath, r.preset, r.format, r.codec,
+            r.resolution, r.frameRate, r.ms or "", r.note or "", session,
+        }),
+    }
+end
+
+-- The log folder is only created when its parent exists: creating the whole
+-- chain would silently make a local folder in place of an unmounted volume.
+local function ensureOutputDir(dir)
+    if not dir or dir == "" then
+        return nil, "No log folder chosen"
+    end
+    if utils.directoryExists(dir) then
+        return true, nil
+    end
+    local parent = parentDir(dir)
+    if parent and utils.directoryExists(parent) then
+        utils.createDirectory(dir)
+        if utils.directoryExists(dir) then
+            return true, nil
+        end
+    end
+    return nil, "Log folder is not available: " .. dir
+end
+
+local function tailContainsLine(path, line)
+    local f = io.open(path, "rb")
+    if not f then
+        return false
+    end
+    local size = f:seek("end") or 0
+    f:seek("set", math.max(0, size - CONFIG.TAIL_BYTES - #line))
+    local tail = f:read("*a") or ""
+    f:close()
+    return ("\n" .. tail):find("\n" .. line .. "\n", 1, true) ~= nil
+end
+
+-- Append one line, writing the header for a new file and repairing a torn
+-- last line left by a crash mid-write.
+local function appendCsv(path, header, line)
+    local needHeader, needNewline = true, false
+    local f = io.open(path, "rb")
+    if f then
+        local size = f:seek("end") or 0
+        if size > 0 then
+            needHeader = false
+            f:seek("set", size - 1)
+            needNewline = f:read(1) ~= "\n"
+        end
+        f:close()
+    end
+    local out = io.open(path, "ab")
+    if not out then
+        return nil, "Could not open " .. path
+    end
+    local ok = out:write((needNewline and "\n" or "") .. (needHeader and (header .. "\n") or "") .. line .. "\n")
+    out:close()
+    if not ok then
+        return nil, "Could not write " .. path
+    end
+    return true, nil
+end
+
+-- Keep the README in step with this version of the script. Opening it for
+-- append first proves the folder is writable. Returns true or nil, error.
+local function ensureReadme(dir)
+    local path = utils.joinPath(dir, "README.md")
+    local f = io.open(path, "ab")
+    if not f then
+        return nil, "Cannot write to the log folder: " .. dir
+    end
+    f:close()
+    local _, err = writeFileIfChanged(path, README_TEXT)
+    if err then
+        return nil, "Cannot write to the log folder: " .. dir
+    end
+    return true, nil
+end
+
+-- Append queued rows in order. Stops at the first failure and keeps the
+-- rest queued. Returns true when the queue is empty afterwards.
+local function flushPending(pending, outputDir)
+    if #pending == 0 then
+        return true, nil
+    end
+    local ok, err = ensureOutputDir(outputDir)
+    if not ok then
+        return false, err
+    end
+    ensureReadme(outputDir)
+    while #pending > 0 do
+        local entry = pending[1]
+        local path = utils.joinPath(outputDir, entry.date .. "_" .. entry.kind .. ".csv")
+        -- Rows restored from the journal may already be on disk
+        if not (entry.recovered and tailContainsLine(path, entry.line)) then
+            local header = entry.kind == "time" and TIME_HEADER or RENDER_HEADER
+            local wrote, writeErr = appendCsv(path, header, entry.line)
+            if not wrote then
+                return false, writeErr
+            end
+        end
+        table.remove(pending, 1)
+    end
+    return true, nil
+end
+
+-- ============================================================================
+-- LOGGER: SAMPLERS
+-- ============================================================================
+
+-- One shell call per poll: frontmost app bundle ID, seconds since the last
+-- keyboard/mouse input, the Resolve process ID and the last wake time. None
+-- of these need a macOS privacy permission.
+local SAMPLER_MAC = [[f=$(/usr/bin/lsappinfo front 2>/dev/null); /usr/bin/lsappinfo info -only bundleid "$f" 2>/dev/null | /usr/bin/sed -n 's/.*bundleID="\([^"]*\)".*/B=\1/p'; /usr/sbin/ioreg -c IOHIDSystem -d 4 2>/dev/null | /usr/bin/awk '/HIDIdleTime/ {print "I=" int($NF/1000000000); exit}'; echo "P=$(/usr/bin/pgrep -x Resolve | /usr/bin/head -1)"; /usr/sbin/sysctl -n kern.waketime 2>/dev/null | /usr/bin/sed -n 's/^{ sec = \([0-9]*\).*/W=\1/p']]
+
+-- Returns { sampled, front, idle, pid, wake }. sampled is false when the
+-- shell call itself failed, so "no Resolve process" is never inferred from
+-- a broken sampler.
+local function sampleOS()
+    local output = shellCapture(SAMPLER_MAC)
+    local sample = { sampled = false }
+    if not output then
+        return sample
+    end
+    local pidText = output:match("P=(%d*)")
+    if pidText == nil then
+        return sample
+    end
+    sample.sampled = true
+    sample.pid = pidText ~= "" and pidText or nil
+    local bundle = output:match("B=([^\n]*)")
+    if bundle then
+        sample.front = bundle:sub(1, #CONFIG.RESOLVE_BUNDLE_PREFIX) == CONFIG.RESOLVE_BUNDLE_PREFIX
+    end
+    sample.idle = tonumber(output:match("I=(%d+)"))
+    sample.wake = tonumber(output:match("W=(%d+)"))
+    return sample
+end
+
+-- pcall: the Resolve() global is missing or fails while Resolve is starting
+local function connectResolve()
+    if type(Resolve) ~= "function" then
+        return nil
+    end
+    local ok, resolve = pcall(Resolve)
+    if not ok or not resolve then
+        return nil
+    end
+    if type(resolve) == "function" then
+        local ok2, inner = pcall(resolve)
+        resolve = ok2 and inner or nil
+    end
+    return resolve
+end
+
+-- Read page, project, timeline, playhead and render flag. Handles are
+-- re-fetched every poll (about 2 ms in total) so nothing stale is held
+-- across a project switch. Returns nil when the API is not answering.
+local function sampleResolve(conn)
+    local ok, result = pcall(function()
+        if not conn.resolve then
+            conn.resolve = connectResolve()
+        end
+        local resolve = conn.resolve
+        if not resolve then
+            return nil
+        end
+        if not resolve:GetProductName() then  -- documented lost-connection signal
+            conn.resolve = nil
+            return nil
+        end
+        local out = { page = resolve:GetCurrentPage(), rendering = false }
+        local projectManager = resolve:GetProjectManager()
+        local project = projectManager and projectManager:GetCurrentProject()
+        if project then
+            out.projectHandle = project
+            out.project = project:GetName()
+            out.rendering = project:IsRenderingInProgress() and true or false
+            local timeline = project:GetCurrentTimeline()
+            if timeline then
+                out.timeline = timeline:GetName()
+                out.tc = timeline:GetCurrentTimecode()
+            end
+        end
+        return out
+    end)
+    if not ok then
+        conn.resolve = nil
+        return nil
+    end
+    return result
+end
+
+-- ============================================================================
+-- LOGGER: RENDER TRACKER
+-- GetRenderJobList costs about 69 ms, so it is called only when a render
+-- window opens and closes. Per-job status reads are about 0.2 ms each.
+-- ============================================================================
+
+local TERMINAL_STATUS = { Complete = true, Cancelled = true, Failed = true }
+
+local function jobFields(info)
+    local dir, file = info.TargetDir or "", info.OutputFilename or ""
+    local outputPath = dir
+    if file ~= "" then
+        outputPath = dir ~= "" and (dir:gsub("[/\\]$", "") .. "/" .. file) or file
+    end
+    local resolution = ""
+    if info.FormatWidth and info.FormatHeight then
+        resolution = tostring(info.FormatWidth) .. "x" .. tostring(info.FormatHeight)
+    end
+    return {
+        timeline = info.TimelineName or "",
+        jobName = info.RenderJobName or "",
+        outputPath = outputPath,
+        preset = info.PresetName or "",
+        format = info.VideoFormat or "",
+        codec = info.VideoCodec or "",
+        resolution = resolution,
+        frameRate = info.FrameRate or "",
+    }
+end
+
+local function jobStatus(project, jobId)
+    local ok, status = pcall(function() return project:GetRenderJobStatus(jobId) end)
+    if ok and type(status) == "table" then
+        return status
+    end
+    return {}
+end
+
+local function renderRow(job, RT, startT, endT, status, ms, note)
+    local row = { start = startT, finish = endT, status = status, project = RT.project, ms = ms, note = note }
+    for key, value in pairs(job.fields) do
+        row[key] = value
+    end
+    return row
+end
+
+-- Add every job in the queue that is not tracked yet. baseline = the job's
+-- state when first seen, used to tell which jobs this window actually ran.
+local function loadRenderJobs(RT, project, t)
+    local ok, list = pcall(function() return project:GetRenderJobList() end)
+    if not ok or type(list) ~= "table" then
+        return
+    end
+    for _, info in ipairs(list) do
+        local id = info.JobId
+        if id and not RT.jobs[id] then
+            local status = jobStatus(project, id)
+            local job = {
+                id = id, fields = jobFields(info), isNew = not RT.opening,
+                baseStatus = status.JobStatus, baseMs = status.TimeTakenToRenderInMs,
+            }
+            if status.JobStatus == "Rendering" then
+                job.start = t
+                job.partial = RT.joinedMid
+            end
+            RT.jobs[id] = job
+            RT.order[#RT.order + 1] = id
+        end
+    end
+end
+
+local function newRenderTracker()
+    return { active = false, jobs = {}, order = {} }
+end
+
+-- Returns the render rows that closed on this poll
+local function renderStep(RT, t, api, firstSample)
+    local rows = {}
+    if not api or not api.projectHandle then
+        return rows  -- API not answering: keep the window open, try next poll
+    end
+    local project = api.projectHandle
+
+    if api.rendering and not RT.active then
+        RT.active, RT.windowStart, RT.project = true, t, api.project or ""
+        RT.jobs, RT.order, RT.rowCount = {}, {}, 0
+        RT.joinedMid = firstSample
+        RT.opening = true
+        loadRenderJobs(RT, project, t)
+        RT.opening = false
+    end
+    if not RT.active then
+        return rows
+    end
+
+    local function finish(job, endT, status, ms, note)
+        rows[#rows + 1] = renderRow(job, RT, job.start, endT, status, ms, note)
+        job.emitted = true
+        RT.rowCount = RT.rowCount + 1
+    end
+
+    for _, id in ipairs(RT.order) do
+        local job = RT.jobs[id]
+        if not job.emitted then
+            local status = jobStatus(project, id)
+            job.lastStatus, job.lastMs, job.lastError = status.JobStatus, status.TimeTakenToRenderInMs, status.Error
+            if status.JobStatus == "Rendering" then
+                job.start = job.start or t
+            elseif job.start and TERMINAL_STATUS[status.JobStatus] then
+                local note = job.partial and "partial" or nil
+                if status.JobStatus == "Failed" and status.Error and status.Error ~= "" then
+                    note = status.Error
+                end
+                finish(job, t, status.JobStatus, status.TimeTakenToRenderInMs, note)
+            end
+        end
+    end
+
+    if not api.rendering then
+        -- Window closed: pick up jobs added mid-render, then account for
+        -- jobs that finished between two polls without being seen rendering
+        loadRenderJobs(RT, project, t)
+        for _, id in ipairs(RT.order) do
+            local job = RT.jobs[id]
+            if not job.emitted then
+                local status, ms = job.lastStatus or job.baseStatus, job.lastMs or job.baseMs
+                if job.start then
+                    -- Seen rendering, but the render ended before the job
+                    -- said how: ask once more, then call it Interrupted
+                    local note = job.partial and "partial" or nil
+                    if not TERMINAL_STATUS[status] then
+                        local fresh = jobStatus(project, id)
+                        if TERMINAL_STATUS[fresh.JobStatus] then
+                            status, ms = fresh.JobStatus, fresh.TimeTakenToRenderInMs
+                            if status == "Failed" and fresh.Error and fresh.Error ~= "" then
+                                note = fresh.Error
+                            end
+                        else
+                            status = "Interrupted"
+                        end
+                    end
+                    finish(job, t, status, ms, note)
+                elseif TERMINAL_STATUS[status] and (job.isNew or status ~= job.baseStatus or ms ~= job.baseMs) then
+                    local seconds = math.floor((tonumber(ms) or 0) / 1000 + 0.5)
+                    job.start = math.max(RT.windowStart, t - seconds)
+                    finish(job, t, status, ms, "estimated")
+                end
+            end
+        end
+        if RT.rowCount == 0 then
+            rows[#rows + 1] = {
+                start = RT.windowStart, finish = t, status = "Unlisted", project = RT.project,
+                timeline = api.timeline or "", jobName = "", outputPath = "", preset = "", format = "",
+                codec = "", resolution = "", frameRate = "",
+            }
+        end
+        RT.active, RT.jobs, RT.order = false, {}, {}
+    end
+    return rows
+end
+
+-- Jobs rendering right now, journaled so a crash still yields their rows
+local function renderJournal(RT)
+    if not RT.active then
+        return nil
+    end
+    local jobs = {}
+    for _, id in ipairs(RT.order) do
+        local job = RT.jobs[id]
+        if job.start and not job.emitted then
+            jobs[#jobs + 1] = renderRow(job, RT, job.start, job.start, "Interrupted", nil, nil)
+        end
+    end
+    return { start = RT.windowStart, project = RT.project, jobs = jobs }
+end
+
+-- ============================================================================
+-- STARTUP HOOK & LOGGER PROCESS
+-- Resolve loads every *.scriptlib in its Scripts root when it starts its
+-- script server at launch (about 5 s in, before a project opens) and again
+-- whenever a script runs. Install writes one that starts the logger as a
+-- separate fuscript process: a loop inside Resolve would freeze it.
+-- ============================================================================
+
+-- Heartbeat line, rewritten by the logger every poll:
+--   "<epoch> run <session>"   tracking a project
+--   "<epoch> wait <session>"  alive, but no project is open
+local function readHeartbeat(P)
+    local text = readFile(P.heartbeat)
+    if not text then
+        return nil
+    end
+    local stamp, marker, extra = text:match("^(%d+) (%a+) ?([^\n]*)")
+    if not stamp then
+        return nil
+    end
+    return { stamp = tonumber(stamp), marker = marker, extra = extra }
+end
+
+local function writeHeartbeat(P, marker, extra)
+    local f = io.open(P.heartbeat, "wb")
+    if f then
+        f:write(tostring(os.time()), " ", marker, " ", extra or "", "\n")
+        f:close()
+    end
+end
+
+-- "run" or "wait" while a logger is alive, nil otherwise. Second value:
+-- the session ID.
+local function loggerState(P)
+    local beat = readHeartbeat(P)
+    if not beat then
+        return nil, nil
+    end
+    local age = os.time() - beat.stamp
+    if age >= 0 and age < CONFIG.HEARTBEAT_FRESH_S and (beat.marker == "run" or beat.marker == "wait") then
+        return beat.marker, beat.extra
+    end
+    return nil, nil
+end
+
+-- Shell command that force-quits this copy's logger. pkill -f takes a
+-- regular expression matched against the whole command line, so the full
+-- script path is used with its special characters escaped: the installed
+-- file is not named like the source file, and two copies of the script on
+-- one machine must never kill each other's logger. "run" has to be the last
+-- argument, which is true of the logger and its lockf wrapper only.
+local function killCommand(P)
+    local pattern = P.scriptPath:gsub("[%^%$%.%[%]|%(%)%?%*%+{}\\]", "\\%0") .. " run$"
+    return "/usr/bin/pkill -9 -f " .. utils.shellQuote(pattern)
+end
+
+-- Detached logger start. lockf holds a kernel lock for the logger's whole
+-- life, so the lock - not the heartbeat - decides whether one is running:
+-- a second spawn simply fails. lockWait is how long to wait for a logger
+-- that is still shutting down; killHung first removes one that stopped
+-- responding. The logger starts in / because the folder Resolve was
+-- launched from can disappear when Resolve quits.
+local function spawnCommand(P, lockWait, killHung)
+    local home = os.getenv("HOME") or ""
+    local env = "LUA_PATH=" .. utils.shellQuote(MODULES_SUFFIX .. ";" .. home .. MODULES_SUFFIX .. ";;")
+        .. " TIME_TRACKER_CHILD=1"
+    for _, name in ipairs({ "TIME_TRACKER_DATA_DIR", "TIME_TRACKER_RESOLVE_LOG" }) do
+        local value = os.getenv(name)
+        if value and value ~= "" then
+            env = env .. " " .. name .. "=" .. utils.shellQuote(value)
+        end
+    end
+    local command = string.format(
+        "cd / && /bin/mkdir -p %s && %s /usr/bin/nohup /usr/bin/lockf -k -s -t %d %s %s %s run </dev/null >>%s 2>&1 &",
+        utils.shellQuote(P.dataDir), env, lockWait, utils.shellQuote(P.lock),
+        utils.shellQuote(FUSCRIPT_MAC), utils.shellQuote(P.scriptPath), utils.shellQuote(P.bootLog))
+    if killHung then
+        command = killCommand(P) .. " ; " .. command
+    end
+    return command
+end
+
+-- The generated hook. It runs on every script start inside Resolve, so it
+-- stays silent and dependency-free. It always tries to start the logger and
+-- lets the lock decide; the heartbeat only picks how patient to be. (A
+-- heartbeat can look fresh after its logger was killed, so it must never be
+-- the reason to skip.) When the script it was generated for is gone it
+-- removes itself, so deleting the scripts folder is a complete uninstall.
+local function buildHookContent(P, hookPath)
+    return table.concat({
+        "-- Generated by " .. SCRIPT_INFO.NAME .. " v" .. SCRIPT_INFO.VERSION .. " - do not edit.",
+        "-- Starts the Time Tracker logger when Resolve launches or runs a script.",
+        "-- Remove it with Uninstall in the Time Tracker dialog, or delete this file.",
+        "pcall(function()",
+        '    if os.getenv("TIME_TRACKER_CHILD") == "1" then return end',
+        "    local script = io.open(" .. string.format("%q", P.scriptPath) .. ', "rb")',
+        "    if not script then",
+        "        -- The script was deleted or moved: nothing is left to start",
+        "        os.remove(" .. string.format("%q", hookPath) .. ")",
+        "        return",
+        "    end",
+        "    script:close()",
+        "    local age = nil",
+        "    local f = io.open(" .. string.format("%q", P.heartbeat) .. ', "r")',
+        "    if f then",
+        '        local stamp = tonumber((f:read("*l") or ""):match("^(%d+)"))',
+        "        f:close()",
+        "        if stamp then age = os.time() - stamp end",
+        "    end",
+        "    if age and age >= 0 and age < " .. CONFIG.HEARTBEAT_FRESH_S .. " then",
+        "        -- Probably running: one instant lock test settles it",
+        "        os.execute(" .. string.format("%q", spawnCommand(P, 0, false)) .. ")",
+        "    elseif age and age > " .. CONFIG.HUNG_AFTER_S .. " then",
+        "        -- Silent for a long time: clear out a stuck logger first",
+        "        os.execute(" .. string.format("%q", spawnCommand(P, 10, true)) .. ")",
+        "    else",
+        "        os.execute(" .. string.format("%q", spawnCommand(P, 10, false)) .. ")",
+        "    end",
+        "end)",
+        "",
+    }, "\n")
+end
+
+-- Resolve's user-level Scripts root (the first Scripts: path segment)
+local function hookFilePath(fusion)
+    local root = nil
+    if fusion then
+        local ok, mapped = pcall(function() return fusion:MapPath("Scripts:/") end)
+        if ok and type(mapped) == "string" and mapped ~= "" and utils.directoryExists(mapped) then
+            root = mapped
+        end
+    end
+    if not root then
+        root = (os.getenv("HOME") or "") .. SCRIPTS_SUFFIX
+    end
+    if not root:match("[/\\]$") then
+        root = root .. "/"
+    end
+    return root .. CONFIG.HOOK_NAME
+end
+
+-- The data folder a hook was generated for, read back from the heartbeat
+-- path baked into it (nil when the text is not one of our hooks)
+local function hookDataDir(hookText)
+    return hookText:match('io%.open%("([^"\n]-)/time_tracker_heartbeat", "r"%)')
+end
+
+-- Who an installed hook belongs to. Two copies of this script on one
+-- machine share the one hook file but keep separate data folders, so the
+-- data folder baked into the hook names its owner:
+--   "none"   no hook is installed
+--   "this"   this copy's hook
+--   "other"  another copy's hook (second value: that copy's data folder)
+local function hookOwnerOf(hookText, P)
+    if not hookText then
+        return "none", nil
+    end
+    local dataDir = hookDataDir(hookText)
+    if dataDir == P.dataDir then
+        return "this", nil
+    end
+    return "other", dataDir
+end
+
+-- hookOwnerOf for the hook on disk, plus "stale": the copy it belonged to
+-- was moved or deleted, so nothing owns it any more
+local function hookOwner(P, hookPath)
+    local owner, otherDataDir = hookOwnerOf(readFile(hookPath), P)
+    if owner == "other" and otherDataDir and not utils.directoryExists(otherDataDir) then
+        return "stale", nil
+    end
+    return owner, otherDataDir
+end
+
+-- ============================================================================
+-- LOGGER: MAIN LOOP
+-- ============================================================================
+
+local function openLog(P)
+    local function open()
+        local f = io.open(P.log, "ab")
+        if f and (f:seek("end") or 0) > CONFIG.LOG_MAX_BYTES then
+            f:close()
+            f = io.open(P.log, "wb")
+        end
+        return f
+    end
+    local file = open()
+    local log = {}
+    function log.write(message)
+        if file then
+            file:write(os.date("%Y-%m-%d %H:%M:%S"), "  ", message, "\n")
+            file:flush()
+        end
+    end
+    function log.rotate()
+        if file then
+            file:close()
+        end
+        file = open()
+    end
+    return log
+end
+
+-- Keep the boot log (fuscript banners and Lua errors) from growing forever
+local function capBootLog(P)
+    local boot = io.open(P.bootLog, "rb")
+    if boot then
+        local size = boot:seek("end") or 0
+        boot:close()
+        if size > CONFIG.LOG_MAX_BYTES then
+            local truncate = io.open(P.bootLog, "wb")
+            if truncate then truncate:close() end
+        end
+    end
+end
+
+local function saveJournal(P, journal)
+    return writeFileAtomic(P.journal, utils.encodeJSON(journal))
+end
+
+-- Turn whatever the previous logger left in its journal into queued rows.
+-- The kernel lock guarantees that logger is dead, so each row lands once.
+local function recoverJournal(P, pending, log)
+    local previous = utils.readJSONFile(P.journal)
+    if type(previous) ~= "table" then
+        return
+    end
+    local recovered = 0
+    if type(previous.pending) == "table" then
+        for _, entry in ipairs(previous.pending) do
+            if type(entry) == "table" and entry.line and entry.kind and entry.date then
+                pending[#pending + 1] = { kind = entry.kind, date = entry.date, line = entry.line, recovered = true }
+                recovered = recovered + 1
+            end
+        end
+    end
+    local session = previous.session or "unknown"
+    if type(previous.span) == "table" and tonumber(previous.lastT) and tonumber(previous.span.start) then
+        local engine = { span = previous.span }
+        for _, row in ipairs(engineClose(engine, previous.lastT, "recovered")) do
+            local entry = timeEntry(row, session)
+            entry.recovered = true
+            pending[#pending + 1] = entry
+            recovered = recovered + 1
+        end
+    end
+    if type(previous.render) == "table" and type(previous.render.jobs) == "table" and tonumber(previous.lastT) then
+        for _, job in ipairs(previous.render.jobs) do
+            if type(job) == "table" and tonumber(job.start) then
+                job.finish = math.max(job.start, previous.lastT)
+                job.status = "Interrupted"
+                local entry = renderEntry(job, session)
+                entry.recovered = true
+                pending[#pending + 1] = entry
+                recovered = recovered + 1
+            end
+        end
+    end
+    if recovered > 0 then
+        log.write("Recovered " .. recovered .. " row(s) from the previous session " .. session)
+    end
+end
+
+-- Write a dead logger's journal out to the CSVs (used by Uninstall; a
+-- starting logger does the same for its predecessor)
+local function recoverNow(P, log)
+    local settings = readSettingsFile(P) or normalizeSettings(nil)
+    local pending = {}
+    recoverJournal(P, pending, log)
+    local ok, err = flushPending(pending, settings.outputDir)
+    if #pending == 0 then
+        os.remove(P.journal)
+    else
+        saveJournal(P, { version = 1, pending = pending })
+        log.write("Rows held back: " .. tostring(err))
+    end
+    return ok
+end
+
+-- One session ID per Resolve launch, kept across logger restarts
+local function sessionFor(P, resolvePid, startT)
+    local pid, session = (readFile(P.session) or ""):match("^(%d+) (%S+)")
+    if pid == resolvePid and session then
+        return session
+    end
+    session = os.date("%Y%m%dT%H%M%S", startT) .. "-" .. resolvePid
+    local f = io.open(P.session, "wb")
+    if f then
+        f:write(resolvePid, " ", session, "\n")
+        f:close()
+    end
+    return session
+end
+
+-- Resolve writes these lines to its own log the moment a project closes or
+-- a quit begins. Reading that log costs nothing, and it is checked BEFORE
+-- every API call: script calls that land while Resolve is shutting down
+-- stop it from exiting (seen live: a 1 s quit became a 40 s hang).
+local SHUTDOWN_MARKERS = {
+    "| Unlock project ",                    -- project closed: switch or quit
+    "| Exit LS data handler",               -- quit, with or without a project
+    "Starting terminate sequence",
+    "triggering termination routine",
+}
+
+local function newLogCursor(P)
+    local size = 0
+    local f = io.open(P.resolveLog, "rb")
+    if f then
+        size = f:seek("end") or 0
+        f:close()
+    end
+    return { offset = size }
+end
+
+local function shutdownMarkerInLog(P, cursor)
+    local f = io.open(P.resolveLog, "rb")
+    if not f then
+        return false
+    end
+    local size = f:seek("end") or 0
+    if size < cursor.offset then
+        cursor.offset = 0  -- Resolve rotated its log
+    end
+    local from = math.max(cursor.offset, size - CONFIG.LOG_SCAN_BYTES)
+    local chunk = ""
+    if size > from then
+        f:seek("set", from)
+        chunk = f:read(size - from) or ""
+    end
+    f:close()
+    cursor.offset = size
+    for _, marker in ipairs(SHUTDOWN_MARKERS) do
+        if chunk:find(marker, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+-- No real project: nothing loaded, or the empty placeholder Resolve keeps
+-- behind the Project Manager and during shutdown
+local function isNoProject(api)
+    if not api.project or api.project == "" then
+        return true
+    end
+    return api.project == CONFIG.NO_PROJECT_NAME and not api.timeline
+end
+
+local function runLogger(P)
+    utils.createDirectory(P.dataDir)
+    local log = openLog(P)
+    local isChild = os.getenv("TIME_TRACKER_CHILD") == "1"
+
+    local function finish(message)
+        log.write(message)
+        os.remove(P.heartbeat)
+        if isChild then
+            os.exit(0)  -- skip fuscript's slow teardown; never reached inside Resolve's host
+        end
+    end
+
+    capBootLog(P)
+
+    if utils.fileExists(P.stop) then
+        return finish("Logging is switched off; logger not started")
+    end
+
+    -- The logger is bound to one Resolve process. A failed sampler must not
+    -- be mistaken for "Resolve is gone", so retry before giving up.
+    local first = sampleOS()
+    for _ = 1, 3 do
+        if first.sampled then break end
+        utils.sleep(1)
+        first = sampleOS()
+    end
+    if not first.sampled then
+        return finish("Could not read system state; logger not started")
+    end
+    if not first.pid then
+        return finish("Resolve is not running; logger not started")
+    end
+    local startT = os.time()
+    local resolvePid = first.pid
+    local session = sessionFor(P, resolvePid, startT)
+
+    local settings, settingsText = readSettingsFile(P)
+    settings = settings or normalizeSettings(nil)
+    local function engineConfig()
+        return {
+            idleSeconds = settings.idleMinutes * 60,
+            trackFocus = settings.trackFocus,
+            trackTimeline = settings.trackTimeline,
+            checkpointSeconds = CONFIG.CHECKPOINT_S,
+            gapSeconds = CONFIG.GAP_S,
+        }
+    end
+    local cfg = engineConfig()
+
+    local pending = {}
+    recoverJournal(P, pending, log)
+
+    local engine = newEngine()
+    local renders = newRenderTracker()
+    local conn = { resolve = nil }
+    local cursor = newLogCursor(P)
+    local carried = { page = "", project = "", timeline = nil, rendering = false }
+    local tracking = false          -- true while a real project is being logged
+    local quietUntil = 0            -- no API calls before this time
+    local apiUp, everSampledApi, lastFlushError = nil, false, nil
+    local pollCount = 0
+
+    -- Surface an unwritable log folder (missing volume, macOS privacy
+    -- refusal) right away instead of at the first row
+    local folderOk, folderErr = ensureOutputDir(settings.outputDir)
+    if folderOk then
+        folderOk, folderErr = ensureReadme(settings.outputDir)
+    end
+    if not folderOk then
+        lastFlushError = folderErr
+        log.write("Log folder problem: " .. tostring(folderErr))
+    end
+
+    local function queueTime(rows)
+        for _, row in ipairs(rows) do
+            pending[#pending + 1] = timeEntry(row, session)
+        end
+    end
+
+    local function journalNow(t)
+        while #pending > CONFIG.MAX_PENDING_ROWS do
+            table.remove(pending, 1)
+        end
+        saveJournal(P, {
+            version = 1, session = session, resolvePid = resolvePid, lastT = t,
+            span = engine.span, pending = pending,
+            render = settings.trackRenders and renderJournal(renders) or nil,
+            status = { apiUp = apiUp and true or false, outputError = lastFlushError },
+        })
+    end
+
+    -- Journal first, then append: a crash between the two leaves the row in
+    -- the journal, and recovery skips it if it already reached the CSV.
+    local function commit(t)
+        if #pending > 0 then
+            journalNow(t)
+            local ok, err = flushPending(pending, settings.outputDir)
+            if not ok and err ~= lastFlushError then
+                log.write("Rows held back: " .. tostring(err))
+            elseif ok and lastFlushError then
+                log.write("Log folder available again; held rows written")
+            end
+            lastFlushError = (not ok) and err or nil
+        end
+        journalNow(t)
+    end
+
+    -- Close the open span, write everything out and exit. With nothing
+    -- held back there is nothing to recover, so the journal goes too.
+    local function closeAndLeave(endT, reason, message)
+        queueTime(engineClose(engine, endT, reason))
+        commit(endT)
+        os.remove(P.journal .. ".tmp")
+        if #pending == 0 then
+            os.remove(P.journal)
+        end
+        return finish(message)
+    end
+
+    -- Stop logging the current project and let go of Resolve: close the
+    -- span, drop the API connection, and (after a shutdown marker) make no
+    -- script calls at all for QUIET_S so a quitting Resolve can exit.
+    local function stepBack(t, message, quiet)
+        if tracking then
+            queueTime(engineClose(engine, t, "project_closed"))
+            log.write(message)
+        end
+        engine, renders = newEngine(), newRenderTracker()
+        conn.resolve = nil
+        collectgarbage()
+        tracking = false
+        if quiet then
+            quietUntil = t + CONFIG.QUIET_S
+        end
+    end
+
+    log.write(string.format("%s v%s logger started, session %s, log folder: %s",
+        SCRIPT_INFO.NAME, SCRIPT_INFO.VERSION, session,
+        settings.outputDir ~= "" and settings.outputDir or "(none chosen)"))
+
+    while true do
+        local t = os.time()
+        local osSample = sampleOS()
+        local wasTracking = tracking
+        writeHeartbeat(P, tracking and "run" or "wait", session)
+
+        -- Resolve gone (quit, crash or force quit): the span ends at the
+        -- last sample taken while it was still alive
+        if osSample.sampled and osSample.pid ~= resolvePid then
+            return closeAndLeave(engine.lastT or t, "resolve_exit",
+                "Resolve exited; session " .. session .. " closed")
+        end
+
+        -- Switched off from the dialog
+        if utils.fileExists(P.stop) then
+            return closeAndLeave(t, "stopped", "Stopped on request; session " .. session .. " closed")
+        end
+
+        -- A project closed or a quit began: step back before any API call
+        if shutdownMarkerInLog(P, cursor) then
+            stepBack(t, "Project closed or Resolve is quitting; no script calls for "
+                .. CONFIG.QUIET_S .. " s", true)
+        end
+
+        -- Settings changed in the dialog: apply without a restart
+        local newSettings, newText = readSettingsFile(P)
+        if newSettings and newText ~= settingsText then
+            settingsText = newText
+            if newSettings.outputDir ~= settings.outputDir then
+                -- Finish the open span in the old folder before switching
+                queueTime(engineClose(engine, t, "change"))
+                commit(t)
+                log.write("Log folder changed to: " .. newSettings.outputDir)
+            end
+            settings = newSettings
+            cfg = engineConfig()
+        end
+
+        local api = nil
+        if t >= quietUntil then
+            api = sampleResolve(conn)
+            if (api ~= nil) ~= apiUp then
+                apiUp = api ~= nil
+                log.write(apiUp and "Connected to Resolve" or
+                    "Resolve is not answering scripts (starting up, busy, or Preferences > System > General > External scripting is not Local)")
+            end
+            if api and isNoProject(api) then
+                stepBack(t, "No project open; waiting", false)
+                api = nil
+            elseif api then
+                carried.page, carried.project = api.page or "", api.project or ""
+                carried.timeline, carried.rendering = api.timeline, api.rendering
+                if not tracking then
+                    tracking = true
+                    log.write("Tracking project: " .. carried.project)
+                end
+            end
+        end
+
+        -- Nothing is logged while no project is open. While tracking, a
+        -- silent API (modal dialog, heavy load) carries the last values.
+        if tracking then
+            local sample = {
+                t = t, front = osSample.front, idle = osSample.idle, wake = osSample.wake,
+                rendering = carried.rendering, tc = api and api.tc or nil,
+                project = carried.project, timeline = carried.timeline, page = carried.page,
+            }
+            queueTime(engineStep(engine, sample, cfg))
+            if engine.wokeAfter then
+                if engine.wokeAfter > 1 then
+                    log.write("Logging resumed after sleep; " .. (engine.wokeAfter - 1)
+                        .. " wake(s) without input were not logged")
+                end
+                engine.wokeAfter = nil
+            end
+
+            if settings.trackRenders then
+                for _, row in ipairs(renderStep(renders, t, api, not everSampledApi)) do
+                    pending[#pending + 1] = renderEntry(row, session)
+                end
+            end
+        end
+        if api then
+            everSampledApi = true
+        end
+        if tracking ~= wasTracking then
+            writeHeartbeat(P, tracking and "run" or "wait", session)  -- keep the dialog's status current
+        end
+
+        commit(t)
+
+        pollCount = pollCount + 1
+        if pollCount % 120 == 0 then
+            collectgarbage()
+        end
+        if pollCount % 720 == 0 then
+            log.rotate()
+        end
+        utils.sleep(CONFIG.POLL_S)
+    end
+end
+
+-- ============================================================================
+-- STATUS (shared by the dialog and the "status" argument)
+-- ============================================================================
+
+-- Seconds per state logged today, including the span still open
+local function todayTotals(P, outputDir, journal)
+    local totals, any = {}, false
+    local today = dayOf(os.time())
+    if outputDir and outputDir ~= "" then
+        local text = readFile(utils.joinPath(outputDir, today .. "_time.csv"))
+        if text then
+            local isHeader = true
+            for line in text:gmatch("[^\r\n]+") do
+                if isHeader then
+                    isHeader = false
+                else
+                    local fields = parseCsvLine(line)
+                    local seconds, state = tonumber(fields[4]), fields[5]
+                    if seconds and state then
+                        totals[state] = (totals[state] or 0) + seconds
+                        any = true
+                    end
+                end
+            end
+        end
+    end
+    -- The engine splits spans at midnight, so an open span from today
+    -- always starts today
+    if type(journal) == "table" and type(journal.span) == "table" and tonumber(journal.lastT)
+            and tonumber(journal.span.start) and journal.span.state
+            and dayOf(journal.span.start) == today and journal.lastT > journal.span.start then
+        local state = journal.span.state
+        totals[state] = (totals[state] or 0) + (journal.lastT - journal.span.start)
+        any = true
+    end
+    return totals, any
+end
+
+local function totalsText(totals, any)
+    if not any then
+        return "Today: no time logged yet"
+    end
+    local parts = {}
+    for _, state in ipairs(STATE_ORDER) do
+        if totals[state] and totals[state] > 0 then
+            parts[#parts + 1] = formatDuration(totals[state]) .. " " .. state
+        end
+    end
+    return "Today: " .. (#parts > 0 and table.concat(parts, ", ") or "no time logged yet")
+end
+
+local function getStatus(P, hookPath, prefs)
+    local state, session = loggerState(P)
+    local alive = state ~= nil
+    local journal = alive and utils.readJSONFile(P.journal) or nil
+    local live = type(journal) == "table" and type(journal.status) == "table" and journal.status or {}
+    -- The session ID starts with the logger's start time: YYYYMMDDTHHMMSS-pid
+    local hh, mm = (session or ""):match("^%d%d%d%d%d%d%d%dT(%d%d)(%d%d)")
+    local totals, any = todayTotals(P, prefs.outputDir, journal)
+    local owner, otherDataDir = hookOwner(P, hookPath)
+    return {
+        installed = owner == "this",
+        otherCopy = owner == "other",                   -- another copy of the script owns the hook
+        otherDir = otherDataDir and parentDir(otherDataDir) or nil,
+        running = state == "run",
+        waiting = state == "wait",
+        since = hh and (hh .. ":" .. mm) or nil,
+        apiDown = alive and live.apiUp == false,
+        outputError = alive and live.outputError or nil,
+        totals = totalsText(totals, any),
+    }
+end
+
+-- One line describing what the logger is doing right now
+local function loggerLine(status)
+    if status.running then
+        return status.since and ("Logger running since " .. status.since) or "Logger running"
+    end
+    if status.waiting then
+        if status.apiDown then
+            return "Logger running, waiting for Resolve to answer scripts"
+        end
+        return "Logger running, waiting for a project to open"
+    end
+    return "Logger is not running"
+end
+
+-- One line saying whether automatic logging is installed, for the console
+local function installLine(status)
+    if status.otherCopy then
+        return "Automatic logging: on, from another copy of Time Tracker"
+            .. (status.otherDir and (" (" .. status.otherDir .. ")") or "")
+    end
+    return status.installed and "Automatic logging: on" or "Automatic logging: off"
+end
+
+-- ============================================================================
+-- INSTALL / UNINSTALL
+-- ============================================================================
+
+-- Sleep in half-second steps until check() is true or time is up
+local function waitFor(seconds, check)
+    local waited = 0
+    while waited < seconds do
+        if check() then
+            return true
+        end
+        utils.sleep(0.5)
+        waited = waited + 0.5
+    end
+    return check()
+end
+
+-- Ask a running logger to close its span and exit. The stop file is left
+-- in place; callers remove it once they are done.
+local function stopLogger(P)
+    local f = io.open(P.stop, "wb")
+    if f then
+        f:write(tostring(os.time()), "\n")
+        f:close()
+    end
+    if not loggerState(P) then
+        return
+    end
+    if waitFor(CONFIG.POLL_S + 5, function() return not loggerState(P) end) then
+        return
+    end
+    -- Not answering: it is stuck in a call. Its journal is at most one poll
+    -- old and is recovered by the caller or by the next logger.
+    os.execute(killCommand(P) .. " >/dev/null 2>&1")
+    os.remove(P.heartbeat)
+end
+
+-- Start a fresh logger now (Install does not wait for the next launch)
+local function startLogger(P)
+    stopLogger(P)  -- a logger from an earlier install runs old code
+    os.remove(P.stop)
+    local code = os.execute(spawnCommand(P, 10, false))
+    if not execSucceeded(code) then
+        return nil, "Could not start the logger process."
+    end
+    if waitFor(15, function() return loggerState(P) ~= nil end) then
+        waitFor(3, function() return loggerState(P) == "run" end)  -- let it pick up the open project
+        return true, nil
+    end
+    return nil, "The logger did not start. See " .. P.log .. " and " .. P.bootLog
+end
+
+local function installHook(P, hookPath)
+    utils.createDirectory(P.dataDir)
+    local _, err = writeFileIfChanged(hookPath, buildHookContent(P, hookPath))
+    if err then
+        return nil, err
+    end
+    return true, nil
+end
+
+local function uninstall(P, hookPath)
+    os.remove(hookPath)  -- first, so a script run cannot restart the logger
+    stopLogger(P)
+    recoverNow(P, openLog(P))  -- anything a killed logger left behind
+    os.remove(P.stop)
+    os.remove(P.heartbeat)
+    return not utils.fileExists(hookPath)
+end
+
+-- ============================================================================
+-- EXPORT
+-- The daily files are the store; an export is what people and other tools
+-- read: one small summary (hours per day, project and timeline) and one
+-- file of every row. Picking the period and adding up are pure functions.
+-- ============================================================================
+
+local EXPORT_PERIODS = {
+    { id = "this_week", label = "This week" },
+    { id = "last_week", label = "Last week" },
+    { id = "this_month", label = "This month" },
+    { id = "last_month", label = "Last month" },
+    { id = "all", label = "All time" },
+}
+local DEFAULT_EXPORT_PERIOD = "this_month"
+
+-- Position of a period in EXPORT_PERIODS; nil for an unknown ID
+local function exportPeriodIndex(id)
+    for i, period in ipairs(EXPORT_PERIODS) do
+        if period.id == id then
+            return i
+        end
+    end
+    return nil
+end
+
+-- First and last day (YYYY-MM-DD) of a period around now. Weeks run Monday
+-- to Sunday. "all" has no bounds and returns nil, nil.
+local function periodRange(id, now)
+    local d = os.date("*t", now)
+    -- os.time normalizes out-of-range days and months (day 0 is the last
+    -- day of the month before); noon keeps clear of daylight saving shifts
+    local function day(month, dayOfMonth)
+        return os.date("%Y-%m-%d", os.time({ year = d.year, month = month, day = dayOfMonth, hour = 12 }))
+    end
+    if id == "this_week" or id == "last_week" then
+        local monday = d.day - (d.wday + 5) % 7  -- wday: 1 is Sunday
+        if id == "last_week" then
+            monday = monday - 7
+        end
+        return day(d.month, monday), day(d.month, monday + 6)
+    elseif id == "this_month" then
+        return day(d.month, 1), day(d.month + 1, 0)
+    elseif id == "last_month" then
+        return day(d.month - 1, 1), day(d.month, 0)
+    end
+    return nil, nil
+end
+
+-- Daily log files of one kind ("time" or "renders") inside a range of
+-- days, oldest first. Returns { { date, path } } or nil, error.
+local function listLogFiles(outputDir, kind, fromDay, toDay)
+    local entries, err = utils.walkDirectory(outputDir, { recursive = false, extension = "csv" })
+    if not entries then
+        return nil, err
+    end
+    local files = {}
+    for _, entry in ipairs(entries) do
+        local day = entry.name:match("^(%d%d%d%d%-%d%d%-%d%d)_" .. kind .. "%.csv$")
+        if day and (not fromDay or day >= fromDay) and (not toDay or day <= toDay) then
+            files[#files + 1] = { date = day, path = entry.path }
+        end
+    end
+    table.sort(files, function(a, b) return a.date < b.date end)
+    return files, nil
+end
+
+-- Copy the rows of daily files into one file under a single header. onRow,
+-- when given, sees every row as parsed fields. Returns the row count or
+-- nil, error.
+local function mergeLogFiles(files, header, outPath, onRow)
+    local tmp = outPath .. ".tmp"
+    local out = io.open(tmp, "wb")
+    if not out then
+        return nil, "Could not write " .. outPath
+    end
+    out:write(header, "\n")
+    local count = 0
+    for _, file in ipairs(files) do
+        local isFirstLine = true
+        for line in (readFile(file.path) or ""):gmatch("[^\r\n]+") do
+            local isHeader = isFirstLine and line:sub(1, 5) == "date,"  -- every daily file has its own
+            isFirstLine = false
+            if not isHeader then
+                out:write(line, "\n")
+                count = count + 1
+                if onRow then
+                    onRow(parseCsvLine(line))
+                end
+            end
+        end
+    end
+    out:close()
+    os.remove(outPath)  -- Windows rename does not replace
+    if not os.rename(tmp, outPath) then
+        os.remove(tmp)
+        return nil, "Could not write " .. outPath
+    end
+    return count, nil
+end
+
+local function newSummary()
+    return { rows = {}, byKey = {}, projects = {}, projectOrder = {}, total = {} }
+end
+
+-- Add one time row (parsed fields) to a summary. Seconds stay whole here and
+-- are only rounded once, when a summary row is written as hours.
+local function addToSummary(summary, fields)
+    local date, seconds, state = fields[1], tonumber(fields[4]), fields[5]
+    if not date or not seconds or not state or state == "" then
+        return
+    end
+    local project, timeline = fields[6] or "", fields[7] or ""
+    local key = date .. "\n" .. project .. "\n" .. timeline  -- fields never hold a line break
+    local row = summary.byKey[key]
+    if not row then
+        row = { date = date, project = project, timeline = timeline, seconds = {} }
+        summary.byKey[key] = row
+        summary.rows[#summary.rows + 1] = row
+    end
+    row.seconds[state] = (row.seconds[state] or 0) + seconds
+
+    local perProject = summary.projects[project]
+    if not perProject then
+        perProject = {}
+        summary.projects[project] = perProject
+        summary.projectOrder[#summary.projectOrder + 1] = project
+    end
+    perProject[state] = (perProject[state] or 0) + seconds
+    summary.total[state] = (summary.total[state] or 0) + seconds
+end
+
+local function hoursText(seconds)
+    return string.format("%.3f", (seconds or 0) / 3600)
+end
+
+-- The summary as CSV text: one row per day, project and timeline
+local function summaryCsv(summary)
+    table.sort(summary.rows, function(a, b)
+        if a.date ~= b.date then return a.date < b.date end
+        if a.project ~= b.project then return a.project < b.project end
+        return a.timeline < b.timeline
+    end)
+    local lines = { SUMMARY_HEADER }
+    for _, row in ipairs(summary.rows) do
+        local s = row.seconds
+        lines[#lines + 1] = csvLine({
+            row.date, row.project, row.timeline,
+            hoursText(s.active), hoursText(s.render), hoursText(s.idle), hoursText(s.away),
+        })
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+-- Write the export files for one period into the Exports folder inside the
+-- log folder; a later export of the same period replaces them. Returns
+-- { dir, from, to, days, files, summary, timeRows, renderRows } or nil, error.
+local function runExport(outputDir, periodId, now)
+    if not outputDir or outputDir == "" or not utils.directoryExists(outputDir) then
+        return nil, "The log folder is not available."
+    end
+    local fromDay, toDay = periodRange(periodId, now)
+    local timeFiles, err = listLogFiles(outputDir, "time", fromDay, toDay)
+    if not timeFiles then
+        return nil, err
+    end
+    if #timeFiles == 0 then
+        return nil, "No time was logged in that period."
+    end
+    local renderFiles = listLogFiles(outputDir, "renders", fromDay, toDay) or {}
+
+    local exportDir = utils.joinPath(outputDir, CONFIG.EXPORT_FOLDER)
+    utils.createDirectory(exportDir)
+    if not utils.directoryExists(exportDir) then
+        return nil, "Could not create " .. exportDir
+    end
+
+    local suffix = fromDay and (fromDay .. "_to_" .. toDay) or "all"
+    local names = {
+        summary = "time_summary_" .. suffix .. ".csv",
+        timeRows = "time_rows_" .. suffix .. ".csv",
+        renderRows = "render_rows_" .. suffix .. ".csv",
+    }
+    local result = {
+        dir = exportDir,
+        from = fromDay or timeFiles[1].date,
+        to = toDay or timeFiles[#timeFiles].date,
+        days = #timeFiles,
+        files = { names.summary, names.timeRows },
+        summary = newSummary(),
+        renderRows = 0,
+    }
+
+    local rows, writeErr = mergeLogFiles(timeFiles, TIME_HEADER, utils.joinPath(exportDir, names.timeRows),
+        function(fields) addToSummary(result.summary, fields) end)
+    if not rows then
+        return nil, writeErr
+    end
+    result.timeRows = rows
+
+    local ok
+    ok, writeErr = writeFileAtomic(utils.joinPath(exportDir, names.summary), summaryCsv(result.summary))
+    if not ok then
+        return nil, writeErr
+    end
+
+    if #renderFiles > 0 then
+        rows, writeErr = mergeLogFiles(renderFiles, RENDER_HEADER, utils.joinPath(exportDir, names.renderRows))
+        if not rows then
+            return nil, writeErr
+        end
+        result.renderRows = rows
+        result.files[#result.files + 1] = names.renderRows
+    end
+    return result, nil
+end
+
+-- Hours per project for the console, the most worked-on project first
+local function printExportResult(period, result)
+    local summary = result.summary
+    local function worked(project)
+        local seconds = summary.projects[project]
+        return (seconds.active or 0) + (seconds.render or 0)
+    end
+    local function duration(seconds)
+        return (seconds or 0) > 0 and formatDuration(seconds) or "-"
+    end
+    table.sort(summary.projectOrder, function(a, b)
+        if worked(a) ~= worked(b) then return worked(a) > worked(b) end
+        return a < b
+    end)
+
+    print(string.format("%s: %s to %s, %d day(s) with logged time",
+        period.label, result.from, result.to, result.days))
+    local rowFormat = "  %-36s %10s active %10s render"
+    for _, project in ipairs(summary.projectOrder) do
+        local seconds = summary.projects[project]
+        print(string.format(rowFormat, shortenMiddle(project ~= "" and project or "(no project)", 36),
+            duration(seconds.active), duration(seconds.render)))
+    end
+    print(string.format(rowFormat, "Total", duration(summary.total.active), duration(summary.total.render)))
+    utils.printSuccess(#result.files .. " files written to " .. result.dir)
+    for _, name in ipairs(result.files) do
+        print("  " .. name)
+    end
+end
+
+-- ============================================================================
+-- CONTROL DIALOG
+-- ============================================================================
+
+local SECTION_HEADER_STYLE = "color: " .. COLORS.textSubtle .. ";"
+local CARD_STYLE = [[
+    QLabel {
+        background-color: ]] .. COLORS.btn2Bg .. [[;
+        border: 1px solid ]] .. COLORS.btn2Border .. [[;
+        border-radius: 6px;
+        padding: 10px 14px;
+    }
+]]
+
+local function escapeHtml(text)
+    return (tostring(text):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+local function folderCardHtml(outputDir)
+    if outputDir == "" then
+        return string.format(
+            '<span style="font-size:14px; color:%s;">No folder chosen</span><br/>'
+            .. '<span style="font-size:11px; color:%s;">Choose where the daily CSV logs are saved</span>',
+            COLORS.textDim, COLORS.textHint)
+    end
+    local name = outputDir:match("([^/\\]+)[/\\]?$") or outputDir
+    return string.format(
+        '<span style="font-size:14px; color:%s;">%s</span><br/>'
+        .. '<span style="font-size:11px; color:%s;">%s</span>',
+        COLORS.textPrimary, escapeHtml(shortenMiddle(name, 38)),
+        COLORS.textHint, escapeHtml(shortenMiddle(outputDir, 52)))
+end
+
+local WARNING_COLOR = "rgb(220, 170, 90)"
+
+local function statusCardHtml(status)
+    local line1, line1Color = "Automatic logging is off", COLORS.textDim
+    local line2, line2Color = loggerLine(status), COLORS.textHint
+    local line3, line3Color = status.totals, COLORS.textHint
+    if status.otherCopy then
+        line1, line1Color = "Automatic logging runs from another copy", COLORS.textPrimary
+        line2 = shortenMiddle(status.otherDir or "of Time Tracker", 52)
+        line3, line3Color = "Uninstall it there before installing this one", WARNING_COLOR
+    else
+        if status.installed then
+            line1, line1Color = "Automatic logging is on", COLORS.textPrimary
+        end
+        if status.running then
+            line2Color = COLORS.accentSuccess
+        elseif status.waiting then
+            line2Color = status.apiDown and WARNING_COLOR or COLORS.textDim
+        end
+        -- A problem the user can fix matters more than today's totals
+        if status.outputError then
+            line3, line3Color = "The logger cannot write to the log folder", WARNING_COLOR
+        elseif status.apiDown then
+            line3, line3Color = "Set External scripting to Local in Preferences > System", WARNING_COLOR
+        end
+    end
+    return string.format(
+        '<span style="font-size:14px; color:%s;">%s</span><br/>'
+        .. '<span style="font-size:11px; color:%s;">%s</span><br/>'
+        .. '<span style="font-size:11px; color:%s;">%s</span>',
+        line1Color, escapeHtml(line1),
+        line2Color, escapeHtml(line2),
+        line3Color, escapeHtml(line3))
+end
+
+local function runDialog(ctx, P)
+    local ui, dispatcher, fusion = ctx.ui, ctx.dispatcher, ctx.fusion
+    local prefs = loadPrefs()
+    local hookPath = hookFilePath(fusion)
+
+    -- Keep this copy's hook in step with the script's version, and clear
+    -- away one left behind by a copy that no longer exists. A hook that
+    -- belongs to another copy of the script is left alone.
+    local owner = hookOwner(P, hookPath)
+    if owner == "this" then
+        installHook(P, hookPath)
+    elseif owner == "stale" then
+        os.remove(hookPath)
+    end
+
+    local dialog = dispatcher:AddWindow({
+        ID = 'TimeTrackerDialog',
+        WindowTitle = SCRIPT_INFO.NAME,
+        WindowFlags = utils.getDialogFlags(),
+        StyleSheet = STYLES.WINDOW,
+        Events = {
+            Close = true,
+        },
+    }, ui:VGroup{
+        ID = 'DialogContent',
+        MinimumSize = {CONFIG.DIALOG_WIDTH, 0},
+        MaximumSize = {CONFIG.DIALOG_WIDTH, 16777215},  -- width pinned, height auto (fitDialogHeight)
+        Spacing = 0,
+
+        ui:HGroup{
+            ID = 'MainContent',
+            Weight = 0,
+            Spacing = 0,
+            ui:HGap(28),
+
+            ui:VGroup{
+                ID = 'root',
+
+                ui:VGap(28),
+
+                ui:Label{
+                    Text = "Log Folder",
+                    Font = ui:Font{ PixelSize = 12 },
+                    StyleSheet = SECTION_HEADER_STYLE,
+                    Weight = 0,
+                },
+
+                ui:VGap(8),
+
+                ui:Label{
+                    ID = "FolderCard",
+                    Text = folderCardHtml(prefs.outputDir),
+                    MinimumSize = {330, 58},
+                    StyleSheet = CARD_STYLE,
+                    Weight = 0,
+                },
+
+                ui:VGap(8),
+
+                ui:HGroup{
+                    Weight = 0,
+                    ui:Button{
+                        ID = "ChooseButton",
+                        Text = "Choose Folder",
+                        MinimumSize = {155, 40},
+                        Font = ui:Font{ PixelSize = 12 },
+                        StyleSheet = STYLES.BUTTON_SECONDARY,
+                    },
+                    ui:HGap(3),
+                    ui:Button{
+                        ID = "OpenButton",
+                        Text = "Open Folder",
+                        MinimumSize = {155, 40},
+                        Font = ui:Font{ PixelSize = 12 },
+                        StyleSheet = STYLES.BUTTON_TERTIARY,
+                    },
+                },
+
+                ui:VGap(20),
+
+                ui:Label{
+                    Text = "Export",
+                    Font = ui:Font{ PixelSize = 12 },
+                    StyleSheet = SECTION_HEADER_STYLE,
+                    Weight = 0,
+                },
+
+                ui:VGap(8),
+
+                ui:HGroup{
+                    Weight = 0,
+                    ui:Label{
+                        Text = "Period:",
+                        Font = ui:Font{ PixelSize = 12 },
+                        MinimumSize = {110, 20},
+                        Weight = 0,
+                    },
+                    ui:ComboBox{
+                        ID = "PeriodCombo",
+                        MinimumSize = {220, 33},
+                        Weight = 1,
+                    },
+                },
+
+                ui:VGap(8),
+
+                ui:HGroup{
+                    Weight = 0,
+                    ui:Button{
+                        ID = "ExportButton",
+                        Text = "Export",
+                        MinimumSize = {325, 40},
+                        Font = ui:Font{ PixelSize = 12 },
+                        StyleSheet = STYLES.BUTTON_SECONDARY,
+                    },
+                },
+
+                ui:VGap(20),
+
+                ui:Label{
+                    Text = "Options",
+                    Font = ui:Font{ PixelSize = 12 },
+                    StyleSheet = SECTION_HEADER_STYLE,
+                    Weight = 0,
+                },
+
+                ui:VGap(8),
+
+                ui:HGroup{
+                    Weight = 0,
+                    ui:Label{
+                        Text = "Count as idle after",
+                        Font = ui:Font{ PixelSize = 12 },
+                        Weight = 0,
+                    },
+                    ui:LineEdit{
+                        ID = "IdleEdit",
+                        Text = tostring(prefs.idleMinutes),
+                        MinimumSize = {56, 33},
+                        MaximumSize = {56, 33},
+                        Font = ui:Font{ PixelSize = 12 },
+                        StyleSheet = STYLES.INPUT,
+                        Weight = 0,
+                    },
+                    ui:Label{
+                        Text = "minutes without input",
+                        Font = ui:Font{ PixelSize = 12 },
+                        Weight = 1,
+                    },
+                },
+
+                ui:VGap(8),
+
+                ui:VGroup{
+                    Weight = 0,
+                    ui:CheckBox{
+                        ID = "FocusCheck",
+                        Text = "Mark time in other apps as away",
+                        Checked = prefs.trackFocus,
+                        Font = ui:Font{ PixelSize = 11 },
+                    },
+                    ui:CheckBox{
+                        ID = "TimelineCheck",
+                        Text = "Track time per timeline",
+                        Checked = prefs.trackTimeline,
+                        Font = ui:Font{ PixelSize = 11 },
+                    },
+                    ui:CheckBox{
+                        ID = "RenderCheck",
+                        Text = "Log render jobs",
+                        Checked = prefs.trackRenders,
+                        Font = ui:Font{ PixelSize = 11 },
+                    },
+                },
+
+                ui:VGap(20),
+
+                ui:Label{
+                    Text = "Status",
+                    Font = ui:Font{ PixelSize = 12 },
+                    StyleSheet = SECTION_HEADER_STYLE,
+                    Weight = 0,
+                },
+
+                ui:VGap(8),
+
+                ui:Label{
+                    ID = "StatusCard",
+                    Text = "",
+                    WordWrap = true,
+                    MinimumSize = {330, 76},
+                    StyleSheet = CARD_STYLE,
+                    Weight = 0,
+                },
+
+                ui:VGap(16),
+
+                ui:HGroup{
+                    Weight = 0,
+                    ui:Button{
+                        ID = "InstallButton",
+                        Text = "Install Automatic Logging",
+                        MinimumSize = {325, 45},
+                        Font = ui:Font{ PixelSize = 12 },
+                        StyleSheet = STYLES.BUTTON_PRIMARY,
+                    },
+                },
+
+                ui:VGap(28),
+            },  -- closes root VGroup
+
+            ui:HGap(28),
+        },  -- closes MainContent HGroup
+
+        ui:VGap(0, 1),  -- stretch absorbs surplus height, pins footer to bottom
+
+        utils.createFooter(ui, {
+            scriptName = SCRIPT_INFO.NAME,
+            version = SCRIPT_INFO.VERSION,
+        }),
+    })  -- closes DialogContent VGroup
+
+    utils.applyDialogPlatformAttributes(dialog)
+
+    local folderCard = dialog:Find("FolderCard")
+    local statusCard = dialog:Find("StatusCard")
+    local openButton = dialog:Find("OpenButton")
+    local installButton = dialog:Find("InstallButton")
+    local idleEdit = dialog:Find("IdleEdit")
+    local focusCheck = dialog:Find("FocusCheck")
+    local timelineCheck = dialog:Find("TimelineCheck")
+    local renderCheck = dialog:Find("RenderCheck")
+    local periodCombo = dialog:Find("PeriodCombo")
+    local exportButton = dialog:Find("ExportButton")
+
+    for _, period in ipairs(EXPORT_PERIODS) do
+        periodCombo:AddItem(period.label)
+    end
+    periodCombo.CurrentIndex = (exportPeriodIndex(prefs.exportPeriod)
+        or exportPeriodIndex(DEFAULT_EXPORT_PERIOD)) - 1  -- CurrentIndex is 0-based
+
+    local function selectedPeriod()
+        return EXPORT_PERIODS[(tonumber(periodCombo.CurrentIndex) or 0) + 1] or EXPORT_PERIODS[1]
+    end
+
+    local function refresh()
+        local status = getStatus(P, hookPath, prefs)
+        folderCard.Text = folderCardHtml(prefs.outputDir)
+        statusCard.Text = statusCardHtml(status)
+        openButton.Enabled = prefs.outputDir ~= ""
+        exportButton.Enabled = prefs.outputDir ~= ""
+        exportButton.StyleSheet = prefs.outputDir ~= "" and STYLES.BUTTON_SECONDARY or STYLES.BUTTON_DISABLED
+        if status.installed then
+            installButton.Text = "Uninstall Automatic Logging"
+            installButton.Enabled = true
+            installButton.StyleSheet = STYLES.BUTTON_SECONDARY
+        else
+            local canInstall = prefs.outputDir ~= "" and not status.otherCopy
+            installButton.Text = "Install Automatic Logging"
+            installButton.Enabled = canInstall
+            installButton.StyleSheet = canInstall and STYLES.BUTTON_PRIMARY or STYLES.BUTTON_DISABLED
+        end
+        return status
+    end
+
+    -- Every option is saved the moment it changes: the running logger
+    -- re-reads the settings file on its next poll
+    local function collectAndSave()
+        local minutes = tonumber(idleEdit.Text)
+        if minutes and minutes >= CONFIG.MIN_IDLE_MINUTES and minutes <= CONFIG.MAX_IDLE_MINUTES then
+            prefs.idleMinutes = minutes
+        end
+        prefs.trackFocus = focusCheck.Checked and true or false
+        prefs.trackTimeline = timelineCheck.Checked and true or false
+        prefs.trackRenders = renderCheck.Checked and true or false
+        prefs.exportPeriod = selectedPeriod().id
+        savePrefs(prefs)
+    end
+
+    local function exportLogs()
+        collectAndSave()
+        local period = selectedPeriod()
+        local result, err = runExport(prefs.outputDir, period.id, os.time())
+        if not result then
+            utils.printWarning(err)
+            utils.showWarningDialog(ui, dispatcher, err, SCRIPT_INFO.NAME)
+            return
+        end
+        printExportResult(period, result)
+        utils.openFolder(result.dir)
+    end
+
+    local function chooseFolder()
+        local path = utils.promptForOutputDirectory(fusion)
+        if not path then
+            return
+        end
+        prefs.outputDir = path
+        collectAndSave()
+        print("Log folder: " .. path)
+        refresh()
+    end
+
+    local function toggleInstall()
+        local hookOwnedBy = hookOwner(P, hookPath)
+        if hookOwnedBy == "other" then
+            refresh()  -- another copy installed its hook while this dialog was open
+            return
+        end
+        if hookOwnedBy == "this" then
+            uninstall(P, hookPath)
+            utils.printSuccess("Automatic logging removed")
+        else
+            local ok, err = ensureOutputDir(prefs.outputDir)
+            if ok then
+                ok, err = installHook(P, hookPath)
+            end
+            if ok then
+                utils.printSuccess("Startup hook installed: " .. hookPath)
+                ok, err = startLogger(P)
+            end
+            if not ok then
+                utils.printError(err)
+                refresh()
+                utils.showErrorDialog(ui, dispatcher, err, SCRIPT_INFO.NAME)
+                return
+            end
+            utils.printSuccess("Logger started")
+        end
+        local status = refresh()
+        if status.outputError then
+            utils.showWarningDialog(ui, dispatcher,
+                "The logger cannot write to the log folder. Check that the folder exists and that macOS allows "
+                .. "DaVinci Resolve to access it (System Settings > Privacy & Security > Files and Folders).",
+                SCRIPT_INFO.NAME)
+        end
+    end
+
+    function dialog.On.ChooseButton.Clicked(ev)
+        utils.runWithDialogBusy(dialog, chooseFolder)
+    end
+
+    function dialog.On.OpenButton.Clicked(ev)
+        if prefs.outputDir ~= "" and utils.directoryExists(prefs.outputDir) then
+            utils.openFolder(prefs.outputDir)
+        end
+    end
+
+    function dialog.On.IdleEdit.TextChanged(ev) collectAndSave() end
+    function dialog.On.FocusCheck.Clicked(ev) collectAndSave() end
+    function dialog.On.TimelineCheck.Clicked(ev) collectAndSave() end
+    function dialog.On.RenderCheck.Clicked(ev) collectAndSave() end
+
+    function dialog.On.InstallButton.Clicked(ev)
+        utils.runWithDialogBusy(dialog, toggleInstall)
+    end
+
+    function dialog.On.ExportButton.Clicked(ev)
+        utils.runWithDialogBusy(dialog, exportLogs)
+    end
+
+    function dialog.On.TimeTrackerDialog.Close(ev)
+        collectAndSave()
+        dispatcher:ExitLoop()
+    end
+
+    local status = refresh()
+    print(installLine(status))
+    print(loggerLine(status))
+    print(status.totals)
+
+    if not utils.fitDialogHeight(dialog, CONFIG.DIALOG_WIDTH) then
+        dialog:Resize({CONFIG.DIALOG_WIDTH, CONFIG.DIALOG_FALLBACK_HEIGHT})
+        dialog:RecalcLayout()
+    end
+    utils.centerDialogOnScreen(dialog, ui, dispatcher)
+    dialog:Show()
+
+    dispatcher:RunLoop()
+    dialog:Hide()
+end
+
+-- ============================================================================
+-- SELF TEST (span engine and CSV helpers; needs no Resolve)
+-- ============================================================================
+
+local function runSelfTest()
+    local failures, checks = 0, 0
+    local function check(name, condition, detail)
+        checks = checks + 1
+        if condition then
+            utils.printStatus("OK", name)
+        else
+            failures = failures + 1
+            utils.printStatus("ERROR", name .. (detail and (" - " .. tostring(detail)) or ""))
+        end
+    end
+
+    local cfg = { idleSeconds = 300, trackFocus = true, trackTimeline = true, checkpointSeconds = 900, gapSeconds = 120 }
+    -- Noon on a fixed local date keeps most cases clear of midnight
+    local base = os.time({ year = 2026, month = 3, day = 10, hour = 12, min = 0, sec = 0 })
+
+    -- Drive an engine with samples every 5 s; shape(i, t) returns overrides
+    local function drive(fromT, toT, shape, engine, config)
+        local E, rows = engine or newEngine(), {}
+        for t = fromT, toT, 5 do
+            local s = { t = t, front = true, idle = 0, rendering = false, project = "P", timeline = "T1", page = "edit" }
+            for k, v in pairs(shape(t) or {}) do
+                if v == "NIL" then s[k] = nil else s[k] = v end
+            end
+            for _, row in ipairs(engineStep(E, s, config or cfg)) do
+                rows[#rows + 1] = row
+            end
+        end
+        return E, rows
+    end
+
+    -- Page change
+    local E, rows = drive(base, base + 200, function(t) return { page = t < base + 100 and "edit" or "color" } end)
+    check("page change closes one row", #rows == 1 and rows[1].finish - rows[1].start == 100
+        and rows[1].page == "edit" and rows[1].reason == "change", #rows)
+    check("new span continues on the new page", E.span.page == "color" and E.span.start == base + 100)
+
+    -- Idle backdating: last input at base+50
+    E, rows = drive(base, base + 400, function(t) return { idle = math.max(0, t - (base + 50)) } end)
+    check("idle is backdated to the last input", #rows == 1 and rows[1].state == "active"
+        and rows[1].finish == base + 50, rows[1] and (rows[1].finish - base))
+    check("idle span starts at the last input", E.span.state == "idle" and E.span.start == base + 50)
+
+    -- Hands-off playback: no input, but the playhead keeps moving
+    E, rows = drive(base, base + 600, function(t) return { idle = t - base, tc = tostring(t) } end)
+    check("playback keeps the span active", #rows == 0 and E.span.state == "active")
+
+    -- Priority: render beats away beats idle
+    E, rows = drive(base, base + 10, function() return { rendering = true, front = false, idle = 999 } end)
+    check("render outranks away and idle", E.span.state == "render")
+    E, rows = drive(base, base + 10, function() return { front = false, idle = 999 } end)
+    check("away outranks idle", E.span.state == "away")
+    E, rows = drive(base, base + 10, function() return { front = false } end, nil,
+        { idleSeconds = 300, trackFocus = false, trackTimeline = true, checkpointSeconds = 900, gapSeconds = 120 })
+    check("focus tracking off: other apps count as active", E.span.state == "active")
+
+    -- Timeline tracking off
+    E, rows = drive(base, base + 100, function(t) return { timeline = t < base + 50 and "T1" or "T2" } end, nil,
+        { idleSeconds = 300, trackFocus = true, trackTimeline = false, checkpointSeconds = 900, gapSeconds = 120 })
+    check("timeline tracking off: no split, blank column", #rows == 0 and E.span.timeline == "")
+
+    -- Checkpoint
+    E, rows = drive(base, base + 1000, function() return {} end)
+    check("checkpoint flushes a long span", #rows == 1 and rows[1].reason == "checkpoint"
+        and rows[1].start == base and rows[1].finish == base + 900)
+
+    -- Checkpoint never commits past the last input
+    E, rows = drive(base, base + 1000, function(t) return { idle = math.max(0, t - (base + 700)) } end)
+    check("checkpoint stops at the last input", rows[1] and rows[1].reason == "checkpoint"
+        and rows[1].finish == base + 700, rows[1] and (rows[1].finish - base))
+    local overlap = false
+    for i = 2, #rows do
+        if rows[i].start < rows[i - 1].finish then overlap = true end
+    end
+    check("later idle backdate does not overlap the checkpoint", not overlap and E.span.start >= rows[#rows].finish)
+
+    -- Midnight split
+    local late = os.time({ year = 2026, month = 3, day = 10, hour = 23, min = 59, sec = 0 })
+    local midnight = nextMidnight(late)
+    E, rows = drive(late, late + 120, function() return {} end)
+    check("midnight splits the span", #rows == 1 and rows[1].reason == "midnight"
+        and rows[1].finish == midnight and E.span.start == midnight)
+    check("midnight is 00:00:00 the next day", os.date("%H:%M:%S", midnight) == "00:00:00"
+        and dayOf(midnight) == "2026-03-11")
+
+    -- Sleep: wake time lands between two polls
+    E = newEngine()
+    engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    engineStep(E, { t = base + 5, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = engineStep(E, { t = base + 3600, front = true, idle = 0, wake = base + 3590, project = "P", page = "edit" }, cfg)
+    check("sleep closes at the last sample", #rows == 1 and rows[1].reason == "sleep" and rows[1].finish == base + 5)
+    check("nothing is credited across sleep", E.span.start == base + 3600)
+
+    -- Background wakes: the computer wakes three times with nobody there
+    -- (the last input stays at base + 5), then someone comes back
+    E = newEngine()
+    engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    engineStep(E, { t = base + 5, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = {}
+    for wakeNumber = 1, 3 do
+        local wake = base + wakeNumber * 1000
+        for _, t in ipairs({ wake + 2, wake + 7, wake + 12 }) do
+            local sample = { t = t, front = false, idle = t - (base + 5), wake = wake, project = "P", page = "edit" }
+            for _, row in ipairs(engineStep(E, sample, cfg)) do
+                rows[#rows + 1] = row
+            end
+        end
+    end
+    check("wakes without input log nothing", #rows == 1 and rows[1].reason == "sleep"
+        and rows[1].finish == base + 5 and E.span == nil, #rows)
+    rows = engineStep(E, { t = base + 5000, front = true, idle = 1, wake = base + 4990, project = "P", page = "edit" }, cfg)
+    check("input after a wake resumes logging", #rows == 0 and E.span ~= nil and E.span.start == base + 5000
+        and E.span.state == "active" and E.wokeAfter == 4)
+
+    -- A render counts as someone being there
+    E = newEngine()
+    engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    engineStep(E, { t = base + 2000, front = false, idle = 2000, wake = base + 1990, rendering = true,
+        project = "P", page = "deliver" }, cfg)
+    check("a render after a wake is logged", E.span ~= nil and E.span.state == "render")
+
+    -- No idle reading: there is no way to tell, so nothing is held back
+    E = newEngine()
+    engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    engineStep(E, { t = base + 2000, front = false, wake = base + 1990, project = "P", page = "edit" }, cfg)
+    check("no idle reading: logging resumes at once", E.span ~= nil and E.span.start == base + 2000)
+
+    -- Unexplained gap
+    E = newEngine()
+    engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    engineStep(E, { t = base + 5, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = engineStep(E, { t = base + 500, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    check("long unexplained hole is a gap", #rows == 1 and rows[1].reason == "gap"
+        and rows[1].finish == base + 5 and E.span.start == base + 500)
+
+    -- Short stall (blocked API call) is bridged
+    E = newEngine()
+    engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = engineStep(E, { t = base + 60, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    check("short stall is bridged", #rows == 0 and E.span.start == base)
+
+    -- engineClose across midnight
+    E = newEngine()
+    engineStep(E, { t = late, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = engineClose(E, late + 120, "recovered")
+    check("close splits at midnight", #rows == 2 and rows[1].reason == "midnight" and rows[2].reason == "recovered"
+        and rows[2].start == midnight)
+
+    -- Invariant: no overlap, and seconds add up to elapsed time
+    E, rows = drive(base, base + 7200, function(t)
+        local phase = math.floor((t - base) / 400) % 4
+        return {
+            page = (phase % 2 == 0) and "edit" or "color",
+            front = phase ~= 3,
+            idle = (phase == 2) and ((t - base) % 400) or 0,
+            rendering = (t - base) > 6800,
+        }
+    end)
+    for _, row in ipairs(engineClose(E, base + 7200, "stopped")) do rows[#rows + 1] = row end
+    local total, clean = 0, true
+    for i, row in ipairs(rows) do
+        total = total + (row.finish - row.start)
+        if i > 1 and row.start ~= rows[i - 1].finish then clean = false end
+    end
+    check("rows are contiguous and never overlap", clean)
+    check("seconds sum to the elapsed time", total == 7200, total)
+
+    -- CSV round trip
+    local tricky = { 'Acme, "Spring" Campaign', "line\nbreak", " padded ", "plain", "" }
+    local parsed = parseCsvLine(csvLine(tricky))
+    check("CSV quoting round trip", #parsed == 5 and parsed[1] == tricky[1] and parsed[2] == "line break"
+        and parsed[3] == " padded " and parsed[4] == "plain" and parsed[5] == "")
+    check("CSV record is one physical line", not csvLine(tricky):find("\n"))
+
+    -- Timestamps
+    local iso = isoTime(base)
+    check("ISO timestamp carries the UTC offset", iso:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d[+-]%d%d:%d%d$") ~= nil, iso)
+
+    -- Journal round trip through the JSON helpers
+    local journal = utils.decodeJSON(utils.encodeJSON({
+        version = 1, lastT = base + 10, span = { start = base, state = "active", project = "P", timeline = "", page = "edit" },
+        pending = { { kind = "time", date = "2026-03-10", line = 'a,"b,c",d' } },
+    }))
+    check("journal survives a JSON round trip", type(journal) == "table" and journal.span.start == base
+        and journal.pending[1].line == 'a,"b,c",d' and journal.lastT == base + 10)
+
+    -- Formatting
+    check("durations format", formatDuration(59) == "under 1m" and formatDuration(2700) == "45m"
+        and formatDuration(11520) == "3h 12m")
+
+    -- Startup hook: an installed copy has spaces and brackets in its path
+    local copy = {
+        scriptPath = "/Scripts/Edit (v2)/Time Tracker.lua",
+        dataDir = "/Scripts/Edit (v2)/.data",
+        heartbeat = "/Scripts/Edit (v2)/.data/time_tracker_heartbeat",
+        lock = "/Scripts/Edit (v2)/.data/time_tracker.lock",
+        bootLog = "/Scripts/Edit (v2)/.data/time_tracker_boot.log",
+    }
+    local hook = buildHookContent(copy, "/Scripts/time_tracker.scriptlib")
+    check("generated hook is valid Lua", loadstring(hook) ~= nil)
+    check("a hook names the copy it belongs to", hookOwnerOf(hook, copy) == "this")
+    local owner, ownerDataDir = hookOwnerOf(hook, { dataDir = "/Elsewhere/.data" })
+    check("another copy's hook is recognised", owner == "other" and ownerDataDir == copy.dataDir, ownerDataDir)
+    check("no hook has no owner", hookOwnerOf(nil, copy) == "none")
+    check("kill pattern is this copy's full path, escaped",
+        killCommand(copy) == [[/usr/bin/pkill -9 -f '/Scripts/Edit \(v2\)/Time Tracker\.lua run$']], killCommand(copy))
+
+    -- A hook whose script is gone removes itself and starts nothing
+    local hookFile = os.tmpname()
+    local orphan = {
+        scriptPath = hookFile .. "_missing.lua", dataDir = hookFile .. "_data",
+        heartbeat = hookFile .. "_data/time_tracker_heartbeat", lock = hookFile .. "_data/time_tracker.lock",
+        bootLog = hookFile .. "_data/time_tracker_boot.log",
+    }
+    local orphanHook = buildHookContent(orphan, hookFile)
+    writeFileAtomic(hookFile, orphanHook)
+    local runHook = loadstring(orphanHook)
+    if runHook then
+        runHook()
+    end
+    check("a hook removes itself when its script is gone",
+        readFile(hookFile) == nil and not utils.directoryExists(orphan.dataDir))
+    os.remove(hookFile)
+
+    -- Export periods (21 November 2026 is a Saturday)
+    local function range(id, year, month, dayOfMonth)
+        local from, to = periodRange(id, os.time({ year = year, month = month, day = dayOfMonth, hour = 9 }))
+        return tostring(from) .. ".." .. tostring(to)
+    end
+    check("this week runs Monday to Sunday", range("this_week", 2026, 11, 21) == "2026-11-16..2026-11-22",
+        range("this_week", 2026, 11, 21))
+    check("a Sunday closes its own week", range("this_week", 2026, 11, 22) == "2026-11-16..2026-11-22")
+    check("last week, asked on a Monday", range("last_week", 2026, 11, 16) == "2026-11-09..2026-11-15")
+    check("a week can cross the year", range("this_week", 2027, 1, 1) == "2026-12-28..2027-01-03",
+        range("this_week", 2027, 1, 1))
+    check("this month ends on its last day", range("this_month", 2028, 2, 10) == "2028-02-01..2028-02-29")
+    check("last month can cross the year", range("last_month", 2027, 1, 1) == "2026-12-01..2026-12-31",
+        range("last_month", 2027, 1, 1))
+    check("all time has no bounds", range("all", 2026, 11, 21) == "nil..nil")
+
+    -- Export summary: one row per day, project and timeline
+    local summary = newSummary()
+    for _, line in ipairs({
+        csvLine({ "2026-03-10", "s", "e", 1800, "active", "Acme, Spring", "Cut 1", "edit", "id", "change" }),
+        csvLine({ "2026-03-10", "s", "e", 5400, "active", "Acme, Spring", "Cut 1", "color", "id", "change" }),
+        csvLine({ "2026-03-10", "s", "e", 900, "render", "Acme, Spring", "Cut 1", "deliver", "id", "change" }),
+        csvLine({ "2026-03-10", "s", "e", 600, "away", "Acme, Spring", "Cut 2", "edit", "id", "change" }),
+        csvLine({ "2026-03-11", "s", "e", 3600, "idle", "Other", "", "edit", "id", "stopped" }),
+    }) do
+        addToSummary(summary, parseCsvLine(line))
+    end
+    local summaryText = summaryCsv(summary)
+    check("summary groups by day, project and timeline", #summary.rows == 3, #summary.rows)
+    check("summary hours add up",
+        summaryText:find('2026-03-10,"Acme, Spring",Cut 1,2.000,0.250,0.000,0.000\n', 1, true) ~= nil, summaryText)
+    check("summary totals hold every second", summary.total.active == 7200 and summary.total.render == 900
+        and summary.total.away == 600 and summary.total.idle == 3600)
+
+    print()
+    if failures == 0 then
+        utils.printSuccess(string.format("All %d checks passed", checks))
+    else
+        utils.printError(string.format("%d of %d checks failed", failures, checks))
+    end
+    return failures == 0
+end
+
+-- ============================================================================
+-- MAIN SCRIPT
+-- ============================================================================
+
+local MAC_ONLY_MESSAGE = "Time Tracker works on macOS only for now."
+
+local mode = (type(arg) == "table" and type(arg[1]) == "string") and arg[1] or ""
+
+local PATHS, pathErr = buildPaths()
+local osName = detectOS()
+
+if mode == "run" then
+    -- Headless logger: no console header, everything goes to the log file
+    if not PATHS or osName ~= "mac" then
+        print(utils.STATUS.ERROR .. " " .. (pathErr or MAC_ONLY_MESSAGE))
+        return
+    end
+    runLogger(PATHS)
+    return
+end
+
+print("\n")
+utils.printHeader(SCRIPT_INFO.NAME .. " v" .. SCRIPT_INFO.VERSION)
+
+if mode == "selftest" then
+    runSelfTest()
+    return
+end
+
+-- Console modes: no dialog, and no connection to Resolve
+if mode == "status" or mode == "export" then
+    if not PATHS then
+        utils.printError(pathErr or "Could not locate this script on disk.")
+        return
+    end
+    if osName ~= "mac" then
+        utils.printError(MAC_ONLY_MESSAGE)
+        return
+    end
+    local prefs = readSettingsFile(PATHS) or normalizeSettings(nil)
+
+    if mode == "export" then
+        local wanted = type(arg[2]) == "string" and arg[2] or DEFAULT_EXPORT_PERIOD
+        local period = EXPORT_PERIODS[exportPeriodIndex(wanted) or 0]
+        if not period then
+            utils.printError("Unknown period: " .. wanted
+                .. ". Use this_week, last_week, this_month, last_month or all.")
+            return
+        end
+        local result, exportErr = runExport(prefs.outputDir, period.id, os.time())
+        if not result then
+            utils.printError(exportErr)
+            return
+        end
+        printExportResult(period, result)
+        return
+    end
+
+    local status = getStatus(PATHS, hookFilePath(nil), prefs)
+    print(installLine(status))
+    print(loggerLine(status))
+    if status.outputError then
+        utils.printWarning("The logger cannot write to the log folder: " .. tostring(status.outputError))
+    end
+    print("Log folder: " .. (prefs.outputDir ~= "" and prefs.outputDir or "(none chosen)"))
+    print(status.totals)
+    return
+end
+
+local ctx, err = utils.initializeWithUI(SCRIPT_INFO)
+if not ctx then
+    utils.printError(err or "Could not initialize Resolve UI.")
+    return
+end
+
+-- The toolkit installer puts every script on every platform, so say this on
+-- screen: a console line alone looks like a script that does nothing
+if osName ~= "mac" then
+    utils.printError(MAC_ONLY_MESSAGE)
+    utils.showErrorDialog(ctx.ui, ctx.dispatcher, MAC_ONLY_MESSAGE, SCRIPT_INFO.NAME)
+    return
+end
+
+if not PATHS then
+    utils.printError(pathErr or "Could not locate this script on disk.")
+    return
+end
+
+runDialog(ctx, PATHS)
