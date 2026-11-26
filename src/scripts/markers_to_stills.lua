@@ -142,6 +142,16 @@ local function loadPreferences()
     }
 end
 
+-- Write the settings file. A failed save is reported, never fatal.
+-- Returns: true when saved
+local function writeSettings(settings)
+    local saved, err = utils.saveSettings(settings)
+    if not saved then
+        utils.printWarning("Could not save preferences: " .. tostring(err))
+    end
+    return saved
+end
+
 -- Save current preferences
 local function savePreferences(currentPrefs)
     local settings = utils.loadSettings() or {}
@@ -152,7 +162,7 @@ local function savePreferences(currentPrefs)
         current = currentPrefs,
         userDefaults = existing.userDefaults
     }
-    utils.saveSettings(settings)
+    writeSettings(settings)
 end
 
 -- Get effective defaults (user defaults if set, otherwise script defaults)
@@ -173,8 +183,9 @@ local function saveAsUserDefaults(currentPrefs)
         current = existing.current or currentPrefs,
         userDefaults = currentPrefs
     }
-    utils.saveSettings(settings)
-    utils.printSuccess("Current settings saved as your defaults")
+    if writeSettings(settings) then
+        utils.printSuccess("Current settings saved as your defaults")
+    end
 end
 
 -- Clear user defaults (revert to script defaults)
@@ -182,7 +193,9 @@ local function clearUserDefaults()
     local settings = utils.loadSettings() or {}
     if settings[SETTINGS_KEY] then
         settings[SETTINGS_KEY].userDefaults = nil
-        utils.saveSettings(settings)
+        if not writeSettings(settings) then
+            return
+        end
     end
     utils.printSuccess("Custom defaults cleared - using script defaults")
 end
@@ -920,21 +933,32 @@ end
 -- frame for a timeline that has not been opened since the project was loaded
 -- (Resolve 21.2, measured November 2026).
 -- Returns true, outputPath, jpegUncompressed - or false, errorMessage
-local function exportStillAtFrame(ctx, timeline, frameNum, timecode, outputDir, options, filename, directExport)
+local function exportStillAtFrame(ctx, timeline, frameNum, timecode, outputDir, options, filename, directExport, nextSuffix)
     local extension = FORMAT_EXTENSIONS[options.format] or "png"
 
     -- Build output path with extension
     local fullFilename = filename .. "." .. extension
     local outputPath = outputDir .. utils.PATH_SEP .. fullFilename
 
-    -- Handle existing files if not overwriting
+    -- Handle existing files if not overwriting: name, name_1, name_2, ...
+    -- nextSuffix remembers, per name, the first suffix this run has not used
+    -- yet, so a batch of same-named markers checks the disk about once each
+    -- instead of counting up from _1 every time. The suffix found is only
+    -- marked as used once the still is written, so a failed export does not
+    -- leave a gap in the numbering.
+    local basePath = outputPath
+    local suffix = 0
     if not options.overwrite then
-        local counter = 1
-        while utils.fileExists(outputPath) do
-            fullFilename = filename .. "_" .. counter .. "." .. extension
+        suffix = nextSuffix[basePath] or 0
+        while true do
+            fullFilename = filename .. (suffix > 0 and ("_" .. suffix) or "") .. "." .. extension
             outputPath = outputDir .. utils.PATH_SEP .. fullFilename
-            counter = counter + 1
+            if not utils.fileExists(outputPath) then
+                break
+            end
+            suffix = suffix + 1
         end
+        nextSuffix[basePath] = suffix
     end
 
     if directExport then
@@ -946,6 +970,7 @@ local function exportStillAtFrame(ctx, timeline, frameNum, timecode, outputDir, 
         if type(result) ~= "table" or not result.success then
             return false, "ExportFrame failed: " .. tostring(type(result) == "table" and result.error or "no result")
         end
+        nextSuffix[basePath] = suffix + 1
         return true, outputPath, false
     end
 
@@ -970,14 +995,23 @@ local function exportStillAtFrame(ctx, timeline, frameNum, timecode, outputDir, 
         end
     end
 
+    nextSuffix[basePath] = suffix + 1
     return true, outputPath, jpegUncompressed
 end
 
 -- Grab still to gallery at specific frame
 -- Note: Timeline must already be set as current before calling this function
+-- A playhead that did not move would grab a convincing still of the wrong frame
+-- Returns: still, nil on success or nil, error
 local function grabStillToGallery(timeline, timecode)
-    timeline:SetCurrentTimecode(timecode)
-    return timeline:GrabStill()
+    if not timeline:SetCurrentTimecode(timecode) then
+        return nil, "could not move the playhead to " .. tostring(timecode)
+    end
+    local still = timeline:GrabStill()
+    if not still then
+        return nil, "GrabStill failed"
+    end
+    return still, nil
 end
 
 -- Process timelines and export stills
@@ -1091,6 +1125,7 @@ local function processTimelines(ctx, timelines, outputPath, options, gallery, al
     end
 
     -- Process each timeline's markers
+    local nextSuffix = {}
     local exportCount = 0
     local errorCount = 0
     local compressionFailures = 0
@@ -1182,7 +1217,7 @@ local function processTimelines(ctx, timelines, outputPath, options, gallery, al
 
             if isGalleryMode then
                 -- Gallery export path
-                local still = grabStillToGallery(timeline, timecode)
+                local still, grabErr = grabStillToGallery(timeline, timecode)
                 if still and album then
                     album:SetLabel(still, filename)
                     exportCount = exportCount + 1
@@ -1196,17 +1231,18 @@ local function processTimelines(ctx, timelines, outputPath, options, gallery, al
                     end
                 else
                     errorCount = errorCount + 1
-                    utils.printError(string.format("  Frame %d (%s): Failed - GrabStill returned nil", frame, sourceLabel))
+                    grabErr = grabErr or "no gallery album"
+                    utils.printError(string.format("  Frame %d (%s): %s", frame, sourceLabel, grabErr))
 
                     if progress then
                         progress.update(currentMarker, info.name or "Marker",
-                                      string.format('  [%d/%d] Error: GrabStill failed', currentMarker, totalMarkers))
+                                      string.format('  [%d/%d] Error: %s', currentMarker, totalMarkers, grabErr))
                     end
                 end
             else
                 -- Disk export path
                 -- On success, errOrPath holds the actual still path; on failure, the error message.
-                local success, errOrPath, jpegUncompressed = exportStillAtFrame(ctx, timeline, frame, timecode, exportDir, options, filename, directExport)
+                local success, errOrPath, jpegUncompressed = exportStillAtFrame(ctx, timeline, frame, timecode, exportDir, options, filename, directExport, nextSuffix)
 
                 if success then
                     exportCount = exportCount + 1
