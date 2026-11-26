@@ -428,7 +428,7 @@ local function processTimeline(project, timelineInfo, newName, targetResolution,
                 -- Continue anyway - timeline was created successfully even if clips weren't deleted
             else
                 -- Now delete the disabled clips
-                local deleteStats, deleteErr = utils.deleteDisabledClips(duplicatedTimeline, true, true)
+                local deleteStats, deleteErr = utils.deleteDisabledClips(duplicatedTimeline, true, true, disabledClipsInfo)
 
                 if deleteStats then
                     clipsDeleted = deleteStats.totalDeleted
@@ -436,7 +436,8 @@ local function processTimeline(project, timelineInfo, newName, targetResolution,
                         print("  Removed " .. clipsDeleted .. " disabled clip(s) (" ..
                               deleteStats.videoDeleted .. " video, " .. deleteStats.audioDeleted .. " audio)")
                     end
-                elseif deleteErr then
+                end
+                if deleteErr then
                     utils.printWarning("Could not delete disabled clips: " .. deleteErr)
                 end
             end

@@ -544,7 +544,11 @@ end
 -- ============================================================================
 
 -- Helper function to find disabled clips without deleting (no UI switch required)
-local function collectDisabledClipsInTrack(timeline, trackType)
+-- Every track that holds a disabled clip adds one entry to `tracks`:
+-- {kind, index, before = items on the track, first, last = where its clips
+-- sit in the returned list}. deleteDisabledClips uses these to skip a locked
+-- track and to count what a deletion really removed.
+local function collectDisabledClipsInTrack(timeline, trackType, tracks)
     local trackCount = timeline:GetTrackCount(trackType)
     if not trackCount or trackCount == 0 then
         return {}
@@ -557,10 +561,17 @@ local function collectDisabledClipsInTrack(timeline, trackType)
         local items = timeline:GetItemListInTrack(trackType, trackIndex)
 
         if items then
+            local first = #disabledClips + 1
             for _, item in ipairs(items) do
-                if not item:GetClipEnabled() then
+                -- Only an explicit false: a failed read (nil) must not put
+                -- an enabled clip on the list to delete
+                if item:GetClipEnabled() == false then
                     disabledClips[#disabledClips + 1] = item
                 end
+            end
+            if #disabledClips >= first then
+                tracks[#tracks + 1] = {kind = trackType, index = trackIndex, before = #items,
+                    first = first, last = #disabledClips}
             end
         end
     end
@@ -568,30 +579,15 @@ local function collectDisabledClipsInTrack(timeline, trackType)
     return disabledClips
 end
 
--- Batch delete disabled clips in one API call
-local function removeDisabledClips(timeline, trackType)
-    -- Find disabled clips first
-    local clipsToDelete = collectDisabledClipsInTrack(timeline, trackType)
-
-    -- Delete all disabled clips in a single batch operation
-    if #clipsToDelete > 0 then
-        local success = timeline:DeleteClips(clipsToDelete)
-        if success then
-            return #clipsToDelete, 0
-        else
-            return 0, #clipsToDelete
-        end
-    end
-
-    return 0, 0
-end
-
 -- Find all disabled clips in a timeline (without deleting)
 -- Parameters:
 --   timeline: Timeline object to process
 --   includeVideo: (optional) Find disabled video clips (default: true)
 --   includeAudio: (optional) Find disabled audio clips (default: true)
--- Returns: table with {videoClips = {...}, audioClips = {...}, totalCount = N}
+-- Returns: table with {videoClips = {...}, audioClips = {...}, totalCount = N,
+--   tracks = {...}}. tracks is bookkeeping for deleteDisabledClips (see
+--   collectDisabledClipsInTrack) and indexes into the two clip lists, so pass
+--   the table on as it is, never a filtered copy.
 function Timeline.findDisabledClips(timeline, includeVideo, includeAudio)
     if not timeline then
         return nil, "Timeline not available"
@@ -604,17 +600,18 @@ function Timeline.findDisabledClips(timeline, includeVideo, includeAudio)
     local result = {
         videoClips = {},
         audioClips = {},
+        tracks = {},
         totalCount = 0
     }
 
     -- Find disabled video clips
     if includeVideo then
-        result.videoClips = collectDisabledClipsInTrack(timeline, "video")
+        result.videoClips = collectDisabledClipsInTrack(timeline, "video", result.tracks)
     end
 
     -- Find disabled audio clips
     if includeAudio then
-        result.audioClips = collectDisabledClipsInTrack(timeline, "audio")
+        result.audioClips = collectDisabledClipsInTrack(timeline, "audio", result.tracks)
     end
 
     -- Calculate total
@@ -628,15 +625,19 @@ end
 --   timeline: Timeline object to process
 --   includeVideo: (optional) Delete disabled video clips (default: true)
 --   includeAudio: (optional) Delete disabled audio clips (default: true)
+--   collected: (optional) the unmodified result of findDisabledClips for this
+--     timeline, when the caller has just scanned it. Saves a second scan.
 -- Returns: table with statistics {videoDeleted, audioDeleted, totalDeleted, errors}, error message
-function Timeline.deleteDisabledClips(timeline, includeVideo, includeAudio)
+--   Unlike most of ResolveKit, the statistics come back TOGETHER with a
+--   message when only some of the clips went (a locked track, a refused
+--   deletion): the caller needs both the count and the warning. nil, error
+--   only when there is no timeline.
+-- The timeline must be current: DeleteClips does nothing on any other.
+function Timeline.deleteDisabledClips(timeline, includeVideo, includeAudio, collected)
     if not timeline then
         return nil, "Timeline not available"
     end
-
-    -- Default to processing both video and audio
-    if includeVideo == nil then includeVideo = true end
-    if includeAudio == nil then includeAudio = true end
+    collected = collected or Timeline.findDisabledClips(timeline, includeVideo, includeAudio)
 
     local stats = {
         videoDeleted = 0,
@@ -645,23 +646,47 @@ function Timeline.deleteDisabledClips(timeline, includeVideo, includeAudio)
         errors = 0
     }
 
-    -- Process video tracks (batch deletion)
-    if includeVideo then
-        local videoDeleted, videoErrors = removeDisabledClips(timeline, "video")
-        stats.videoDeleted = videoDeleted
-        stats.errors = stats.errors + videoErrors
+    -- One list for video and audio together. A locked track is left out:
+    -- its clips cannot be deleted, and they are counted as errors.
+    local items, attempted = {}, {}
+    for _, track in ipairs(collected.tracks) do
+        local wanted = (track.kind == "video" and includeVideo ~= false)
+                    or (track.kind == "audio" and includeAudio ~= false)
+        local clipCount = track.last - track.first + 1
+        if wanted and timeline:GetIsTrackLocked(track.kind, track.index) == false then
+            local clips = track.kind == "video" and collected.videoClips or collected.audioClips
+            for i = track.first, track.last do
+                items[#items + 1] = clips[i]
+            end
+            attempted[#attempted + 1] = track
+        elseif wanted then
+            stats.errors = stats.errors + clipCount
+        end
     end
 
-    -- Process audio tracks (batch deletion)
-    if includeAudio then
-        local audioDeleted, audioErrors = removeDisabledClips(timeline, "audio")
-        stats.audioDeleted = audioDeleted
-        stats.errors = stats.errors + audioErrors
+    if #items > 0 then
+        -- DeleteClips answers with one boolean for the whole batch, which
+        -- cannot say how many items went. Count per track instead, by how
+        -- many items each affected track lost (one list read per track, no
+        -- second pass over every clip's enabled state).
+        timeline:DeleteClips(items)
+        for _, track in ipairs(attempted) do
+            local remaining = timeline:GetItemListInTrack(track.kind, track.index)
+            local requested = track.last - track.first + 1
+            local removed = 0
+            if remaining then
+                removed = math.min(requested, math.max(0, track.before - #remaining))
+            end
+            local key = track.kind .. "Deleted"
+            stats[key] = stats[key] + removed
+            stats.totalDeleted = stats.totalDeleted + removed
+            stats.errors = stats.errors + requested - removed
+        end
     end
 
-    -- Calculate total
-    stats.totalDeleted = stats.videoDeleted + stats.audioDeleted
-
+    if stats.errors > 0 then
+        return stats, string.format("%d disabled clip(s) locked or deletion unconfirmed", stats.errors)
+    end
     return stats, nil
 end
 
