@@ -251,6 +251,7 @@ ResolveKit.walkDirectory = FileSystem.walkDirectory
 ResolveKit.encodeJSON = FileSystem.encodeJSON
 ResolveKit.decodeJSON = FileSystem.decodeJSON
 ResolveKit.readJSONFile = FileSystem.readJSONFile
+ResolveKit.writeFileAtomic = FileSystem.writeFileAtomic
 ResolveKit.writeJSONFile = FileSystem.writeJSONFile
 
 -- Script & Data Directories

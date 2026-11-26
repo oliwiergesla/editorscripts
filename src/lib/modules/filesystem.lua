@@ -95,95 +95,97 @@ function FileSystem.getUniqueFilePath(destDir, filename)
     return nil, nil
 end
 
--- Size of a file in bytes, or nil when it cannot be opened
-local function getFileSize(path)
-    local file = io.open(path, "rb")
+local IS_WINDOWS = package.config:sub(1, 1) == "\\"
+
+-- Suffix of the temporary file writeFileAtomic writes next to its destination.
+-- One fixed name per destination: a temp file left behind by a killed process
+-- is overwritten by the next write instead of piling up, and the name is
+-- distinctive enough never to be a file of the user's.
+local TEMP_SUFFIX = ".editorscripts-tmp"
+
+-- Write a file through a temporary sibling and rename it into place, so a
+-- failed or interrupted write never leaves a damaged file under the final
+-- name. content is a string, or a function(file) that writes to the open file
+-- and returns true or nil, error. The write AND the final close must both
+-- succeed before the old file is replaced: close() flushes the last buffered
+-- bytes, so it can fail where write() reported success (full or disconnected
+-- volume).
+-- Returns: true on success or nil, error
+function FileSystem.writeFileAtomic(path, content)
+    -- Next to the destination, so the rename stays on one volume; created
+    -- with io.open, so it gets the permissions of any other written file
+    local tmp = path .. TEMP_SUFFIX
+    local file, openErr = io.open(tmp, "wb")
     if not file then
-        return nil
+        return nil, openErr or ("Could not write " .. tmp)
     end
-    local size = file:seek("end")
-    file:close()
-    return size
+
+    local called, wrote, writeErr
+    if type(content) == "function" then
+        called, wrote, writeErr = pcall(content, file)
+    else
+        called, wrote, writeErr = pcall(file.write, file, content)
+    end
+    local closed, closeErr = file:close()
+
+    local err
+    if called and wrote and closed then
+        local renamed, renameErr = os.rename(tmp, path)
+        if not renamed and IS_WINDOWS and os.remove(path) then
+            -- Windows rename does not replace an existing file
+            renamed, renameErr = os.rename(tmp, path)
+            if not renamed then
+                return nil, "Could not replace " .. path .. "; its new contents are in " .. tmp
+            end
+        end
+        if renamed then
+            return true
+        end
+        err = renameErr or ("Could not replace " .. path)
+    else
+        -- a writer that raised reports through pcall's second value
+        err = (not called and wrote) or writeErr or closeErr or "Incomplete write"
+    end
+    os.remove(tmp)
+    return nil, tostring(err)
 end
 
 -- Copy file from source to destination (for cross-device moves)
 -- Chunked so multi-GB media files never get loaded into memory whole.
--- Succeeds only when the destination holds every byte of the source. A read
--- error, a failed final flush or a size mismatch fails the copy and removes
--- the partial destination: moveFile deletes the source on the strength of
--- this result, and a truncated file must never be left under the final name.
+-- Succeeds only when the destination holds every byte of the source: moveFile
+-- deletes the source on the strength of this result. The copy goes through
+-- writeFileAtomic, so a failed copy leaves an existing destination as it was,
+-- and a destination that is the source under another path (./name, a hard
+-- link, a symlink) can never empty the source.
 function FileSystem.copyFile(source, dest)
-    -- Opening the destination truncates it, which would empty the source
     if source == dest then
         return false, "Source and destination are the same file"
     end
-
-    local sourceFile = io.open(source, "rb")
-    if not sourceFile then
-        return false, "Could not open source file"
+    local input, openErr = io.open(source, "rb")
+    if not input then
+        return false, openErr or "Could not open source file"
     end
-
-    local destFile = io.open(dest, "wb")
-    if not destFile then
-        sourceFile:close()
-        return false, "Could not create destination file"
-    end
-
-    local chunkSize = 16 * 1024 * 1024  -- 16 MB
-    local bytesCopied = 0
-    local failure = nil
-
-    while true do
-        -- read() returns nil at end of file AND on a read error; only the
-        -- error comes with a message
-        local chunk, readErr = sourceFile:read(chunkSize)
-        if not chunk then
-            if readErr then
-                failure = "Could not read source file: " .. tostring(readErr)
+    local copied, err = FileSystem.writeFileAtomic(dest, function(output)
+        local bytes = 0
+        while true do
+            -- read() returns nil at end of file AND on a read error; only the
+            -- error comes with a message
+            local chunk, readErr = input:read(16 * 1024 * 1024)
+            if not chunk then
+                if readErr then return nil, readErr end
+                break
             end
-            break
+            local wrote, writeErr = output:write(chunk)
+            if not wrote then return nil, writeErr end
+            bytes = bytes + #chunk
         end
-
-        local writeSuccess, writeErr = destFile:write(chunk)
-        if not writeSuccess then
-            failure = "Could not write to destination file: " .. tostring(writeErr)
-            break
+        if input:seek("end") ~= bytes or output:seek("end") ~= bytes then
+            return nil, "Copy is incomplete"
         end
-        bytesCopied = bytesCopied + #chunk
-
-        if #chunk < chunkSize then
-            break  -- Last (short) chunk
-        end
-    end
-
-    local sourceSize = sourceFile:seek("end")
-    sourceFile:close()
-
-    -- close() flushes the last buffered bytes, so it can fail where write()
-    -- reported success (full or disconnected volume)
-    local closeSuccess, closeErr = destFile:close()
-    if not failure and not closeSuccess then
-        failure = "Could not finish writing destination file: " .. tostring(closeErr)
-    end
-
-    if not failure and sourceSize ~= bytesCopied then
-        failure = "Copy is incomplete: read " .. bytesCopied .. " of "
-            .. tostring(sourceSize) .. " bytes"
-    end
-    if not failure then
-        local destSize = getFileSize(dest)
-        if destSize ~= bytesCopied then
-            failure = "Copy is incomplete: destination holds " .. tostring(destSize)
-                .. " of " .. bytesCopied .. " bytes"
-        end
-    end
-
-    if failure then
-        os.remove(dest)
-        return false, failure
-    end
-
-    return true
+        return true
+    end)
+    input:close()
+    return copied or false, err
 end
 
 -- errno EXDEV: rename() cannot cross volumes (18 on macOS and Linux)
@@ -253,8 +255,6 @@ local function readDirNative(dir)
     end
     return entries
 end
-
-local IS_WINDOWS = package.config:sub(1, 1) == "\\"
 
 -- Shell fallback for readDirNative. macOS/Linux: `ls -1p` (trailing slash
 -- marks directories). Windows: two `dir /b` calls (dirs then files).
@@ -875,19 +875,7 @@ function FileSystem.writeJSONFile(path, data)
         end
     end
 
-    local file = io.open(path, "w")
-    if not file then
-        return nil, "Could not open file for writing: " .. path
-    end
-
-    local ok = file:write(encodeJSON(data))
-    file:close()
-
-    if not ok then
-        return nil, "Could not write file: " .. path
-    end
-
-    return true, nil
+    return FileSystem.writeFileAtomic(path, encodeJSON(data))
 end
 
 -- ============================================================================
@@ -1136,29 +1124,15 @@ function FileSystem.saveSettings(settings)
         return false, "No settings provided"
     end
 
-    -- Ensure the data directory exists
-    local dataDir, dirErr = FileSystem.getDataDir()
-    if not dataDir then
-        return false, dirErr
-    end
-    FileSystem.createDirectory(dataDir)
-
-    -- Encode to JSON (encodeJSON always returns a string)
-    local jsonStr = encodeJSON(settings)
-
-    -- Write to file
-    local userPath = getUserSettingsPath()
-    local file = io.open(userPath, "w")
-
-    if not file then
-        return false, "Could not open settings file for writing: " .. userPath
+    local path, pathErr = getUserSettingsPath()
+    if not path then
+        return false, pathErr
     end
 
-    local success = file:write(jsonStr)
-    file:close()
-
-    if not success then
-        return false, "Failed to write settings to file"
+    -- writeJSONFile creates the data directory and reports a failed write
+    local saved, writeErr = FileSystem.writeJSONFile(path, settings)
+    if not saved then
+        return false, writeErr
     end
 
     return true, nil
