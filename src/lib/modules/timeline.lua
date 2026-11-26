@@ -852,8 +852,9 @@ local OUTPUT_COLOR_KEYS = {
     colorSpaceOutputGamma = true,
 }
 
--- Keys never restored by enableCustomTimelineSettings: resolution belongs to
--- callers; useCustomSettings is the flip itself
+-- Keys left alone when the caller passes no keysToApply: such callers write
+-- the resolution themselves right after the flip; useCustomSettings is the
+-- flip itself
 local RESTORE_SKIP_KEYS = {
     useCustomSettings = true,
     timelineResolutionWidth = true,
@@ -886,11 +887,14 @@ local FLIP_KEEPS_SETTINGS_FROM = "21.2"
 -- Parameters:
 --   project: Project object (source of inherited values)
 --   timeline: Timeline object to enable custom settings on
+--   keysToApply: (optional) table keyed by the settings the caller writes
+--     itself right after this call. Below 21.2 those keys are not restored,
+--     everything else is. Default: the two resolution keys.
 -- Returns: stats {wasInherited, preservedCount, skippedCount, failedKeys}, error
 --   wasInherited false means the timeline already used custom settings and
 --   nothing was written; preservedCount counts settings this function wrote
 --   back, so it is 0 on 21.2+; skippedCount counts API-limitation skips only
-function Timeline.enableCustomTimelineSettings(project, timeline)
+function Timeline.enableCustomTimelineSettings(project, timeline, keysToApply)
     if not project or not timeline then
         return nil, "Invalid project or timeline"
     end
@@ -913,11 +917,16 @@ function Timeline.enableCustomTimelineSettings(project, timeline)
 
     -- PHASE-OUT: once MIN_RESOLVE reaches 21.2, delete everything from here to
     -- the end of the function (the flip above is then the whole job), together
-    -- with OUTPUT_COLOR_KEYS, RESTORE_SKIP_KEYS and isFrameRateKey.
+    -- with OUTPUT_COLOR_KEYS, RESTORE_SKIP_KEYS, isFrameRateKey and the
+    -- keysToApply parameter (settings_sync.lua is the one caller passing it).
+    keysToApply = keysToApply or RESTORE_SKIP_KEYS
 
     -- Snapshot BEFORE the flip, while values are still project-inherited
-    local timelineDict = timeline:GetSetting() or {}
-    local projectDict = project:GetSetting() or {}
+    local timelineDict = timeline:GetSetting()
+    local projectDict = project:GetSetting()
+    if not timelineDict or not projectDict then
+        return nil, "Could not read inherited settings"
+    end
 
     -- Every other SetSetting call fails while useCustomSettings is "0"
     if not timeline:SetSetting("useCustomSettings", "1") then
@@ -927,7 +936,7 @@ function Timeline.enableCustomTimelineSettings(project, timeline)
     -- Timeline-key namespace, project-dict values
     local restore = {}
     for key, tlValue in pairs(timelineDict) do
-        if not RESTORE_SKIP_KEYS[key] and not isFrameRateKey(key) then
+        if key ~= "useCustomSettings" and keysToApply[key] == nil and not isFrameRateKey(key) then
             local value = projectDict[key]
             if value == nil then value = tlValue end
             restore[key] = value

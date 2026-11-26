@@ -291,17 +291,17 @@ local function applySettingsToTimelines(project, mediaPool, ui, dispatcher)
             end
         else
             -- Write explicit values - enable custom settings first
-            local targetUseCustom = timeline:GetSetting("useCustomSettings")
-            if targetUseCustom ~= "1" then
-                local ok = timeline:SetSetting("useCustomSettings", "1")
-                if not ok then
-                    table.insert(failedKeys, "useCustomSettings")
-                    -- Can't proceed - all SetSetting calls will fail while useCustomSettings is "0"
-                    utils.printError("Failed to enable custom settings - skipping this timeline")
-                    results[i] = { name = timelineName, applied = 0, failed = failedKeys, skipped = true }
-                    totalWarnings = totalWarnings + 1
-                    goto continue
-                end
+            local preserved, enableErr = utils.enableCustomTimelineSettings(project, timeline, applySet)
+            if not preserved then
+                utils.printError(enableErr .. " - skipping " .. timelineName)
+                results[i] = { name = timelineName, applied = 0, failed = {"useCustomSettings"}, skipped = true }
+                totalWarnings = totalWarnings + 1
+                goto continue
+            end
+            -- Below Resolve 21.2 the helper writes the inherited project
+            -- settings back; keys Resolve refuses there are not sync failures
+            if #preserved.failedKeys > 0 then
+                utils.printWarning(string.format("  Could not restore %d inherited setting(s)", #preserved.failedKeys))
             end
 
             -- Apply separateColorSpaceAndGamma first so dependent color keys
