@@ -130,35 +130,48 @@ end
 -- UNDO DATA PERSISTENCE
 -- ============================================================================
 
--- Get path to undo data file (in the hidden .data folder next to the script)
-local function getUndoFilePath()
-    local dataDir = utils.getDataDir()
-    if not dataDir then return nil end
-    return utils.joinPath(dataDir, "renamer_undo.json")
+-- Get path to undo data file (in the hidden .data folder next to the script).
+-- One file per project, so an undo record can never be applied to, or
+-- cleared from, a different project. Without a project ID this is the shared
+-- file older versions wrote.
+local function getUndoFilePath(projectId)
+    local dir = utils.getDataDir()
+    if not dir then return nil end
+    if not projectId then return utils.joinPath(dir, "renamer_undo.json") end
+    return utils.joinPath(dir, "renamer_undo_" .. utils.sanitizeFilename(projectId) .. ".json")
 end
 
--- Save undo data to file
+-- Save an undo record to its project's file. The record also lives in the
+-- open window, so a failed save only loses the copy a crash would need.
 local function saveUndoData(data)
-    local path = getUndoFilePath()
-    if not path then return false end
-    return utils.writeJSONFile(path, data)
+    local path = data.projectId and getUndoFilePath(data.projectId)
+    if not path then return end
+    local saved, err = utils.writeJSONFile(path, data)
+    if not saved then
+        utils.printWarning("Could not save the undo recovery file: " .. tostring(err))
+    end
 end
 
--- Load undo data from file (nil when no undo file exists)
-local function loadUndoData()
-    local path = getUndoFilePath()
-    if not path then return nil end
-    return utils.readJSONFile(path)
+-- Load a project's undo data (nil when there is none). The file is cleared
+-- when the window closes, so one found at launch was left by a crash.
+local function loadUndoData(projectId)
+    local path = projectId and getUndoFilePath(projectId)
+    if not path or not utils.fileExists(path) then return nil end
+    local data = utils.readJSONFile(path)
+    if type(data) == "table" and data.projectId == projectId
+            and type(data.items) == "table" and #data.items > 0 then
+        return data
+    end
+    return nil
 end
 
--- Clear undo data file
-local function clearUndoData()
-    local path = getUndoFilePath()
+-- Clear a project's undo data file
+local function clearUndoData(projectId)
+    local path = projectId and getUndoFilePath(projectId)
     if path then
         os.remove(path)
     end
 end
-
 
 -- ============================================================================
 -- SELECTION HANDLING
@@ -845,7 +858,7 @@ local function applyChanges(previews, isCloneMode)
     local successCount = 0
     local skipCount = 0
     local failCount = 0
-    local errors = {}
+    local errors, undoItems = {}, {}
 
     for i, preview in ipairs(previews) do
         if preview.oldName == preview.newName then
@@ -873,6 +886,12 @@ local function applyChanges(previews, isCloneMode)
             else
                 success = preview.clipItem:SetName(preview.newName)
                 if success then
+                    -- Undo records only what was really renamed
+                    local id = preview.clipItem:GetUniqueId()
+                    if id then
+                        undoItems[#undoItems + 1] = {uniqueId = id, originalName = preview.oldName,
+                                                     renamedTo = preview.newName}
+                    end
                     print(string.format("  [%d/%d] Renamed: %s -> %s", i, #previews, preview.oldName, preview.newName))
                 else
                     errorMsg = "SetName failed"
@@ -893,7 +912,7 @@ local function applyChanges(previews, isCloneMode)
         end
     end
 
-    return successCount, skipCount, failCount, errors
+    return successCount, skipCount, failCount, errors, undoItems
 end
 
 -- ============================================================================
@@ -908,10 +927,20 @@ local function main()
         return
     end
 
-    local project = ctx.project
-    local mediaPool = ctx.mediaPool
     local ui = ctx.ui
     local dispatcher = ctx.dispatcher
+
+    -- The window stays open across a project switch, so the project and its
+    -- media pool are fetched for every action and never held from launch.
+    -- Returns: project, mediaPool, projectId (nil when no project is open)
+    local function currentProject()
+        local manager = ctx.resolve:GetProjectManager()
+        local project = manager and manager:GetCurrentProject()
+        if not project then
+            return nil
+        end
+        return project, project:GetMediaPool(), project:GetUniqueId()
+    end
 
     utils.printHeader(SCRIPT_INFO.NAME .. " v" .. SCRIPT_INFO.VERSION)
     print()
@@ -924,8 +953,9 @@ local function main()
     local currentOperation = "Replace Text"
     local isCloneMode = false
 
-    -- Undo state
-    local undoData = nil      -- Stores {mode, items: [{uniqueId, originalName}]}
+    -- Undo state. One level: a new batch replaces the record, and the record
+    -- belongs to the project it was made in.
+    local undoData = nil      -- {projectId, projectName, mode, items: [{uniqueId, originalName, renamedTo}]}
     local canUndo = false     -- Tracks if undo is available
 
     -- Helper to show/hide undo button and resize window accordingly
@@ -936,10 +966,22 @@ local function main()
         })
     end
 
+    -- Drop the pending undo record together with its recovery file
+    local function discardUndo()
+        if undoData then
+            clearUndoData(undoData.projectId)
+            undoData = nil
+        end
+    end
+
     -- Get first selected item for preview and count of matching items (fetches
     -- fresh from media pool). Deliberately lazy - this runs per keystroke, so
     -- only the first matching record is materialized while the rest are counted
     local function getFirstSelectedItemForPreview()
+        local project, mediaPool = currentProject()
+        if not project then
+            return nil, 0
+        end
         local selectedClips = mediaPool:GetSelectedClips()
         if not selectedClips or #selectedClips == 0 then
             return nil, 0
@@ -1070,7 +1112,7 @@ local function main()
 
         -- Clear undo if mode changed (undo data is mode-specific)
         if undoData and undoData.mode ~= currentMode then
-            undoData = nil
+            discardUndo()
             setUndoVisible(false)
         end
 
@@ -1124,6 +1166,12 @@ local function main()
     -- Operation body (run via runWithDialogBusy so the dialog greys out and
     -- drops clicks while the Resolve API work runs)
     local function doAction()
+        local project, mediaPool, projectId = currentProject()
+        if not project then
+            utils.printError("No project is open")
+            return
+        end
+
         -- Special handling for "Set to Filename" operation
         if currentOperation == "Set to Filename" then
             utils.printSection("Setting Clips to Original Filename")
@@ -1250,25 +1298,14 @@ local function main()
         local itemType = currentMode == "Timelines" and "Timelines" or "Clips"
         utils.printSection(action .. " " .. itemType)
 
-        -- Collect undo data before renaming (not for clone operations)
-        local undoItems = {}
-        if not isCloneMode then
-            for _, preview in ipairs(previews) do
-                if preview.oldName ~= preview.newName and not preview.hasConflict then
-                    table.insert(undoItems, {
-                        uniqueId = preview.clipItem:GetUniqueId(),
-                        originalName = preview.oldName
-                    })
-                end
-            end
-        end
-
-        local successCount, skipCount, failCount, errors =
+        local successCount, skipCount, failCount, errors, undoItems =
             applyChanges(previews, currentMode == "Timelines" and isCloneMode)
-
-        -- Save undo data and show button (only for rename, not clone)
-        if successCount > 0 and not isCloneMode and #undoItems > 0 then
-            undoData = { mode = currentMode, items = undoItems }
+        if #undoItems > 0 then
+            -- One level of undo: this batch replaces the previous record,
+            -- which may belong to another project
+            discardUndo()
+            undoData = {projectId = projectId, projectName = project:GetName(),
+                        mode = currentMode, items = undoItems}
             saveUndoData(undoData)
             setUndoVisible(true)
         end
@@ -1297,6 +1334,19 @@ local function main()
     local function doUndo()
         if not canUndo or not undoData or not undoData.items then return end
 
+        -- The record belongs to the project it was made in. In any other
+        -- project it is kept as it is, so the undo still works back there.
+        local project, mediaPool, projectId = currentProject()
+        if not project or projectId ~= undoData.projectId then
+            local where = undoData.projectName and ('"' .. undoData.projectName .. '"') or "a different project"
+            utils.printWarning("Undo belongs to " .. where .. " - open that project to undo")
+            utils.showErrorDialog(ui, dispatcher,
+                "These renames were made in " .. where .. " and can't be undone here.\n"
+                .. "Open that project to undo them.",
+                "Different Project")
+            return
+        end
+
         utils.printSection("Undoing Rename")
 
         local restoredCount = 0
@@ -1310,21 +1360,29 @@ local function main()
             if uid then clipsByUniqueId[uid] = clip end
         end
 
+        -- Only an item whose rename back was refused stays in the record, for
+        -- another try (a timeline's old name can be taken in the meantime)
+        local retry = {}
         for _, item in ipairs(undoData.items) do
             local clip = clipsByUniqueId[item.uniqueId]
-            if clip then
-                local currentName = clip:GetName()
-                local success = clip:SetName(item.originalName)
-                if success then
-                    restoredCount = restoredCount + 1
-                    print(string.format("  Restored: %s -> %s", currentName, item.originalName))
-                else
-                    failCount = failCount + 1
-                    print(string.format("  FAILED: Could not restore %s", item.originalName))
-                end
+            local currentName = clip and clip:GetName()
+            if not clip then
+                failCount = failCount + 1
+                print(string.format("  FAILED: Item not found (%s)", item.originalName))
+            elseif currentName == item.originalName then
+                restoredCount = restoredCount + 1
+                print(string.format("  Already named: %s", item.originalName))
+            elseif item.renamedTo and currentName ~= item.renamedTo then
+                -- Renamed again since the batch: the newer name is left alone
+                failCount = failCount + 1
+                print(string.format("  Skipped (renamed since): %s", currentName))
+            elseif clip:SetName(item.originalName) then
+                restoredCount = restoredCount + 1
+                print(string.format("  Restored: %s -> %s", currentName, item.originalName))
             else
                 failCount = failCount + 1
-                print(string.format("  FAILED: Item not found (ID: %s)", item.uniqueId))
+                retry[#retry + 1] = item
+                print(string.format("  FAILED: Could not restore %s", item.originalName))
             end
         end
 
@@ -1335,10 +1393,13 @@ local function main()
             print(string.format("Failed: %d item(s)", failCount))
         end
 
-        -- Hide undo button and clear data
-        clearUndoData()
-        undoData = nil
-        setUndoVisible(false)
+        if #retry > 0 then
+            undoData.items = retry
+            saveUndoData(undoData)
+        else
+            discardUndo()
+            setUndoVisible(false)
+        end
         print()
     end
 
@@ -1369,11 +1430,17 @@ local function main()
     updateModeUI()
 
     -- Check for existing undo data from previous session
-    undoData = loadUndoData()
-    if undoData and undoData.mode == currentMode and undoData.items and #undoData.items > 0 then
+    -- The shared file older versions wrote cannot be tied to a project
+    local legacyUndoPath = getUndoFilePath()
+    if legacyUndoPath then
+        os.remove(legacyUndoPath)
+    end
+    local _, _, launchProjectId = currentProject()
+    undoData = loadUndoData(launchProjectId)
+    if undoData and undoData.mode == currentMode then
         setUndoVisible(true)
     else
-        undoData = nil
+        discardUndo()
         -- canUndo is already false, button is already hidden
     end
 
@@ -1382,7 +1449,7 @@ local function main()
     utils.centerDialogOnScreen(dialog, ui, dispatcher)
     dialog:Show()
     dispatcher:RunLoop()
-    clearUndoData()
+    discardUndo()
     dialog:Hide()
 
     utils.printSeparator()
