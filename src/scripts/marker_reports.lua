@@ -90,7 +90,10 @@ end
 local function savePrefs(prefs)
     local settings = utils.loadSettings() or {}
     settings[SETTINGS_KEY] = prefs
-    utils.saveSettings(settings)
+    local saved, err = utils.saveSettings(settings)
+    if not saved then
+        utils.printWarning("Could not save preferences: " .. tostring(err))
+    end
 end
 
 -- ============================================================================
@@ -227,7 +230,7 @@ local function makeThumbnailJpeg(ctx, timeline, frame, timecode, tmpDir, tlIdx, 
         return nil
     end
 
-    timeline:SetCurrentTimecode(timecode)
+    if not timeline:SetCurrentTimecode(timecode) then return nil end
     if not ctx.project:ExportCurrentFrameAsStill(jpgPath) then return nil end
 
     -- Downscale (macOS only) - best-effort; embed full-res if it fails or off-platform.
@@ -284,25 +287,40 @@ local function writeReports(meta, destDir, rows, formats, withThumbs)
     end
 
     local base = utils.sanitizeFilename(meta.sequence or "Markers")
-    local written = {}
 
-    for _, w in ipairs(writers) do
-        local bytes = w.writer:build()
-        if bytes then
-            local path = utils.getUniqueFilePath(destDir, base .. w.ext)
-            if path then
-                local f = io.open(path, "wb")
-                if f then
-                    f:write(bytes)
-                    f:close()
-                    written[#written + 1] = path
-                    print(string.format("  Report: %s", path))
-                end
-            end
+    -- Build one format and write it to disk. Returns: path, nil or nil, error
+    local function writeOne(w)
+        local bytes, buildErr = w.writer:build()
+        if not bytes then
+            return nil, buildErr or "could not build the report"
         end
+        local path = utils.getUniqueFilePath(destDir, base .. w.ext)
+        if not path then
+            return nil, "no free filename"
+        end
+        local saved, writeErr = utils.writeFileAtomic(path, bytes)
+        if not saved then
+            return nil, writeErr
+        end
+        return path, nil
     end
 
-    return written
+    -- Each format on its own: one that fails (even by raising) must not stop
+    -- the other, or lose track of a file that is already on disk
+    local written, errors = {}, {}
+    for _, w in ipairs(writers) do
+        local ok, path, err = pcall(writeOne, w)
+        if not ok then
+            path, err = nil, path  -- a raised error arrives as pcall's second value
+        end
+        if path then
+            written[#written + 1] = path
+            print(string.format("  Report: %s", path))
+        else
+            errors[#errors + 1] = w.ext .. ": " .. tostring(err)
+        end
+    end
+    return written, errors
 end
 
 -- Remove the hidden temp dir and the thumbnail JPEGs we created in it (best-effort).
@@ -469,14 +487,18 @@ local function processTimelines(ctx, timelines, outputPath, options)
                 sequence = timelineName,
                 date = os.date("%Y-%m-%d"),
             }
-            local ok, resultOrErr = pcall(writeReports, meta, outputPath, rows,
+            local ok, resultOrErr, formatErrors = pcall(writeReports, meta, outputPath, rows,
                 options.formats, options.withThumbs)
             if ok then
                 for _, path in ipairs(resultOrErr) do
                     writtenReportPaths[#writtenReportPaths + 1] = path
                 end
                 reportFilesWritten = reportFilesWritten + #resultOrErr
-                markersIncluded = markersIncluded + #rows
+                if #resultOrErr > 0 then markersIncluded = markersIncluded + #rows end
+                if #formatErrors > 0 then
+                    failedTimelines = failedTimelines + 1
+                    utils.printWarning(timelineName .. ": " .. table.concat(formatErrors, ", "))
+                end
             else
                 failedTimelines = failedTimelines + 1
                 utils.printWarning(string.format("Report generation failed for %s: %s",
@@ -559,7 +581,7 @@ local function processTimelines(ctx, timelines, outputPath, options)
     print(string.format("  Report files written: %d", reportFilesWritten))
     print(string.format("  Output directory: %s", outputPath))
 
-    return reportFilesWritten > 0, wasCancelled
+    return reportFilesWritten > 0, wasCancelled, failedTimelines
 end
 
 -- ============================================================================
@@ -823,13 +845,15 @@ local function runExport(options)
     print(string.format("  Report style: %s", options.styleLabel))
     print(string.format("  Output directory: %s", outputPath))
 
-    local success, wasCancelled = processTimelines(ctx, selectedTimelines, outputPath, options)
+    local success, wasCancelled, failedTimelines = processTimelines(ctx, selectedTimelines, outputPath, options)
 
     utils.printSeparator("=", 70)
 
     -- A cancelled run always rolls back to zero files, so success and
     -- wasCancelled are mutually exclusive
-    if success then
+    if success and failedTimelines > 0 then
+        utils.printWarning("Some report formats failed. See the per-timeline errors above.")
+    elseif success then
         utils.printSuccess("Marker report export completed successfully!")
     elseif wasCancelled then
         utils.printWarning("Cancelled - all partial output was removed")
