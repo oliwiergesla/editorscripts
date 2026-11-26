@@ -312,26 +312,7 @@ end
 
 -- Write via a temp file and rename so a reader (or a crash) never sees a
 -- half-written file. Returns true or nil, error.
-local function writeFileAtomic(path, content)
-    local tmp = path .. ".tmp"
-    local f = io.open(tmp, "wb")
-    if not f then
-        return nil, "Could not write " .. tmp
-    end
-    local ok = f:write(content)
-    f:close()
-    if not ok then
-        os.remove(tmp)
-        return nil, "Could not write " .. tmp
-    end
-    if not os.rename(tmp, path) then
-        os.remove(path)  -- Windows rename does not replace
-        if not os.rename(tmp, path) then
-            return nil, "Could not replace " .. path
-        end
-    end
-    return true, nil
-end
+local writeFileAtomic = utils.writeFileAtomic
 
 -- Write content to path only when the existing bytes differ.
 -- Returns true if written, false if already up to date, nil, error on failure.
@@ -339,13 +320,7 @@ local function writeFileIfChanged(path, content)
     if readFile(path) == content then
         return false, nil
     end
-    local out = io.open(path, "wb")
-    if not out then
-        return nil, "Could not write " .. path
-    end
-    out:write(content)
-    out:close()
-    return true, nil
+    return writeFileAtomic(path, content)
 end
 
 local function parentDir(path)
@@ -520,7 +495,10 @@ end
 local function savePrefs(prefs)
     local settings = utils.loadSettings() or {}
     settings[SETTINGS_KEY] = prefs
-    utils.saveSettings(settings)
+    local saved, err = utils.saveSettings(settings)
+    if not saved then
+        utils.printWarning("Could not save preferences: " .. tostring(err))
+    end
 end
 
 -- Logger-side read: straight from the file so the test data dir applies.
@@ -776,10 +754,10 @@ local function appendCsv(path, header, line)
     if not out then
         return nil, "Could not open " .. path
     end
-    local ok = out:write((needNewline and "\n" or "") .. (needHeader and (header .. "\n") or "") .. line .. "\n")
-    out:close()
-    if not ok then
-        return nil, "Could not write " .. path
+    local ok, writeErr = out:write((needNewline and "\n" or "") .. (needHeader and (header .. "\n") or "") .. line .. "\n")
+    local closed, closeErr = out:close()
+    if not ok or not closed then
+        return nil, "Could not write " .. path .. ": " .. tostring(writeErr or closeErr)
     end
     return true, nil
 end
@@ -819,6 +797,7 @@ local function flushPending(pending, outputDir)
             local header = entry.kind == "time" and TIME_HEADER or RENDER_HEADER
             local wrote, writeErr = appendCsv(path, header, entry.line)
             if not wrote then
+                entry.recovered = true  -- A failed flush can still have reached the volume.
                 return false, writeErr
             end
         end
@@ -1538,7 +1517,6 @@ local function runLogger(P)
             journalNow(t)
             local ok, err = flushPending(pending, logDir(settings))
             if not ok and err ~= lastFlushError then
-        os.remove(P.journal .. ".tmp")
                 log.write("Rows held back: " .. tostring(err))
             elseif ok and lastFlushError then
                 log.write("Log folder available again; held rows written")
@@ -2079,23 +2057,29 @@ end
 -- when given, sees every row as parsed fields. Returns the row count or
 -- nil, error.
 local function mergeLogFiles(files, header, outPath, onRow)
-    local tmp = outPath .. ".tmp"
-    local out = io.open(tmp, "wb")
-    if not out then
-        return nil, "Could not write " .. outPath
-    end
-    out:write(header, "\n")
-    local count = eachLogRow(files, function(line)
-        out:write(line, "\n")
-        if onRow then
-            onRow(parseCsvLine(line))
+    local count
+    local ok, err = writeFileAtomic(outPath, function(out)
+        -- A failed write has to stop the merge, and eachLogRow has no early
+        -- exit: raise, and writeFileAtomic catches it, discards the temp
+        -- file and leaves an earlier export in place. Level 0 keeps the
+        -- source position out of the message.
+        local function put(line)
+            local wrote, writeErr = out:write(line, "\n")
+            if not wrote then
+                error(writeErr, 0)
+            end
         end
+        put(header)
+        count = eachLogRow(files, function(line)
+            put(line)
+            if onRow then
+                onRow(parseCsvLine(line))
+            end
+        end)
+        return true
     end)
-    out:close()
-    os.remove(outPath)  -- Windows rename does not replace
-    if not os.rename(tmp, outPath) then
-        os.remove(tmp)
-        return nil, "Could not write " .. outPath
+    if not ok then
+        return nil, "Could not write " .. outPath .. ": " .. tostring(err)
     end
     return count, nil
 end
