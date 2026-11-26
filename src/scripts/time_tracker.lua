@@ -23,11 +23,14 @@ local SCRIPT_INFO = {
           is in front) and render
         - A second CSV with one row per render job and its duration
         - Hours page: the logged time for a day, a week, a month or all
-          time, grouped by project, by day or by page. Projects under a
-          chosen number of minutes can be left out of the table
-        - Export CSV: for the same periods, one small summary file (hours
+          time, grouped by project, by day or by page, and sorted by time
+          worked, by the day a project was started or by name. Projects
+          under a chosen number of minutes can be left out of the table
+        - Export page: for the same periods, one small summary file (hours
           per day, project, timeline and page) and one file of every row,
-          written to a folder chosen at export
+          written to a folder chosen at export. The page shows what the
+          period holds before anything is written
+        - The window can be resized, and opens at the size it was left at
         - Crash safe: the open span is journaled every few seconds and
           recovered on the next start
         - Automatic start: Enable Automatic Logging writes a small startup
@@ -75,7 +78,7 @@ local SCRIPT_INFO = {
         2. Click Enable Automatic Logging. This is done once: logging
            then starts with Resolve every time
         3. Open it again whenever the hours are needed: read them on the
-           Hours page, or click Export CSV for the files
+           Hours page, or get the files from the Export page
 
 --]]
 
@@ -92,8 +95,9 @@ local CONFIG = {
     DIALOG_MAX_EXTRA_WIDTH = 120,   -- how much wider than that the window can be dragged
     DIALOG_MAX_EXTRA_HEIGHT = 300,  -- and how much taller
     REPORT_TREE_HEIGHT = 300,       -- Hours page: height of the table when the window opens
-    REPORT_TREE_MIN_HEIGHT = 250,   -- ...and the least it gives up to the logging banner above it
+    REPORT_TREE_MIN_HEIGHT = 240,   -- ...and the least it gives up to the logging banner above it
     REPORT_VALUE_WIDTH = 68,        -- Hours page: width of each of the five hours columns
+    REPORT_STARTED_WIDTH = 86,      -- Hours page: width of the Started column, when it shows
     REPORT_MAX_ROWS = 200,          -- Hours page: rows listed before the rest is folded into one
 
     POLL_S = 5,                     -- logger sample interval
@@ -206,7 +210,7 @@ two files together.
 
 ## Exported files
 
-Written by Export CSV on the Hours page of the Time Tracker window, into a
+Written by Export CSV on the Export page of the Time Tracker window, into a
 folder chosen at export. An export covers one period (a day, a week, a month
 or all time) and replaces an earlier export of that period in the same
 folder. The file names end in the period, for example
@@ -472,6 +476,10 @@ local function normalizeSettings(raw)
     local function text(value)
         return type(value) == "string" and value or ""
     end
+    local function pixels(value)
+        return math.max(0, math.floor(tonumber(value) or 0))
+    end
+    local sorts = type(raw.reportSort) == "table" and raw.reportSort or {}
     return {
         outputDir = text(raw.outputDir),            -- empty: the default folder, see logDir
         idleMinutes = idle,
@@ -480,6 +488,12 @@ local function normalizeSettings(raw)
         reportGroup = text(raw.reportGroup),
         hideUnderMinutes = hide,                    -- Hours page: projects with less working time are left out
         exportDir = text(raw.exportDir),            -- the folder the last export went to
+        exportPeriod = text(raw.exportPeriod),      -- Export page: the period last chosen there
+        reportSort = {                              -- Hours page: the sort last used, one per grouping
+            project = text(sorts.project), day = text(sorts.day), page = text(sorts.page),
+        },
+        windowWidth = pixels(raw.windowWidth),      -- the size the window was left at; 0: its normal size
+        windowHeight = pixels(raw.windowHeight),
     }
 end
 
@@ -1524,6 +1538,7 @@ local function runLogger(P)
             journalNow(t)
             local ok, err = flushPending(pending, logDir(settings))
             if not ok and err ~= lastFlushError then
+        os.remove(P.journal .. ".tmp")
                 log.write("Rows held back: " .. tostring(err))
             elseif ok and lastFlushError then
                 log.write("Log folder available again; held rows written")
@@ -1538,7 +1553,6 @@ local function runLogger(P)
     local function closeAndLeave(endT, reason, message)
         queueTime(engineClose(engine, endT, reason))
         commit(endT)
-        os.remove(P.journal .. ".tmp")
         if #pending == 0 then
             os.remove(P.journal)
         end
@@ -1692,6 +1706,18 @@ local REPORT_GROUPS = {
 }
 local DEFAULT_GROUP = "project"
 
+-- How the rows of the Hours page are ordered. Newest and oldest go by the
+-- day a row started: for a project the first day it was worked on, for a
+-- day the day itself.
+local REPORT_SORTS = {
+    { id = "work", label = "Most worked" },
+    { id = "newest", label = "Newest first" },
+    { id = "oldest", label = "Oldest first" },
+    { id = "name", label = "Name" },
+}
+-- The sort each grouping opens with
+local DEFAULT_SORT = { project = "work", day = "newest", page = "work" }
+
 -- Position of an entry in PERIODS or REPORT_GROUPS; nil for an unknown ID
 local function indexOfId(list, id)
     for i, entry in ipairs(list) do
@@ -1840,6 +1866,32 @@ local function loadReport(outputDir, fromDay, toDay, journal)
     return report, nil
 end
 
+-- The day each project was started: the first day it has working time in
+-- any daily file, or its first day with any time when it never has. One
+-- pass over the whole log folder, whatever period is on screen. Returns
+-- { [project] = "YYYY-MM-DD" }, empty when there are no logs.
+local function projectStartDays(outputDir)
+    local worked, seen = {}, {}
+    if not utils.directoryExists(outputDir) then
+        return worked
+    end
+    -- Files come oldest first, so the first date met is the earliest
+    eachLogRow(listLogFiles(outputDir, "time", nil, nil) or {}, function(line)
+        local fields = parseCsvLine(line)
+        local date, state, project = fields[1], fields[5], fields[6] or ""
+        if date and date ~= "" then
+            seen[project] = seen[project] or date
+            if not worked[project] and (state == "active" or state == "render") then
+                worked[project] = date
+            end
+        end
+    end)
+    for project, date in pairs(seen) do
+        worked[project] = worked[project] or date
+    end
+    return worked
+end
+
 -- Working time: active plus render. Idle and away are never counted.
 local function workSeconds(seconds)
     return (seconds.active or 0) + (seconds.render or 0)
@@ -1895,13 +1947,27 @@ local function dayLabel(date)
     }))
 end
 
+-- "2026-11-03" as "03 Nov 2026"
+local function shortDayLabel(date)
+    local year, month, day = date:match("^(%d+)-(%d+)-(%d+)$")
+    if not year then
+        return date
+    end
+    return os.date("%d %b %Y", os.time({
+        year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 12,
+    }))
+end
+
 local EMPTY_NAMES = { project = "(no project)", timeline = "(no timeline)", page = "(no page)" }
 
--- A report regrouped for the Hours page. groupBy is a REPORT_GROUPS ID.
--- Returns { rows = { { key, label, seconds, children = { { key, label,
--- seconds } } } }, total = seconds }. Projects and pages come most worked
--- first, days newest first; the level underneath always most worked first.
-local function reportView(report, groupBy)
+-- A report regrouped for the Hours page. groupBy is a REPORT_GROUPS ID,
+-- sortId a REPORT_SORTS ID (left out: the grouping's own, DEFAULT_SORT).
+-- startDays, from projectStartDays, gives the projects their real start;
+-- without it a row starts on its first day in the report.
+-- Returns { rows = { { key, label, seconds, first, last, started,
+-- children = { { key, label, seconds } } } }, total = seconds }. The level
+-- underneath always comes most worked first.
+local function reportView(report, groupBy, sortId, startDays)
     local childKind = groupBy == "project" and "timeline" or "project"
     local function keysOf(cell)
         if groupBy == "day" then
@@ -1931,6 +1997,12 @@ local function reportView(report, groupBy)
             row.seconds[state] = (row.seconds[state] or 0) + seconds
             child.seconds[state] = (child.seconds[state] or 0) + seconds
         end
+        if not row.first or cell.date < row.first then
+            row.first = cell.date
+        end
+        if not row.last or cell.date > row.last then
+            row.last = cell.date
+        end
     end
 
     local function mostWorkedFirst(a, b)
@@ -1939,11 +2011,6 @@ local function reportView(report, groupBy)
             return workA > workB
         end
         return a.key < b.key
-    end
-    if groupBy == "day" then
-        table.sort(rows, function(a, b) return a.key > b.key end)
-    else
-        table.sort(rows, mostWorkedFirst)
     end
     for _, row in ipairs(rows) do
         row.childByKey = nil
@@ -1956,6 +2023,32 @@ local function reportView(report, groupBy)
         for _, child in ipairs(row.children) do
             child.label = child.key ~= "" and child.key or EMPTY_NAMES[childKind]
         end
+        row.started = groupBy == "project" and startDays and startDays[row.key] or row.first
+        -- Days sort by date, not by the name of their weekday
+        row.sortName = groupBy == "day" and row.key or row.label:lower()
+    end
+
+    -- Equal rows fall back to most worked first, then to their key
+    sortId = sortId or DEFAULT_SORT[groupBy] or "work"
+    if sortId == "newest" or sortId == "oldest" then
+        table.sort(rows, function(a, b)
+            if a.started ~= b.started then
+                if sortId == "newest" then
+                    return a.started > b.started
+                end
+                return a.started < b.started
+            end
+            return mostWorkedFirst(a, b)
+        end)
+    elseif sortId == "name" then
+        table.sort(rows, function(a, b)
+            if a.sortName ~= b.sortName then
+                return a.sortName < b.sortName
+            end
+            return mostWorkedFirst(a, b)
+        end)
+    else
+        table.sort(rows, mostWorkedFirst)
     end
     return { rows = rows, total = report.total }
 end
@@ -2048,6 +2141,36 @@ local function exportSources(outputDir, periodId, now)
     return {
         fromDay = fromDay, toDay = toDay, time = timeFiles,
         renders = listLogFiles(outputDir, "renders", fromDay, toDay) or {},
+    }, nil
+end
+
+-- What an export of one period would hold, for the Export page: { from,
+-- to, days, projects, total = { state = seconds }, renders = <daily render
+-- files> }, or nil, error when there is nothing to export. Read from the
+-- daily files only, as the export is, so it matches the exported files.
+local function exportPreview(outputDir, periodId, now)
+    local sources, err = exportSources(outputDir, periodId, now)
+    if not sources then
+        return nil, err
+    end
+    local report = newReport()
+    eachLogRow(sources.time, function(line)
+        addToReport(report, parseCsvLine(line))
+    end)
+    local projects, count = {}, 0
+    for _, cell in ipairs(report.cells) do
+        if not projects[cell.project] then
+            projects[cell.project] = true
+            count = count + 1
+        end
+    end
+    return {
+        from = sources.fromDay or sources.time[1].date,
+        to = sources.toDay or sources.time[#sources.time].date,
+        days = #sources.time,
+        projects = count,
+        total = report.total,
+        renders = #sources.renders,
     }, nil
 end
 
@@ -2270,13 +2393,14 @@ end
 
 -- ============================================================================
 -- CONTROL DIALOG
--- Three pages behind a sidebar: Hours (the report and Export CSV), Status
--- (the logger, and turning automatic logging on or off) and Settings (the
--- options and the log folder). One window size for all three, which the user
--- can drag larger: the Hours table takes the extra room.
+-- Four pages behind a sidebar: Hours (the report), Export (what a period
+-- holds, and Export CSV), Status (the logger, and turning automatic logging
+-- on or off) and Settings (the options and the log folder). One window size
+-- for all of them, which the user can drag larger and which is remembered:
+-- the Hours table takes the extra room.
 -- ============================================================================
 
-local PAGE_HOURS, PAGE_STATUS = 1, 2  -- positions in the sidebar; Settings is third
+local PAGE_HOURS, PAGE_EXPORT, PAGE_STATUS = 1, 2, 3  -- positions in the sidebar; Settings is fourth
 
 local UNBOUNDED = 16777215  -- largest size Qt accepts; "no maximum" in a MaximumSize pair
 
@@ -2302,7 +2426,7 @@ local ALERT_CARD_STYLE = [[
         padding: 10px 14px;
     }
 ]]
--- The same alert as one line above the Hours and Settings pages
+-- The same alert as one line above the other pages
 local BANNER_STYLE = [[
     QLabel {
         color: ]] .. WARNING_COLOR .. [[;
@@ -2423,6 +2547,47 @@ local function totalLines(report, hidden, hideMinutes)
     return line, table.concat(notes, " ")
 end
 
+-- The card on the Export page: what the chosen period holds (from
+-- exportPreview), or why there is nothing to export
+local function exportCardHtml(preview, reason)
+    local line1, line2, line3 = "Nothing to export", reason or "No time was logged in that period.", ""
+    if preview then
+        line1 = dayLabel(preview.from)
+        if preview.to ~= preview.from then
+            line1 = line1 .. " to " .. dayLabel(preview.to)
+        end
+        line2 = string.format("%d day%s with logged time, %d project%s",
+            preview.days, preview.days == 1 and "" or "s", preview.projects, preview.projects == 1 and "" or "s")
+        line3 = totalLines({ total = preview.total, openSeconds = 0 })  -- its first line: the working time
+    end
+    return string.format(
+        '<span style="font-size:14px; color:%s;">%s</span><br/>'
+        .. '<span style="font-size:11px; color:%s;">%s</span><br/>'
+        .. '<span style="font-size:11px; color:%s;">%s</span>',
+        COLORS.textPrimary, escapeHtml(line1),
+        COLORS.textHint, escapeHtml(line2),
+        COLORS.textHint, escapeHtml(line3))
+end
+
+-- The files an export writes, one line each
+local function exportFilesHtml(preview)
+    local renders = "Every render job in the period."
+    if preview and preview.renders == 0 then
+        renders = "Not written: no renders in this period."
+    end
+    local files = {
+        { "time_summary", "Hours per day, project, timeline and page, for a spreadsheet." },
+        { "time_rows", "Every logged stretch of time, as in the daily files." },
+        { "render_rows", renders },
+    }
+    local lines = {}
+    for _, file in ipairs(files) do
+        lines[#lines + 1] = string.format('<span style="color:%s;">%s</span>&nbsp;&nbsp;&nbsp;<span style="color:%s;">%s</span>',
+            COLORS.textBody, file[1], COLORS.textHint, escapeHtml(file[2]))
+    end
+    return '<span style="font-size:11px;">' .. table.concat(lines, "<br/>") .. "</span>"
+end
+
 -- A palette color ("rgb(120, 120, 120)") as the table a tree row takes
 local function treeColor(cssColor)
     local r, g, b = tostring(cssColor):match("rgb%(%s*(%d+)%s*,%s*(%d+)%s*,%s*(%d+)%s*%)")
@@ -2464,44 +2629,34 @@ local function lineLabel(ui, id, pixelSize, style)
     }
 end
 
+-- A menu with its label in front
+local function menuWithLabel(ui, text, id, width)
+    return ui:HGroup{
+        Weight = 0,
+        Spacing = 6,
+        ui:Label{
+            Text = text,
+            Font = ui:Font{ PixelSize = 12 },
+            Weight = 0,
+        },
+        ui:ComboBox{
+            ID = id,
+            MinimumSize = {width, 33},
+            MaximumSize = {width, 33},
+            Weight = 0,
+        },
+    }
+end
+
 local function hoursPage(ui)
     return {
         ui:HGroup{
             Weight = 0,
-            Spacing = 8,
-            ui:Label{
-                Text = "Period",
-                Font = ui:Font{ PixelSize = 12 },
-                Weight = 0,
-            },
-            ui:ComboBox{
-                ID = "PeriodCombo",
-                MinimumSize = {140, 33},
-                MaximumSize = {140, 33},
-                Weight = 0,
-            },
-            ui:HGap(12),
-            ui:Label{
-                Text = "Group by",
-                Font = ui:Font{ PixelSize = 12 },
-                Weight = 0,
-            },
-            ui:ComboBox{
-                ID = "GroupCombo",
-                MinimumSize = {120, 33},
-                MaximumSize = {120, 33},
-                Weight = 0,
-            },
+            Spacing = 12,
+            menuWithLabel(ui, "Period", "PeriodCombo", 120),
+            menuWithLabel(ui, "Group by", "GroupCombo", 92),
+            menuWithLabel(ui, "Sort by", "SortCombo", 132),
             ui:HGap(0, 1),
-            ui:Button{
-                ID = "ExportButton",
-                Text = "Export CSV",
-                MinimumSize = {110, 33},
-                MaximumSize = {110, 33},
-                Font = ui:Font{ PixelSize = 12 },
-                StyleSheet = STYLES.BUTTON_SECONDARY,
-                Weight = 0,
-            },
         },
 
         ui:VGap(12),
@@ -2522,6 +2677,61 @@ local function hoursPage(ui)
 
         lineLabel(ui, "TotalLabel", 13, TOTAL_STYLE),
         lineLabel(ui, "TotalNote", 11, HINT_STYLE),
+    }
+end
+
+-- Kept shorter than the Hours page by the height of the logging banner,
+-- which shows above it too and must not make the window grow
+local function exportPage(ui)
+    return {
+        ui:HGroup{
+            Weight = 0,
+            Spacing = 12,
+            menuWithLabel(ui, "Period", "ExportPeriodCombo", 120),
+            ui:HGap(0, 1),
+        },
+
+        ui:VGap(12),
+
+        ui:Label{
+            ID = "ExportCard",
+            Text = "",
+            WordWrap = true,
+            MinimumSize = {330, 76},
+            StyleSheet = CARD_STYLE,
+            Weight = 0,
+        },
+
+        ui:VGap(14),
+
+        sectionLabel(ui, "Files"),
+
+        ui:VGap(6),
+
+        ui:Label{
+            ID = "ExportFiles",
+            Text = "",
+            MinimumSize = {330, 54},
+            Weight = 0,
+        },
+
+        ui:VGap(14),
+
+        ui:HGroup{
+            Weight = 0,
+            ui:Button{
+                ID = "ExportButton",
+                Text = "Export CSV",
+                MinimumSize = {325, 45},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.BUTTON_PRIMARY,
+            },
+        },
+
+        ui:VGap(8),
+
+        lineLabel(ui, "ExportHint", 11, HINT_STYLE),
+        lineLabel(ui, "ExportNote", 11, HINT_STYLE),
     }
 end
 
@@ -2662,8 +2872,8 @@ local function settingsPage(ui, prefs)
     }
 end
 
--- Shown above the Hours and Settings pages while automatic logging is off.
--- The gap underneath belongs to it, so both go when it is hidden.
+-- Shown above every page but Status while automatic logging is off. The
+-- gap underneath belongs to it, so both go when it is hidden.
 local function loggingBanner(ui)
     return ui:VGroup{
         ID = "LoggingBanner",
@@ -2691,7 +2901,7 @@ local function loggingBanner(ui)
                 Weight = 0,
             },
         },
-        ui:VGap(12),
+        ui:VGap(20),
     }
 end
 
@@ -2713,6 +2923,7 @@ local function runDialog(ctx, P)
     local pages = {
         { id = "PageHours", nav = "Hours", content = hoursPage(ui),
             stretch = { id = "ReportTree", height = CONFIG.REPORT_TREE_HEIGHT } },
+        { id = "PageExport", nav = "Export", content = exportPage(ui) },
         { id = "PageStatus", nav = "Status", content = statusPage(ui) },
         { id = "PageSettings", nav = "Settings", content = settingsPage(ui, prefs) },
     }
@@ -2724,7 +2935,8 @@ local function runDialog(ctx, P)
         StyleSheet = STYLES.WINDOW,
         Events = {
             Close = true,
-            Resize = true,  -- the table's name column follows the window's width
+            Resize = true,      -- the table's name column follows the window's width
+            MousePress = true,  -- a click on the window itself lets go of the selected rows
         },
     }, ui:VGroup{
         ID = 'DialogContent',
@@ -2746,6 +2958,13 @@ local function runDialog(ctx, P)
 
     local periodCombo = dialog:Find("PeriodCombo")
     local groupCombo = dialog:Find("GroupCombo")
+    local sortCombo = dialog:Find("SortCombo")
+    local exportPeriodCombo = dialog:Find("ExportPeriodCombo")
+    local exportCard = dialog:Find("ExportCard")
+    local exportFiles = dialog:Find("ExportFiles")
+    local exportButton = dialog:Find("ExportButton")
+    local exportHint = dialog:Find("ExportHint")
+    local exportNote = dialog:Find("ExportNote")
     local reportTree = dialog:Find("ReportTree")
     local totalLabel = dialog:Find("TotalLabel")
     local totalNote = dialog:Find("TotalNote")
@@ -2768,6 +2987,11 @@ local function runDialog(ctx, P)
     end
     groupCombo.CurrentIndex = (indexOfId(REPORT_GROUPS, prefs.reportGroup)
         or indexOfId(REPORT_GROUPS, DEFAULT_GROUP)) - 1
+    for _, period in ipairs(PERIODS) do
+        exportPeriodCombo:AddItem(period.label)
+    end
+    exportPeriodCombo.CurrentIndex = (indexOfId(PERIODS, prefs.exportPeriod)
+        or indexOfId(PERIODS, DEFAULT_PERIOD)) - 1
 
     local function selectedPeriod()
         return PERIODS[(tonumber(periodCombo.CurrentIndex) or 0) + 1] or PERIODS[1]
@@ -2775,6 +2999,25 @@ local function runDialog(ctx, P)
 
     local function selectedGroup()
         return REPORT_GROUPS[(tonumber(groupCombo.CurrentIndex) or 0) + 1] or REPORT_GROUPS[1]
+    end
+
+    local function selectedExportPeriod()
+        return PERIODS[(tonumber(exportPeriodCombo.CurrentIndex) or 0) + 1] or PERIODS[1]
+    end
+
+    -- Each grouping keeps its own sort: the one last used with it, or its default
+    local function sortFor(groupId)
+        local saved = prefs.reportSort[groupId]
+        return indexOfId(REPORT_SORTS, saved) and saved or DEFAULT_SORT[groupId]
+    end
+
+    for _, sort in ipairs(REPORT_SORTS) do
+        sortCombo:AddItem(sort.label)
+    end
+    sortCombo.CurrentIndex = indexOfId(REPORT_SORTS, sortFor(selectedGroup().id)) - 1
+
+    local function selectedSort()
+        return REPORT_SORTS[(tonumber(sortCombo.CurrentIndex) or 0) + 1] or REPORT_SORTS[1]
     end
 
     -- Every option is saved the moment it changes: the running logger
@@ -2791,6 +3034,8 @@ local function runDialog(ctx, P)
         end
         prefs.reportPeriod = selectedPeriod().id
         prefs.reportGroup = selectedGroup().id
+        prefs.reportSort[prefs.reportGroup] = selectedSort().id
+        prefs.exportPeriod = selectedExportPeriod().id
         savePrefs(prefs)
     end
 
@@ -2798,23 +3043,30 @@ local function runDialog(ctx, P)
     -- Hours page
     -- ------------------------------------------------------------------
 
-    -- The name column takes what the five hours columns, the frame and
-    -- the scroll bar leave of the table's width, which follows the window
+    local startedShown = false  -- the table has its Started column now
+    local columnCount = nil     -- how many columns the table was last given
+
+    -- The name column takes what the other columns, the frame and the
+    -- scroll bar leave of the table's width, which follows the window
     local function nameColumnWidth()
         local ok, size = pcall(function() return reportTree:Size() end)
         local width = ok and type(size) == "table" and tonumber(size[1]) or nil
         if not width or width < 300 then    -- not laid out yet
             width = utils.getSidebarContentWidth(CONFIG.DIALOG_WIDTH)
         end
-        return math.floor(width - 5 * CONFIG.REPORT_VALUE_WIDTH - 24)
+        return math.floor(width - 5 * CONFIG.REPORT_VALUE_WIDTH - 24
+            - (startedShown and CONFIG.REPORT_STARTED_WIDTH or 0))
     end
     local nameWidthSet = nil    -- the width the name column has now
     local dimColor = treeColor(COLORS.textHint)
     reportTree.AlternatingRowColors = true
+    -- In this mode a click on the table's empty area clears the selection,
+    -- as in a Finder list
+    reportTree.SelectionMode = "ExtendedSelection"
 
     -- What the table shows now. A combo box echoes a change made from code
     -- as an event, so the handlers compare against this before working.
-    local shown = { period = nil, group = nil, report = nil }
+    local shown = { period = nil, group = nil, sort = nil, report = nil, startDays = nil }
 
     -- The script runs in its own process, so every cell written is a round
     -- trip to Resolve. The table therefore starts with as little as it can:
@@ -2825,12 +3077,18 @@ local function runDialog(ctx, P)
     -- Text goes on before the line joins the tree
     local function addReportLine(row, parent)
         local item = reportTree:NewItem()
+        local column = 1    -- the first of the five hours columns
         item.Text[0] = row.label
-        item.Text[1] = cellDuration(workSeconds(row.seconds))
-        item.Text[2] = cellDuration(row.seconds.active)
-        item.Text[3] = cellDuration(row.seconds.render)
-        item.Text[4] = cellDuration(row.seconds.idle)
-        item.Text[5] = cellDuration(row.seconds.away)
+        if startedShown then
+            -- The day a project was started; the lines underneath have none
+            item.Text[1] = (not parent and row.started) and shortDayLabel(row.started) or ""
+            column = 2
+        end
+        item.Text[column] = cellDuration(workSeconds(row.seconds))
+        item.Text[column + 1] = cellDuration(row.seconds.active)
+        item.Text[column + 2] = cellDuration(row.seconds.render)
+        item.Text[column + 3] = cellDuration(row.seconds.idle)
+        item.Text[column + 4] = cellDuration(row.seconds.away)
         if parent then
             parent:AddChild(item)
         else
@@ -2839,13 +3097,29 @@ local function runDialog(ctx, P)
         return item
     end
 
-    -- Returns the number of lines added
-    local function fillReportTree(view, group)
+    -- withStarted adds the Started column after the names. Returns the
+    -- number of lines added.
+    local function fillReportTree(view, group, withStarted)
         reportTree:Clear()
-        reportTree:SetHeaderLabels({ group.label, "Work", "Active", "Render", "Idle", "Away" })
+        startedShown = withStarted and true or false
+        local labels = { group.label, "Work", "Active", "Render", "Idle", "Away" }
+        if startedShown then
+            table.insert(labels, 2, "Started")
+        end
+        -- Header labels add the columns they need but never take one away
+        if columnCount and #labels < columnCount then
+            pcall(function() reportTree.ColumnCount = #labels end)
+        end
+        columnCount = #labels
+        reportTree:SetHeaderLabels(labels)
+
+        local firstHours = startedShown and 2 or 1
         nameWidthSet = nameColumnWidth()
         reportTree.ColumnWidth[0] = nameWidthSet
-        for column = 1, 4 do
+        if startedShown then
+            reportTree.ColumnWidth[1] = CONFIG.REPORT_STARTED_WIDTH
+        end
+        for column = firstHours, firstHours + 3 do
             reportTree.ColumnWidth[column] = CONFIG.REPORT_VALUE_WIDTH
         end
 
@@ -2856,8 +3130,8 @@ local function runDialog(ctx, P)
             lines = lines + 1
             if dimColor then
                 -- Idle and away are not working time
-                item.TextColor[4] = dimColor
-                item.TextColor[5] = dimColor
+                item.TextColor[firstHours + 3] = dimColor
+                item.TextColor[firstHours + 4] = dimColor
             end
             if row.children[1] then
                 addReportLine(row.children[1], item)
@@ -2892,8 +3166,23 @@ local function runDialog(ctx, P)
         end
     end
 
-    -- Fill the table for the chosen period and grouping. reload reads the
-    -- daily files again; without it the report in memory is regrouped.
+    -- A click on the window itself (its background or its plain text) lets
+    -- go of the selected rows. Clicks on rows, buttons and menus are taken
+    -- by those and never get here.
+    function dialog.On.TimeTrackerDialog.MousePress(ev)
+        local ok, selected = pcall(function() return reportTree:SelectedItems() end)
+        if not ok or type(selected) ~= "table" then
+            return
+        end
+        for _, item in pairs(selected) do   -- pairs: how the table is indexed is not known
+            if type(item) == "table" or type(item) == "userdata" then
+                pcall(function() item.Selected = false end)
+            end
+        end
+    end
+
+    -- Fill the table for the chosen period, grouping and sort. reload reads
+    -- the daily files again; without it the report in memory is regrouped.
     local function showReport(reload)
         local period, group = selectedPeriod(), selectedGroup()
         local started = clockNow()
@@ -2913,22 +3202,53 @@ local function runDialog(ctx, P)
 
         -- Small projects leave the table; the total line stays the whole period
         local report = shown.report
+        local sort = selectedSort()
         local visible, hidden = hideSmallProjects(report, prefs.hideUnderMinutes * 60)
-        local lines = fillReportTree(reportView(visible, group.id), group)
-        shown.period, shown.group = period.id, group.id
+        -- Newest and oldest go by the day a project was started, which can
+        -- lie before the period shown: one more pass, over every daily file
+        local byStart = group.id == "project" and (sort.id == "newest" or sort.id == "oldest")
+        if byStart and (wasRead or not shown.startDays) then
+            shown.startDays = projectStartDays(logDir(prefs))
+        end
+        local view = reportView(visible, group.id, sort.id, byStart and shown.startDays or nil)
+        local lines = fillReportTree(view, group, byStart)
+        shown.period, shown.group, shown.sort = period.id, group.id, sort.id
         totalLabel.Text, totalNote.Text = totalLines(report, hidden, prefs.hideUnderMinutes)
 
-        print(string.format("Hours: %s by %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
-            period.label, group.label:lower(), report.days, report.rows,
+        print(string.format("Hours: %s by %s, %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
+            period.label, group.label:lower(), sort.label:lower(), report.days, report.rows,
             wasRead and string.format(" read in %.0f ms", (readDone - started) * 1000) or "",
             lines, (clockNow() - readDone) * 1000,
             hidden.projects > 0 and string.format("; %d project(s) hidden", hidden.projects) or ""))
     end
 
+    -- ------------------------------------------------------------------
+    -- Export page
+    -- ------------------------------------------------------------------
+
+    local shownExportPeriod = nil   -- the period the page describes now
+
+    -- Say what the chosen period holds before anything is written
+    local function refreshExportPage()
+        local period = selectedExportPeriod()
+        local preview, reason = exportPreview(logDir(prefs), period.id, os.time())
+        shownExportPeriod = period.id
+        exportCard.Text = exportCardHtml(preview, reason)
+        exportFiles.Text = exportFilesHtml(preview)
+        exportButton.Enabled = preview ~= nil
+        exportButton.StyleSheet = preview and STYLES.BUTTON_PRIMARY or STYLES.BUTTON_DISABLED
+        local hint = "Asks where to save."
+        if prefs.exportDir ~= "" then
+            hint = hint .. " Last time: " .. shortenMiddle(prefs.exportDir, 64)
+        end
+        exportHint.Text = hint
+        exportNote.Text = prefs.hideUnderMinutes > 0 and "Projects hidden on the Hours page are exported too." or ""
+    end
+
     -- Nothing to export is said before a folder is asked for
     local function exportLogs()
         collectAndSave()
-        local period = selectedPeriod()
+        local period = selectedExportPeriod()
         local sources, err = exportSources(logDir(prefs), period.id, os.time())
         if not sources then
             utils.printWarning(err)
@@ -2953,6 +3273,18 @@ local function runDialog(ctx, P)
         end
         printExportResult(period, result)
         utils.openFolder(result.dir)
+        refreshExportPage()  -- the hint names the folder just used
+    end
+
+    function dialog.On.ExportPeriodCombo.CurrentIndexChanged(ev)
+        if selectedExportPeriod().id ~= shownExportPeriod then
+            refreshExportPage()
+            collectAndSave()
+        end
+    end
+
+    function dialog.On.ExportButton.Clicked(ev)
+        utils.runWithDialogBusy(dialog, exportLogs)
     end
 
     function dialog.On.PeriodCombo.CurrentIndexChanged(ev)
@@ -2963,14 +3295,21 @@ local function runDialog(ctx, P)
     end
 
     function dialog.On.GroupCombo.CurrentIndexChanged(ev)
-        if selectedGroup().id ~= shown.group then
+        local group = selectedGroup()
+        if group.id ~= shown.group then
+            -- The Sort menu moves to this grouping's own choice. That change
+            -- echoes as an event, which finds the sort already shown.
+            sortCombo.CurrentIndex = indexOfId(REPORT_SORTS, sortFor(group.id)) - 1
             showReport(false)
             collectAndSave()
         end
     end
 
-    function dialog.On.ExportButton.Clicked(ev)
-        utils.runWithDialogBusy(dialog, exportLogs)
+    function dialog.On.SortCombo.CurrentIndexChanged(ev)
+        if selectedSort().id ~= shown.sort then
+            showReport(false)
+            collectAndSave()
+        end
     end
 
     -- ------------------------------------------------------------------
@@ -3079,7 +3418,7 @@ local function runDialog(ctx, P)
         collectAndSave()
         print("Log folder: " .. logDir(prefs))
         folderCard.Text = folderCardHtml(prefs)
-        shown.report = nil  -- the Hours page reads the new folder
+        shown.report, shown.startDays = nil, nil  -- the Hours page reads the new folder
     end
 
     local function openLogFolder()
@@ -3108,6 +3447,11 @@ local function runDialog(ctx, P)
     -- ------------------------------------------------------------------
 
     function dialog.On.TimeTrackerDialog.Close(ev)
+        -- The next open starts at the size the window has now
+        local width, height = sidebar.size()
+        if width and height then
+            prefs.windowWidth, prefs.windowHeight = math.floor(width), math.floor(height)
+        end
         collectAndSave()
         dispatcher:ExitLoop()
     end
@@ -3118,16 +3462,26 @@ local function runDialog(ctx, P)
     print(status.totals)
 
     -- Opens on the hours once logging is on, on the Enable button before.
-    -- The window gets one size for all three pages: the Hours page's.
+    -- The window gets one size for every page: the Hours page's, or the
+    -- size it was left at last time.
+    local leftAt = nil
+    if prefs.windowWidth > 0 and prefs.windowHeight > 0 then
+        leftAt = { prefs.windowWidth, prefs.windowHeight }
+    end
     sidebar = utils.wireSidebarPages(dialog, CONFIG.DIALOG_WIDTH, pages, {
         fixedSize = true,
         fallbackHeight = CONFIG.DIALOG_FALLBACK_HEIGHT,
+        maxExtraWidth = CONFIG.DIALOG_MAX_EXTRA_WIDTH,
+        maxExtraHeight = CONFIG.DIALOG_MAX_EXTRA_HEIGHT,
+        openSize = leftAt,
         initial = status.installed and PAGE_HOURS or PAGE_STATUS,
         onShow = function(index)
             updateBanner()
             -- Every visit shows current numbers
             if index == PAGE_HOURS then
                 showReport(true)
+            elseif index == PAGE_EXPORT then
+                refreshExportPage()
             elseif index == PAGE_STATUS then
                 refreshStatus()
             end
@@ -3136,12 +3490,13 @@ local function runDialog(ctx, P)
     utils.prewarmDialogSections(dialog, { banner })  -- hidden until now: laid out once before it can show
     updateBanner()
     showReport(true)
+    refreshExportPage()
 
     utils.centerDialogOnScreen(dialog, ui, dispatcher)
     dialog:Show()
-    -- From here the edges can be dragged, up to these limits. The size the
-    -- window opened at is its minimum.
-    sidebar.allowResize(CONFIG.DIALOG_MAX_EXTRA_WIDTH, CONFIG.DIALOG_MAX_EXTRA_HEIGHT)
+    -- From here the edges can be dragged, between the window's natural size
+    -- and the limits above
+    sidebar.allowResize()
 
     dispatcher:RunLoop()
     dialog:Hide()
@@ -3404,6 +3759,15 @@ local function runSelfTest()
         tidy.hideUnderMinutes)
     check("the last export folder is kept as text", tidy.exportDir == ""
         and normalizeSettings({ exportDir = "/Volumes/Out" }).exportDir == "/Volumes/Out")
+    local sized = normalizeSettings({ windowWidth = "912.6", windowHeight = -4, reportSort = { day = "work", page = 7 },
+        exportPeriod = "last_month" })
+    check("window size: none by default, whole pixels, never negative",
+        normalizeSettings(nil).windowWidth == 0 and normalizeSettings(nil).windowHeight == 0
+        and sized.windowWidth == 912 and sized.windowHeight == 0, sized.windowWidth)
+    check("a sort is kept per grouping, and the export period on its own", sized.reportSort.day == "work"
+        and sized.reportSort.page == "" and sized.reportSort.project == ""
+        and normalizeSettings({ reportSort = "work" }).reportSort.project == ""
+        and sized.exportPeriod == "last_month" and sized.reportPeriod == "")
 
     -- Report: one cell per day, project, timeline and page
     local timeLines = {
@@ -3479,6 +3843,41 @@ local function runSelfTest()
         and folded[2].label == "More pages (2)" and folded[2].seconds.active == 5400
         and folded[2].seconds.render == 900 and #folded[2].children == 0
         and foldRows(byPage.rows, 3, "More pages") == byPage.rows, folded[2] and folded[2].label)
+
+    -- Sorting. "Acme, Spring" was worked on 10 March, "Other" on 11 March.
+    local function order(view)
+        local keys = {}
+        for _, row in ipairs(view.rows) do
+            keys[#keys + 1] = row.key
+        end
+        return table.concat(keys, " > ")
+    end
+    check("a view left to itself keeps each grouping's own order",
+        order(reportView(report, "project", "work")) == order(byProject)
+        and order(reportView(report, "day", "newest")) == order(byDay)
+        and order(reportView(report, "page", "work")) == order(byPage))
+    check("a row knows its first and last day", byProject.rows[1].first == "2026-03-10"
+        and byProject.rows[1].last == "2026-03-10" and byProject.rows[2].first == "2026-03-11"
+        and byPage.rows[1].first == "2026-03-10" and byPage.rows[1].last == "2026-03-11")
+    check("projects, newest first: by the day they started",
+        order(reportView(report, "project", "newest")) == "Other > Acme, Spring"
+        and order(reportView(report, "project", "oldest")) == "Acme, Spring > Other",
+        order(reportView(report, "project", "newest")))
+    local earlier = reportView(report, "project", "newest", { Other = "2026-01-05" })
+    check("a start day from the whole log beats the first day in the period",
+        order(earlier) == "Acme, Spring > Other" and earlier.rows[2].started == "2026-01-05"
+        and earlier.rows[1].started == "2026-03-10", order(earlier))
+    check("by name ignores how much was worked",
+        order(reportView(report, "page", "name")) == "color > deliver > edit"
+        and order(reportView(report, "project", "name")) == "Acme, Spring > Other",
+        order(reportView(report, "page", "name")))
+    check("days: oldest first, most worked first, and by name means by date",
+        order(reportView(report, "day", "oldest")) == "2026-03-10 > 2026-03-11"
+        and order(reportView(report, "day", "work")) == "2026-03-10 > 2026-03-11"
+        and order(reportView(report, "day", "name")) == "2026-03-10 > 2026-03-11"
+        and order(reportView(report, "day", "newest")) == "2026-03-11 > 2026-03-10")
+    check("the short day label", shortDayLabel("2026-03-05"):match("^05 %a+ 2026$") ~= nil
+        and shortDayLabel("soon") == "soon", shortDayLabel("2026-03-05"))
 
     -- Hiding projects with little working time: "Acme, Spring" has 3h 15m
     -- of it here, "Other" exactly 2h
@@ -3557,6 +3956,41 @@ local function runSelfTest()
     check("a log folder that does not exist yet is an empty report", nowhere ~= nil and nowhere.rows == 0
         and #nowhere.cells == 0)
 
+    -- The day each project was started, from the whole log folder
+    local starts = projectStartDays(logFolder)
+    check("start days come from the daily files", starts["Acme, Spring"] == "2026-03-10"
+        and starts["Other"] == "2026-03-11", tostring(starts["Other"]))
+    check("no log folder, no start days", next(projectStartDays(logFolder .. "_missing")) == nil)
+    local startFolder = logFolder .. "_starts"
+    utils.createDirectory(startFolder)
+    writeFileAtomic(utils.joinPath(startFolder, "2026-02-01_time.csv"), table.concat({ TIME_HEADER,
+        csvLine({ "2026-02-01", "s", "e", 600, "away", "Late", "", "edit", "id", "change" }),
+        csvLine({ "2026-02-01", "s", "e", 600, "idle", "Never", "", "edit", "id", "change" }),
+    }, "\n") .. "\n")
+    writeFileAtomic(utils.joinPath(startFolder, "2026-02-03_time.csv"), table.concat({ TIME_HEADER,
+        csvLine({ "2026-02-03", "s", "e", 600, "render", "Late", "", "deliver", "id", "change" }),
+        csvLine({ "2026-02-03", "s", "e", 600, "away", "Never", "", "edit", "id", "change" }),
+    }, "\n") .. "\n")
+    local lateStarts = projectStartDays(startFolder)
+    check("a project starts on its first day of work, not the day it was first opened",
+        lateStarts["Late"] == "2026-02-03", tostring(lateStarts["Late"]))
+    check("a project never worked on starts on its first logged day", lateStarts["Never"] == "2026-02-01",
+        tostring(lateStarts["Never"]))
+    os.remove(utils.joinPath(startFolder, "2026-02-01_time.csv"))
+    os.remove(utils.joinPath(startFolder, "2026-02-03_time.csv"))
+    os.remove(startFolder)
+
+    -- What the Export page says a period holds
+    local preview = exportPreview(logFolder, "all", base)
+    check("the export preview: range, days, projects and hours", preview ~= nil and preview.from == "2026-03-10"
+        and preview.to == "2026-03-11" and preview.days == 2 and preview.projects == 2
+        and preview.total.active == 18000 and preview.total.render == 900 and preview.renders == 0,
+        preview and preview.days)
+    local monthPreview = exportPreview(logFolder, "this_month", base)
+    check("a bounded period previews its own range", monthPreview ~= nil and monthPreview.from == "2026-03-01"
+        and monthPreview.to == "2026-03-31" and monthPreview.days == 2, monthPreview and monthPreview.from)
+    check("an empty period has no preview", exportPreview(logFolder, "today", base + 30 * 86400) == nil)
+
     -- Export into a chosen folder, outside the log folder
     local exportDir = logFolder .. "_export"
     check("nothing to export is known before a folder is chosen",
@@ -3585,7 +4019,7 @@ local function runSelfTest()
     os.remove(utils.joinPath(logFolder, "2026-03-11_time.csv"))
     os.remove(logFolder)
     check("the test folders are cleaned up", not utils.directoryExists(logFolder)
-        and not utils.directoryExists(exportDir))
+        and not utils.directoryExists(exportDir) and not utils.directoryExists(startFolder))
 
     print()
     if failures == 0 then

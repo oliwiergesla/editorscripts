@@ -1308,10 +1308,16 @@ end
 --       utils.createFooter(ui, {...}),
 --   })
 --   utils.applyDialogPlatformAttributes(win)
---   local sidebar = utils.wireSidebarPages(win, W, pages, { fixedSize = true, fallbackHeight = H, initial = 1 })
+--   local sidebar = utils.wireSidebarPages(win, W, pages, {
+--       fixedSize = true, fallbackHeight = H, initial = 1,
+--       maxExtraWidth = 120, maxExtraHeight = 300,   -- optional: px the user may add by dragging
+--       openSize = { savedWidth, savedHeight },      -- optional: open at a size saved from sidebar.size()
+--   })
 --   utils.centerDialogOnScreen(win, ui, dispatcher)
 --   win:Show()
---   sidebar.allowResize(120, 300)   -- optional, AFTER Show: px the user may add to the width and the height
+--   sidebar.allowResize()           -- AFTER Show, when the user may resize: lifts the opening lock
+--   ...
+--   local width, height = sidebar.size()   -- e.g. in the Close handler, to save for the next openSize
 
 local SIDEBAR = {
     NAV_WIDTH = 150,
@@ -1492,10 +1498,17 @@ end
 --     fixedSize: true when createSidebarLayout was given fixedSize,
 --     fallbackHeight: fixed size: client height in px when the page heights
 --             cannot be read,
+--     maxExtraWidth, maxExtraHeight: fixed size: px the user may add to the
+--             natural size by dragging, once allowResize has been called
+--             (default 0),
+--     openSize: fixed size: { width, height } to open at instead of the
+--             natural size, as returned by size(); kept within the natural
+--             size and those limits,
 --   }
 -- @return table { show = function(index), current = function() -> index,
---     height = <fixed size: client height the window is locked to>,
---     allowResize = function(extraWidth, extraHeight) -> boolean }
+--     height = <fixed size: the natural client height, which is the minimum>,
+--     allowResize = function() -> boolean,
+--     size = function() -> width, height (client px; nil when unreadable) }
 function UI.wireSidebarPages(win, width, pages, options)
     options = options or {}
     local S = getStyles()
@@ -1523,10 +1536,13 @@ function UI.wireSidebarPages(win, width, pages, options)
     items[sidebarNavId(current)].StyleSheet = S.NAV_ACTIVE
     win:RecalcLayout()
 
-    -- Fixed size: size the window for the tallest page, then lock it. As in
-    -- fitDialogHeight, Min == Max on the root is what makes the client width
-    -- exact; allowResize lifts the maximum again once the window is shown.
+    -- Fixed size: the natural size is the width given and the height of the
+    -- tallest page. The window opens there, or at openSize, and is locked to
+    -- it: as in fitDialogHeight, Min == Max on the root is what makes the
+    -- client size exact. allowResize lifts the lock once the window is shown.
     local root, fixedHeight = nil, nil
+    local maxExtraWidth = math.max(0, tonumber(options.maxExtraWidth) or 0)
+    local maxExtraHeight = math.max(0, tonumber(options.maxExtraHeight) or 0)
     if fixedSize then
         root = win:Find("DialogContent")
         local footerHeight = elementHeight(win:Find("FooterSection"))
@@ -1535,13 +1551,24 @@ function UI.wireSidebarPages(win, width, pages, options)
         else
             fixedHeight = tonumber(options.fallbackHeight) or SIDEBAR.FALLBACK_HEIGHT
         end
+
+        local openWidth, openHeight = width, fixedHeight
+        local wanted = type(options.openSize) == "table" and options.openSize or {}
+        local wantedWidth, wantedHeight = tonumber(wanted[1]), tonumber(wanted[2])
+        if wantedWidth then
+            openWidth = math.max(width, math.min(width + maxExtraWidth, math.floor(wantedWidth)))
+        end
+        if wantedHeight then
+            openHeight = math.max(fixedHeight, math.min(fixedHeight + maxExtraHeight, math.floor(wantedHeight)))
+        end
+
         local deltaW, deltaH = computeDialogFrameDelta(win, root)
-        win:Resize({width + deltaW, fixedHeight + deltaH})
+        win:Resize({openWidth + deltaW, openHeight + deltaH})
         win:RecalcLayout()
         if root then
-            root.MinimumSize = {width, fixedHeight}
-            root.MaximumSize = {width, fixedHeight}
-            win:Resize({width + deltaW, fixedHeight + deltaH})
+            root.MinimumSize = {openWidth, openHeight}
+            root.MaximumSize = {openWidth, openHeight}
+            win:Resize({openWidth + deltaW, openHeight + deltaH})
             win:RecalcLayout()
         end
     end
@@ -1579,18 +1606,31 @@ function UI.wireSidebarPages(win, width, pages, options)
         end
     end
 
-    -- Fixed size, after Show(): let the user drag the window larger, by at
-    -- most this many px. The size it opened at stays the minimum.
-    local function allowResize(extraWidth, extraHeight)
+    -- Fixed size, after Show(): lift the opening lock, so the user can drag
+    -- the window between its natural size and the limits given in the options
+    local function allowResize()
         if not root or not fixedHeight then
             return false
         end
-        root.MaximumSize = {
-            width + math.max(0, tonumber(extraWidth) or 0),
-            fixedHeight + math.max(0, tonumber(extraHeight) or 0),
-        }
+        root.MinimumSize = {width, fixedHeight}
+        root.MaximumSize = {width + maxExtraWidth, fixedHeight + maxExtraHeight}
         win:RecalcLayout()
         return true
+    end
+
+    -- Fixed size: the client size the window has now, the measure openSize
+    -- takes. Read from the root group: win:Size() includes the frame.
+    local function size()
+        if not root then
+            return nil
+        end
+        local ok, read = pcall(function() return root:Size() end)
+        local clientWidth = ok and type(read) == "table" and tonumber(read[1]) or nil
+        local clientHeight = ok and type(read) == "table" and tonumber(read[2]) or nil
+        if not clientWidth or not clientHeight or clientWidth <= 0 or clientHeight <= 0 then
+            return nil
+        end
+        return clientWidth, clientHeight
     end
 
     return {
@@ -1598,6 +1638,7 @@ function UI.wireSidebarPages(win, width, pages, options)
         current = function() return current end,
         height = fixedHeight,
         allowResize = allowResize,
+        size = size,
     }
 end
 
