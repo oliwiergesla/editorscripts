@@ -63,7 +63,6 @@ local CONFIG = {
 -- Store copied markers between operations
 local copiedMarkers = nil
 local sourceFrameRate = nil
-local sourceTimelineStart = nil
 
 -- Session statistics
 local sessionStats = {
@@ -79,105 +78,164 @@ local sessionStats = {
 -- FRAME RATE CONVERSION
 -- ============================================================================
 
--- Convert frame number between different frame rates
-local function convertFrame(sourceFrame, sourceFPS, destFPS, conversionMode, sourceStart, destStart)
-    -- If frame rates are the same, just adjust for timeline start difference
-    if sourceFPS == destFPS then
-        -- Convert from source timeline space to destination timeline space
-        local absoluteFrame = sourceFrame - sourceStart
-        return destStart + absoluteFrame
+-- Marker frame IDs are offsets from the start of each timeline. Convert both
+-- endpoints of a range so its duration stays in step with its start.
+-- A marker that cannot be pasted is left out and counted: one that starts
+-- outside the destination (Resolve accepts frames past the end, where the
+-- marker is invisible), one with no name (AddMarker refuses it), and one that
+-- lands on a frame an earlier marker already took after conversion. A range
+-- that starts inside the destination but runs past its end is shortened.
+local function planMarkers(source, ratio, length)
+    local frames = {}
+    for frame in pairs(source) do frames[#frames + 1] = frame end
+    table.sort(frames)
+    local planned, occupied, rejected = {}, {}, 0
+    for _, frame in ipairs(frames) do
+        local marker = source[frame]
+        local duration = tonumber(marker.duration) or 1
+        local first = math.floor(frame * ratio + 0.5)
+        -- A plain marker (one frame) stays one frame at any frame rate; only
+        -- a range is scaled, or a doubled rate would turn every marker into one
+        local last = first + 1
+        if duration > 1 then
+            last = math.min(length, math.floor((frame + duration) * ratio + 0.5))
+            last = math.max(first + 1, last)
+        end
+        if first < 0 or first >= length or duration < 1 or occupied[first]
+                or not marker.name or marker.name == "" then
+            rejected = rejected + 1
+        else
+            occupied[first] = true
+            planned[#planned + 1] = {frame = first, duration = last - first, marker = marker}
+        end
     end
-
-    if conversionMode == "TIME" then
-        -- Convert by preserving time position
-        -- First convert to absolute frame (from timeline start)
-        local relativeFrame = sourceFrame - sourceStart
-        -- Convert to time in seconds
-        local timeInSeconds = relativeFrame / sourceFPS
-        -- Convert back to destination frame rate
-        local destRelativeFrame = math.floor(timeInSeconds * destFPS + 0.5)
-        -- Add destination timeline start
-        return destStart + destRelativeFrame
-    else
-        -- Keep same frame numbers (relative to timeline start)
-        local relativeFrame = sourceFrame - sourceStart
-        return destStart + relativeFrame
-    end
+    return planned, rejected
 end
 
 -- ============================================================================
 -- MARKER OPERATIONS
 -- ============================================================================
 
--- Delete all markers from a timeline in one call
-local function deleteAllMarkers(timeline)
-    timeline:DeleteMarkersByColor("All")
+-- Add one marker. AddMarker rejects by RETURNING false (occupied frame, empty
+-- name), not by erroring - check both.
+local function addMarker(timeline, frame, data, duration)
+    local ok, added = pcall(timeline.AddMarker, timeline, frame, data.color or "Red",
+        data.name, data.note or "", duration or data.duration or 1, data.customData or "")
+    return ok and added
+end
+
+-- Put back every marker of `original` that is no longer on the timeline. A
+-- marker that cannot be restored is named in the console.
+-- Returns: true when all of them are back
+local function restoreMarkers(timeline, original)
+    local remaining = timeline:GetMarkers()
+    if not remaining then
+        return false
+    end
+    local allBack = true
+    for frame, data in pairs(original) do
+        if not remaining[frame] and not addMarker(timeline, frame, data) then
+            allBack = false
+            utils.printError(string.format("  Lost marker at frame %d: %s", frame, tostring(data.name)))
+        end
+    end
+    return allBack
 end
 
 -- Process markers for a single timeline
-local function processTimelineMarkers(timeline, sourceMarkers, overwriteMode, conflictMode, frameConversion,
-                                     srcFrameRate, srcStart)
-    local destFrameRate = timeline:GetSetting("timelineFrameRate")
-    local destStart = timeline:GetStartFrame()
+local function processTimelineMarkers(timeline, source, overwrite, conflictMode, conversion, srcRate)
+    local stats = {added = 0, skipped = 0, overwritten = 0, deleted = 0, errors = 0}
 
-    local stats = {
-        added = 0,
-        skipped = 0,
-        overwritten = 0,
-        deleted = 0,
-        errors = 0
-    }
+    -- Frame-rate ratio for "Preserve Time Position"; 1 keeps the frame numbers
+    local ratio = 1
+    if conversion == "TIME" then
+        local destRate = tonumber(timeline:GetSetting("timelineFrameRate"))
+        srcRate = tonumber(srcRate)
+        if not destRate or destRate <= 0 or not srcRate or srcRate <= 0 then
+            stats.errors = 1
+            utils.printError("Could not read marker frame rates")
+            return stats
+        end
+        ratio = destRate / srcRate
+    end
+
+    local original = timeline:GetMarkers()
+    local start, finish = timeline:GetStartFrame(), timeline:GetEndFrame()
+    if not original or not start or not finish then
+        stats.errors = 1
+        utils.printError("Could not read destination markers or timeline bounds")
+        return stats
+    end
+
+    -- Work out every destination frame BEFORE touching the timeline, so an
+    -- overwrite never clears markers it has nothing to replace them with
+    local planned, rejected = planMarkers(source, ratio, finish - start)
+    stats.errors = rejected
+    if rejected > 0 then
+        utils.printWarning(string.format(
+            "%s: %d marker(s) not pasted (past the end of the timeline, no name, or same frame after conversion)",
+            timeline:GetName() or "Timeline", rejected))
+    end
+    if overwrite and #planned == 0 then
+        utils.printWarning("Overwrite skipped, existing markers kept")
+        return stats
+    end
 
     -- Clear existing markers if overwrite mode
-    if overwriteMode then
-        local existingMarkers = timeline:GetMarkers()
-        stats.deleted = utils.countMarkers(existingMarkers)
-        deleteAllMarkers(timeline)
+    if overwrite and next(original) then
+        local ok, cleared = pcall(timeline.DeleteMarkersByColor, timeline, "All")
+        if not ok or not cleared then
+            stats.errors = stats.errors + 1
+            utils.printError("Could not clear the existing markers")
+            restoreMarkers(timeline, original)
+            return stats
+        end
+        stats.deleted = utils.countMarkers(original)
     end
 
-    -- Get existing markers for conflict checking
-    local existingMarkers = {}
-    if not overwriteMode then
-        existingMarkers = timeline:GetMarkers() or {}
-    end
+    local addedFrames = {}
+    for _, entry in ipairs(planned) do
+        local frame = entry.frame
+        -- After an overwrite's clear the timeline is empty: nothing can conflict
+        local existing = not overwrite and original[frame]
 
-    -- Process each source marker
-    for sourceFrame, markerData in pairs(sourceMarkers) do
-        -- Convert frame number
-        local destFrame = convertFrame(sourceFrame, srcFrameRate, destFrameRate,
-                                      frameConversion, srcStart, destStart)
-
-        -- Check for conflict
-        local hasConflict = existingMarkers[destFrame] ~= nil
-
-        if hasConflict and not overwriteMode then
+        if existing then
             if conflictMode == "SKIP" then
                 stats.skipped = stats.skipped + 1
                 goto continue
-            elseif conflictMode == "OVERWRITE" then
-                -- Delete existing marker first
-                timeline:DeleteMarkerAtFrame(destFrame)
-                stats.overwritten = stats.overwritten + 1
+            end
+            -- Replace: the frame has to be free before AddMarker accepts it
+            local ok, removed = pcall(timeline.DeleteMarkerAtFrame, timeline, frame)
+            if not ok or not removed then
+                stats.errors = stats.errors + 1
+                goto continue
             end
         end
 
-        -- Add the marker. AddMarker rejects by RETURNING false (occupied
-        -- frame, empty name), not by erroring - check both
-        local okCall, added = pcall(function()
-            return timeline:AddMarker(
-                destFrame,
-                markerData.color or "Red",
-                markerData.name or "",
-                markerData.note or "",
-                markerData.duration or 1,
-                markerData.customData or ""
-            )
-        end)
-
-        if okCall and added then
+        if addMarker(timeline, frame, entry.marker, entry.duration) then
             stats.added = stats.added + 1
+            addedFrames[#addedFrames + 1] = frame
+            if existing then
+                stats.overwritten = stats.overwritten + 1
+            end
+        elseif overwrite then
+            -- Resolve refused a marker that passed the checks above: take the
+            -- new markers off and put the old ones back, rather than leave
+            -- the timeline half replaced
+            for _, added in ipairs(addedFrames) do
+                pcall(timeline.DeleteMarkerAtFrame, timeline, added)
+            end
+            local restored = restoreMarkers(timeline, original)
+            utils.printError("Overwrite failed while adding markers"
+                .. (restored and "; the existing markers were put back" or ""))
+            stats.added, stats.deleted, stats.errors = 0, 0, stats.errors + 1
+            return stats
         else
             stats.errors = stats.errors + 1
+            -- The marker this one was replacing is already deleted: put it back
+            if existing and not addMarker(timeline, frame, existing) then
+                utils.printError(string.format("  Lost marker at frame %d: %s", frame, tostring(existing.name)))
+            end
         end
 
         ::continue::
@@ -221,7 +279,6 @@ local function copyMarkersFromSelection(project, mediaPool, ui, dispatcher)
     -- Store in module variables
     copiedMarkers = markers
     sourceFrameRate = timeline:GetSetting("timelineFrameRate")
-    sourceTimelineStart = timeline:GetStartFrame()
 
     -- Update session stats
     sessionStats.copiesPerformed = sessionStats.copiesPerformed + 1
@@ -272,38 +329,37 @@ local function pasteMarkersToSelection(project, mediaPool, ui, dispatcher, overw
         totalItems = #selected
     })
 
+    if progress then progress.show() end
+    for i, item in ipairs(selected) do
+        local timeline = item.timeline
+        local timelineName = item.name
+
+        -- Update progress before processing
+        if progress then progress.update(i, timelineName, string.format('[%d/%d] %s', i, #selected, timelineName)) end
+
+        -- No UI switching needed - AddMarker, GetMarkers, and DeleteMarkerAtFrame
+        -- all work directly on timeline objects without setCurrentTimeline
+
+        -- Process the timeline
+        local stats = processTimelineMarkers(
+            timeline, copiedMarkers, overwriteMode, conflictMode, frameConversion,
+            sourceFrameRate
+        )
+
+        -- Accumulate stats
+        totalStats.added = totalStats.added + stats.added
+        totalStats.skipped = totalStats.skipped + stats.skipped
+        totalStats.overwritten = totalStats.overwritten + stats.overwritten
+        totalStats.deleted = totalStats.deleted + stats.deleted
+        totalStats.errors = totalStats.errors + stats.errors
+
+        -- Update progress with result
+        local resultMsg = utils.statusLine(stats.errors > 0 and "WARN" or "OK", string.format('Added: %d | Skipped: %d | Errors: %d',
+                                      stats.added, stats.skipped, stats.errors))
+        if progress then progress.update(i, timelineName, resultMsg) end
+    end
+
     if progress then
-        progress.show()
-
-        for i, item in ipairs(selected) do
-            local timeline = item.timeline
-            local timelineName = item.name
-
-            -- Update progress before processing
-            progress.update(i, timelineName, string.format('[%d/%d] %s', i, #selected, timelineName))
-
-            -- No UI switching needed - AddMarker, GetMarkers, and DeleteMarkerAtFrame
-            -- all work directly on timeline objects without setCurrentTimeline
-
-            -- Process the timeline
-            local stats = processTimelineMarkers(
-                timeline, copiedMarkers, overwriteMode, conflictMode, frameConversion,
-                sourceFrameRate, sourceTimelineStart
-            )
-
-            -- Accumulate stats
-            totalStats.added = totalStats.added + stats.added
-            totalStats.skipped = totalStats.skipped + stats.skipped
-            totalStats.overwritten = totalStats.overwritten + stats.overwritten
-            totalStats.deleted = totalStats.deleted + stats.deleted
-            totalStats.errors = totalStats.errors + stats.errors
-
-            -- Update progress with result
-            local resultMsg = utils.statusLine("OK", string.format('Added: %d | Skipped: %d | Errors: %d',
-                                          stats.added, stats.skipped, stats.errors))
-            progress.update(i, timelineName, resultMsg)
-        end
-
         -- Final update
         local completeMsg = string.format('Complete: Added: %d | Skipped: %d | Errors: %d',
                                         totalStats.added, totalStats.skipped, totalStats.errors)
@@ -321,7 +377,8 @@ local function pasteMarkersToSelection(project, mediaPool, ui, dispatcher, overw
 
     -- Console output
     local operation = overwriteMode and "Overwrote" or "Pasted"
-    utils.printSuccess(string.format("%s markers to %d timeline(s)", operation, #selected))
+    local report = totalStats.errors > 0 and utils.printWarning or utils.printSuccess
+    report(string.format("%s markers to %d timeline(s), %d error(s)", operation, #selected, totalStats.errors))
     if overwriteMode then
         print(string.format("  Deleted: %d | Added: %d | Errors: %d",
                            totalStats.deleted, totalStats.added, totalStats.errors))
