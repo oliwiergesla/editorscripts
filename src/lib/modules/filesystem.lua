@@ -45,8 +45,8 @@ function FileSystem.directoryExists(path)
 end
 
 -- Join two path segments with the platform separator (trims stray separators
--- at the joint). Uses package.config rather than FuPLATFORM_* globals so it
--- also works under bare fuscript, where those globals are absent.
+-- at the joint). Uses package.config, which every Lua host sets, so it does
+-- not depend on Fusion's FuPLATFORM_* globals.
 function FileSystem.joinPath(a, b)
     local sep = package.config:sub(1, 1)
     return (a:gsub("[/\\]+$", "")) .. sep .. (b:gsub("^[/\\]+", ""))
@@ -1052,69 +1052,65 @@ local function getUserSettingsPath()
     return FileSystem.joinPath(dataDir, "user_preferences.json"), nil
 end
 
--- Get hardcoded default settings (no external file needed)
-local function getDefaultSettings()
-    return {}
+-- Suffix of the copy loadSettings keeps of a settings file it cannot read
+local CORRUPT_SUFFIX = ".corrupt"
+
+-- One copy and one warning per run: a script loads the settings several times
+local unreadableSettingsReported = false
+
+-- Keep a settings file that cannot be read. Every script shares this one
+-- file, so the next save would replace all of their settings with a single
+-- script's section; the copy is what they can be recovered from.
+local function keepUnreadableSettings(path, reason)
+    if unreadableSettingsReported then
+        return
+    end
+    unreadableSettingsReported = true
+
+    local copyPath = path .. CORRUPT_SUFFIX
+    local copied, copyErr = FileSystem.copyFile(path, copyPath)
+    if copied then
+        print("[WARN] Saved preferences could not be read (" .. reason .. "). A copy was kept at "
+            .. copyPath .. ". Starting from the defaults.")
+    else
+        print("[WARN] Saved preferences could not be read (" .. reason .. ") and no copy could be kept: "
+            .. tostring(copyErr))
+    end
 end
 
--- Deep merge two tables (userSettings overwrites defaultSettings)
-local function mergeTables(defaults, overrides)
-    if not defaults then return overrides or {} end
-    if not overrides then return defaults end
-
-    local result = {}
-
-    -- Copy all values from defaults
-    for k, v in pairs(defaults) do
-        if type(v) == "table" then
-            result[k] = mergeTables(v, nil)  -- Deep copy
-        else
-            result[k] = v
-        end
-    end
-
-    -- Override with user settings
-    for k, v in pairs(overrides) do
-        if type(v) == "table" and type(result[k]) == "table" then
-            result[k] = mergeTables(result[k], v)  -- Recursive merge
-        else
-            result[k] = v
-        end
-    end
-
-    return result
-end
-
--- Load settings from JSON file
--- Returns: settings table or nil, error
+-- Load the settings every script shares (user_preferences.json).
+-- A missing or empty file is a first run and gives an empty table. A file
+-- that does not hold a JSON object is copied aside first (see
+-- keepUnreadableSettings), then gives an empty table as well.
+-- Returns: settings table, nil (never fails)
 function FileSystem.loadSettings()
-    -- Get hardcoded defaults
-    local defaults = getDefaultSettings()
-
-    -- Try to load user settings
     local userPath = getUserSettingsPath()
-
     if not userPath then
-        -- If we can't locate the script's data folder, just use defaults
-        return defaults, nil
+        -- The script's data folder cannot be located, so nothing was saved
+        return {}, nil
     end
 
     local userFile = io.open(userPath, "r")
+    if not userFile then
+        return {}, nil
+    end
+    local content = userFile:read("*all")
+    userFile:close()
 
-    if userFile then
-        local content = userFile:read("*all")
-        userFile:close()
-
-        local userSettings, err = decodeJSON(content)
-        if userSettings then
-            -- Merge user settings over defaults
-            return mergeTables(defaults, userSettings), nil
-        end
-        -- If user settings are corrupted, just use defaults
+    if not content or not content:find("%S") then
+        return {}, nil
     end
 
-    -- No user settings or failed to load, return defaults
-    return defaults, nil
+    -- Only a table can hold the per-script sections: a file that parses to a
+    -- lone value (true, a number, a string) is as unusable as one that does
+    -- not parse
+    local userSettings, parseErr = decodeJSON(content)
+    if type(userSettings) == "table" then
+        return userSettings, nil
+    end
+
+    keepUnreadableSettings(userPath, parseErr or "not a JSON object")
+    return {}, nil
 end
 
 -- Save settings to user preferences file
