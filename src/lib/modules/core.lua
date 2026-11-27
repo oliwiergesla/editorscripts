@@ -32,7 +32,7 @@ Core.PATH_SEP = Core.IS_WINDOWS and '\\' or '/'
 -- MODIFIER KEY CODES
 -- ============================================================================
 
--- Key codes for modifier keys (Qt-based, used by Fusion UIManager)
+-- Key codes as ev.Key reports them (Qt-based, used by Fusion UIManager)
 -- Note: On macOS, Command key reports as Control (0x1000021) in Fusion
 Core.KEY_CODES = {
     CMD = 0x1000021,     -- 16777249 (Command on Mac maps to Control in Fusion)
@@ -41,6 +41,8 @@ Core.KEY_CODES = {
     OPT = 0x1000023,     -- 16777251 (Option/Alt key)
     ALT = 0x1000023,     -- 16777251 (Alias for OPT - Windows terminology)
     META = 0x1000022,    -- 16777250 (Meta/Windows key - may not fire on Mac)
+    BACKSPACE = 0x1000003,   -- 16777219 (the key labelled "delete" on a Mac keyboard)
+    DELETE = 0x1000007,      -- 16777223 (forward delete: fn + delete on a Mac laptop)
 }
 
 -- ============================================================================

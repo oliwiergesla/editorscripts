@@ -26,11 +26,20 @@ local SCRIPT_INFO = {
           time, grouped by project, by day or by page, and sorted by time
           worked, by the day a project was started or by name. Projects
           under a chosen number of minutes can be left out of the table
+        - Deleting time: grouped by project, select projects or the
+          timelines under them and press Command-Delete. Their time in the
+          period shown leaves the logs and is kept in a Deleted folder
+          inside the log folder
+        - Merging projects: select two or more projects and click Merge to
+          put all their time under one name, for a project that was renamed
+          along the way. The rows as they were are kept in a Merged folder
         - Export page: for the same periods, one small summary file (hours
           per day, project, timeline and page) and one file of every row,
           written to a folder chosen at export. The page shows what the
           period holds before anything is written
-        - The window can be resized, and opens at the size it was left at
+        - The window can be resized and the columns of its table dragged
+          wider or narrower: it opens with the size and the column widths
+          it was left with
         - Crash safe: the open span is journaled every few seconds and
           recovered on the next start
         - Automatic start: Enable Automatic Logging writes a small startup
@@ -92,21 +101,32 @@ local STYLES, COLORS = utils.STYLES, utils.COLORS
 local CONFIG = {
     DIALOG_WIDTH = 800,             -- the width the window opens at, and its minimum
     DIALOG_FALLBACK_HEIGHT = 520,   -- only used if the page heights cannot be read
-    DIALOG_MAX_EXTRA_WIDTH = 120,   -- how much wider than that the window can be dragged
+    DIALOG_MAX_EXTRA_WIDTH = 400,   -- how much wider than that the window can be dragged
     DIALOG_MAX_EXTRA_HEIGHT = 300,  -- and how much taller
     REPORT_TREE_HEIGHT = 300,       -- Hours page: height of the table when the window opens
     REPORT_TREE_MIN_HEIGHT = 240,   -- ...and the least it gives up to the logging banner above it
     REPORT_VALUE_WIDTH = 68,        -- Hours page: width of each of the five hours columns
     REPORT_STARTED_WIDTH = 86,      -- Hours page: width of the Started column, when it shows
+    REPORT_EDGE_WIDTH = 24,         -- Hours page: what the table's frame and scroll bar take of its width
+    REPORT_NAME_MIN_WIDTH = 80,     -- Hours page: the least the name column is given
+    REPORT_COLUMN_MIN_WIDTH = 24,   -- Hours page: a remembered column width is kept between these two
+    REPORT_COLUMN_MAX_WIDTH = 2000,
     REPORT_MAX_ROWS = 200,          -- Hours page: rows listed before the rest is folded into one
+    REPORT_ROW_HEIGHT = 22,         -- Hours page: height of a row of the table, set through its style sheet
+    REPORT_HEADER_HEIGHT = 25,      -- ...and of its headings
+    REPORT_FRAME_HEIGHT = 2,        -- ...and what its border takes, top and bottom together
+    MERGE_BUTTON_WIDTH = 96,        -- Hours page: the Merge button beside the total, while it shows
 
     POLL_S = 5,                     -- logger sample interval
+    STOP_CHECK_S = 0.1,             -- between samples the logger looks for a stop or a pause this often
+    PAUSE_CHECK_S = 0.05,           -- ...and while a pause lasts, both sides look this often
     CHECKPOINT_S = 900,             -- flush an unchanged span to the CSV this often
     GAP_S = 120,                    -- unexplained hole between polls: credit nothing
     WAKE_INPUT_SLACK_S = 2,         -- input this close before a wake counts as "since the wake"
     QUIET_S = 15,                   -- no API calls this long after a project closes or a quit begins
     HEARTBEAT_FRESH_S = 20,         -- heartbeat younger than this = logger alive
     HUNG_AFTER_S = 90,              -- heartbeat older than this = kill before respawn
+    PAUSE_EXPIRES_S = 120,          -- a pause older than this was left by a window that died
     LOG_MAX_BYTES = 262144,
     MAX_PENDING_ROWS = 5000,        -- rows held while the log folder is unavailable
     TAIL_BYTES = 8192,              -- CSV tail scanned to avoid duplicate recovery rows
@@ -122,6 +142,9 @@ local CONFIG = {
     NO_PROJECT_NAME = "Untitled Project",   -- Resolve's empty placeholder project
     DEFAULT_LOG_FOLDER = "Resolve Time Tracker",    -- inside Documents, until another folder is chosen
     EXPORT_FOLDER = "Exports",              -- inside the log folder: where "export" writes without a folder
+    DELETED_FOLDER = "Deleted",             -- inside the log folder: where deleted rows are kept
+    MERGED_FOLDER = "Merged",               -- inside the log folder: merged rows as they were before
+    DIALOG_MAX_NAMES = 6,                   -- names listed in a delete or merge dialog before "and N more"
 }
 
 local SETTINGS_KEY = "timeTracker"
@@ -170,8 +193,8 @@ End reasons: change (state, timeline or page changed), checkpoint (periodic
 flush of a long span), midnight (span split at 00:00), project_closed (the
 project was closed or switched), resolve_exit (Resolve quit or crashed),
 sleep (the computer slept), gap (the logger was not sampling), stopped
-(logging was turned off), recovered (the logger itself died and the span was
-restored from its journal).
+(logging was turned off, or paused while time was deleted), recovered (the
+logger itself died and the span was restored from its journal).
 
 Rules that always hold:
 
@@ -236,6 +259,22 @@ work in progress is written within 15 minutes.
 
 Every row of the daily time files, and of the daily render files, for the
 period in one file. Same columns as the daily files.
+
+## Deleted
+
+Time deleted on the Hours page of the Time Tracker window is moved here, into
+files named like the daily files it came from. Nothing reads this folder: the
+Hours page and exports leave it out. To put time back, quit Resolve and move
+the lines into the daily file of the same name. The folder can be emptied at
+any time.
+
+## Merged
+
+When projects are merged on the Hours page of the Time Tracker window, their
+rows take one project name. The rows as they were before are copied here
+first, into files named like the daily files. Nothing reads this folder. It
+is there so a merge can be put right by hand, and it can be emptied at any
+time.
 ]==]
 
 -- ============================================================================
@@ -325,6 +364,14 @@ end
 
 local function parentDir(path)
     return path:match("^(.*)[/\\][^/\\]+[/\\]?$")
+end
+
+-- Seconds on a clock that keeps running while Resolve works, for timing
+local function clockNow()
+    if bmd and bmd.gettime then
+        return bmd.gettime()
+    end
+    return os.clock()
 end
 
 -- Run a shell command and return its stdout (nil if it could not start)
@@ -455,6 +502,14 @@ local function normalizeSettings(raw)
         return math.max(0, math.floor(tonumber(value) or 0))
     end
     local sorts = type(raw.reportSort) == "table" and raw.reportSort or {}
+    local widths = type(raw.columnWidths) == "table" and raw.columnWidths or {}
+    local function columnWidth(value)
+        local width = pixels(value)
+        if width == 0 then
+            return 0
+        end
+        return math.max(CONFIG.REPORT_COLUMN_MIN_WIDTH, math.min(CONFIG.REPORT_COLUMN_MAX_WIDTH, width))
+    end
     return {
         outputDir = text(raw.outputDir),            -- empty: the default folder, see logDir
         idleMinutes = idle,
@@ -469,6 +524,12 @@ local function normalizeSettings(raw)
         },
         windowWidth = pixels(raw.windowWidth),      -- the size the window was left at; 0: its normal size
         windowHeight = pixels(raw.windowHeight),
+        columnWidths = {                            -- Hours page: the column widths the table was left with
+            afterName = columnWidth(widths.afterName),  -- (see reportLayout); 0: the normal width
+            started = columnWidth(widths.started),
+            work = columnWidth(widths.work), active = columnWidth(widths.active),
+            render = columnWidth(widths.render), idle = columnWidth(widths.idle),
+        },
     }
 end
 
@@ -1078,8 +1139,10 @@ end
 -- ============================================================================
 
 -- Heartbeat line, rewritten by the logger every poll:
---   "<epoch> run <session>"   tracking a project
---   "<epoch> wait <session>"  alive, but no project is open
+--   "<epoch> run <session>"     tracking a project
+--   "<epoch> wait <session>"    alive, but no project is open
+--   "<epoch> paused <session>"  alive, its open time written, waiting for
+--                               the window to be done with the daily files
 local function readHeartbeat(P)
     local text = readFile(P.heartbeat)
     if not text then
@@ -1100,18 +1163,63 @@ local function writeHeartbeat(P, marker, extra)
     end
 end
 
--- "run" or "wait" while a logger is alive, nil otherwise. Second value:
--- the session ID.
+-- "run", "wait" or "paused" while a logger is alive, nil otherwise. Second
+-- value: the session ID.
 local function loggerState(P)
     local beat = readHeartbeat(P)
     if not beat then
         return nil, nil
     end
     local age = os.time() - beat.stamp
-    if age >= 0 and age < CONFIG.HEARTBEAT_FRESH_S and (beat.marker == "run" or beat.marker == "wait") then
+    if age >= 0 and age < CONFIG.HEARTBEAT_FRESH_S
+        and (beat.marker == "run" or beat.marker == "wait" or beat.marker == "paused") then
         return beat.marker, beat.extra
     end
     return nil, nil
+end
+
+-- What the stop file asks for: "stop" (logging is switched off), "pause"
+-- (the window wants the daily files to itself for a moment, to delete rows)
+-- or nil when there is none. The file's one line is the time it was written,
+-- then the word "pause" for a pause. Either one makes a running logger close
+-- its span and write it; on a stop it then exits, on a pause it waits (see
+-- sitOutPause). A pause older than PAUSE_EXPIRES_S was left behind by a
+-- window that died before it could end it: it is cleared here, because
+-- nothing else would ever switch logging back on.
+local function stopRequest(P)
+    local text = readFile(P.stop)
+    if not text then
+        return nil
+    end
+    local stamp, kind = text:match("^(%d+) ?(%a*)")
+    if kind ~= "pause" then
+        return "stop"
+    end
+    if os.time() - tonumber(stamp) > CONFIG.PAUSE_EXPIRES_S then
+        os.remove(P.stop)
+        return nil
+    end
+    return "pause"
+end
+
+-- The logger's side of a pause. Its open time is written by now. It says so
+-- in the heartbeat, which is what the window waits for, and stays alive
+-- until the stop file is gone (taken away by the window, or run out, see
+-- stopRequest) or has become a stop. Nothing here touches the daily files or
+-- Resolve. Returns what the stop file asks for after that: nil to go on
+-- logging, "stop" to exit.
+local function sitOutPause(P, session)
+    local beatEvery = math.max(1, math.floor(1 / CONFIG.PAUSE_CHECK_S + 0.5))  -- about once a second
+    local request, steps = "pause", 0
+    while request == "pause" do
+        if steps % beatEvery == 0 then
+            writeHeartbeat(P, "paused", session)    -- kept fresh: a silent logger counts as stuck
+        end
+        steps = steps + 1
+        utils.sleep(CONFIG.PAUSE_CHECK_S)
+        request = stopRequest(P)
+    end
+    return request
 end
 
 -- Shell command that force-quits this copy's logger. pkill -f takes a
@@ -1434,7 +1542,14 @@ local function runLogger(P)
 
     capBootLog(P)
 
-    if utils.fileExists(P.stop) then
+    -- A pause is short: wait it out, so that logging comes back by itself
+    -- even when the window that asked for it is gone
+    local request = stopRequest(P)
+    while request == "pause" do
+        utils.sleep(CONFIG.STOP_CHECK_S)
+        request = stopRequest(P)
+    end
+    if request then
         return finish("Logging is switched off; logger not started")
     end
 
@@ -1558,6 +1673,22 @@ local function runLogger(P)
         SCRIPT_INFO.NAME, SCRIPT_INFO.VERSION, session, logDir(settings)))
 
     while true do
+        -- Paused by the window while it changes rows in the daily files:
+        -- write the open time out, say so and wait, without exiting. The
+        -- engine, the render jobs and the connection to Resolve are kept,
+        -- and the next sample opens a new span.
+        if stopRequest(P) == "pause" then
+            local pausedAt = os.time()
+            queueTime(engineClose(engine, pausedAt, "stopped"))
+            commit(pausedAt)
+            log.write("Paused on request")
+            if sitOutPause(P, session) == "stop" then
+                return closeAndLeave(os.time(), "stopped", "Stopped on request; session " .. session .. " closed")
+            end
+            writeHeartbeat(P, tracking and "run" or "wait", session)  -- the window waits for this
+            log.write("Logging again")
+        end
+
         local t = os.time()
         local osSample = sampleOS()
         local wasTracking = tracking
@@ -1570,8 +1701,9 @@ local function runLogger(P)
                 "Resolve exited; session " .. session .. " closed")
         end
 
-        -- Switched off from the dialog
-        if utils.fileExists(P.stop) then
+        -- Switched off from the dialog. (A pause that arrives here is taken
+        -- at the top of the next round, which the sleep below goes to at once.)
+        if stopRequest(P) == "stop" then
             return closeAndLeave(t, "stopped", "Stopped on request; session " .. session .. " closed")
         end
 
@@ -1653,7 +1785,13 @@ local function runLogger(P)
         if pollCount % 720 == 0 then
             log.rotate()
         end
-        utils.sleep(CONFIG.POLL_S)
+        -- Short steps, so a stop or a pause is answered at once
+        for _ = 1, math.floor(CONFIG.POLL_S / CONFIG.STOP_CHECK_S + 0.5) do
+            if utils.fileExists(P.stop) then
+                break
+            end
+            utils.sleep(CONFIG.STOP_CHECK_S)
+        end
     end
 end
 
@@ -2084,6 +2222,176 @@ local function mergeLogFiles(files, header, outPath, onRow)
     return count, nil
 end
 
+-- Where deleted rows are kept, inside the log folder. Daily files are only
+-- ever looked for in the log folder itself, so nothing reads it.
+local function deletedDir(outputDir)
+    return utils.joinPath(outputDir, CONFIG.DELETED_FOLDER)
+end
+
+-- True when a line of a daily file (kind "time" or "renders") is a row of
+-- one of the targets:
+-- { projects = { [project] = true }, timelines = { [project] = { [timeline] = true } } }.
+-- Both kinds carry the project in field 6 and the timeline in field 7. A
+-- time line is a row exactly when addToReport counts it, so what the Hours
+-- page shows is what can be deleted; anything less (a line torn by a crash)
+-- is never a target and stays where it is.
+local function isDeleteTarget(targets, fields, kind)
+    if kind == "time" then
+        if not fields[1] or not tonumber(fields[4]) or not fields[5] or fields[5] == "" then
+            return false
+        end
+    elseif #fields < 7 then
+        return false
+    end
+    local project, timeline = fields[6] or "", fields[7] or ""
+    if targets.projects[project] then
+        return true
+    end
+    local timelines = targets.timelines[project]
+    return timelines ~= nil and timelines[timeline] == true
+end
+
+-- Where the rows as they were before a merge are kept, inside the log folder
+local function mergedDir(outputDir)
+    return utils.joinPath(outputDir, CONFIG.MERGED_FOLDER)
+end
+
+-- Change the rows of some projects, or of single timelines inside a project
+-- (targets, see isDeleteTarget), in the daily files of a range of days (nil,
+-- nil: all of them): time rows and render rows alike. change says what
+-- happens to a row:
+--   { folder = <name> }                    it leaves the daily file
+--   { folder = <name>, project = <new> }   it takes another project name
+-- folder names a folder inside the log folder. Every row is appended to the
+-- file of the same name in there first, as the text it was, and only then
+-- does the daily file change, so a failure in between leaves a row in both
+-- places and never in neither. Rows that are not targets keep their exact
+-- text and their place. A daily file left without rows is removed: a file
+-- with only its header would still count as a logged day.
+-- Nothing else may write to the daily files meanwhile; the window pauses the
+-- logger around this call.
+-- Returns { rows, renderRows, seconds = { state = seconds }, files, dir },
+-- and an error as second value when it had to stop early: the counts then
+-- say how far it got.
+local function rewriteLoggedTime(outputDir, fromDay, toDay, targets, change)
+    local result = { rows = 0, renderRows = 0, seconds = {}, files = 0,
+        dir = utils.joinPath(outputDir, change.folder) }
+    for _, kind in ipairs({ "time", "renders" }) do
+        local files, listErr = listLogFiles(outputDir, kind, fromDay, toDay)
+        if not files then
+            return result, listErr
+        end
+        for _, file in ipairs(files) do
+            local header = kind == "time" and TIME_HEADER or RENDER_HEADER
+            local lines, taken, takenSeconds = {}, {}, {}
+            local isFirstLine = true
+            for line in (readFile(file.path) or ""):gmatch("[^\r\n]+") do
+                if isFirstLine and line:sub(1, 5) == "date," then
+                    header = line   -- the file's own header goes back as it was
+                else
+                    local fields = parseCsvLine(line)
+                    if isDeleteTarget(targets, fields, kind) then
+                        taken[#taken + 1] = line
+                        takenSeconds[#takenSeconds + 1] = { state = fields[5], seconds = tonumber(fields[4]) or 0 }
+                        if change.project then
+                            fields[6] = change.project
+                            lines[#lines + 1] = csvLine(fields)
+                        end
+                    else
+                        lines[#lines + 1] = line
+                    end
+                end
+                isFirstLine = false
+            end
+
+            if #taken > 0 then
+                utils.createDirectory(result.dir)
+                local keptPath = utils.joinPath(result.dir, file.date .. "_" .. kind .. ".csv")
+                local copied, copyErr = appendCsv(keptPath, header, table.concat(taken, "\n"))
+                if not copied then
+                    return result, copyErr
+                end
+                local rewritten, rewriteErr
+                if #lines == 0 then
+                    rewritten, rewriteErr = os.remove(file.path)
+                else
+                    rewritten, rewriteErr = writeFileAtomic(file.path,
+                        header .. "\n" .. table.concat(lines, "\n") .. "\n")
+                end
+                if not rewritten then
+                    return result, "Could not rewrite " .. file.path .. ": " .. tostring(rewriteErr)
+                end
+
+                result.files = result.files + 1
+                if kind == "time" then
+                    result.rows = result.rows + #taken
+                    for _, row in ipairs(takenSeconds) do
+                        result.seconds[row.state] = (result.seconds[row.state] or 0) + row.seconds
+                    end
+                else
+                    result.renderRows = result.renderRows + #taken
+                end
+            end
+        end
+    end
+    return result, nil
+end
+
+-- Take rows out of the daily files of a range of days. They are kept in the
+-- Deleted folder.
+local function deleteLoggedTime(outputDir, fromDay, toDay, targets)
+    return rewriteLoggedTime(outputDir, fromDay, toDay, targets, { folder = CONFIG.DELETED_FOLDER })
+end
+
+-- Put every row of some projects under one project name, in all daily
+-- files. Rows that already carry the name are left alone; the others are
+-- kept, as they were, in the Merged folder.
+local function mergeLoggedTime(outputDir, projects, name)
+    local targets = { projects = {}, timelines = {} }
+    for _, project in ipairs(projects) do
+        if project ~= name then
+            targets.projects[project] = true
+        end
+    end
+    return rewriteLoggedTime(outputDir, nil, nil, targets, { folder = CONFIG.MERGED_FOLDER, project = name })
+end
+
+-- Of some project names, the one that was logged last: the project the
+-- logger is in right now (journal, from a running logger) when it is one of
+-- them, else the one with the last row in the daily files. One pass over the
+-- whole log folder. Falls back to the first name given.
+local function latestProject(outputDir, projects, journal)
+    local wanted = {}
+    for _, project in ipairs(projects) do
+        wanted[project] = true
+    end
+    local open = openSpan(journal)
+    if open and wanted[open.project] then
+        return open.project
+    end
+    local latest = nil
+    if utils.directoryExists(outputDir) then
+        -- Files come oldest first and rows in the order they were written
+        eachLogRow(listLogFiles(outputDir, "time", nil, nil) or {}, function(line)
+            local fields = parseCsvLine(line)
+            local project = fields[6] or ""
+            if fields[1] and fields[1] ~= "" and wanted[project] then
+                latest = project
+            end
+        end)
+    end
+    return latest or projects[1]
+end
+
+-- Every state of a seconds table added up: all the time that was logged
+local function loggedSeconds(seconds)
+    local total = 0
+    for _, value in pairs(seconds) do
+        total = total + value
+    end
+    return total
+end
+
 local function hoursText(seconds)
     return string.format("%.3f", (seconds or 0) / 3600)
 end
@@ -2274,7 +2582,7 @@ local function getStatus(P, hookPath, prefs)
         otherCopy = owner == "other",                   -- another copy of the script owns the hook
         otherDir = otherDataDir and parentDir(otherDataDir) or nil,
         running = state == "run",
-        waiting = state == "wait",
+        waiting = state == "wait" or state == "paused",   -- paused: for a moment, by a window changing rows
         since = hh and (hh .. ":" .. mm) or nil,
         apiDown = alive and live.apiUp == false,
         outputError = alive and live.outputError or nil,
@@ -2309,37 +2617,84 @@ end
 -- INSTALL / UNINSTALL
 -- ============================================================================
 
--- Sleep in half-second steps until check() is true or time is up
-local function waitFor(seconds, check)
+-- Sleep in short steps (step seconds, a tenth when left out) until check()
+-- is true or time is up
+local function waitFor(seconds, check, step)
+    step = step or 0.1
     local waited = 0
     while waited < seconds do
         if check() then
             return true
         end
-        utils.sleep(0.5)
-        waited = waited + 0.5
+        utils.sleep(step)
+        waited = waited + step
     end
     return check()
+end
+
+-- Write the stop file (see stopRequest): a stop, or with marker "pause" a
+-- pause, which runs out by itself
+local function writeStopFile(P, marker)
+    local f = io.open(P.stop, "wb")
+    if f then
+        f:write(tostring(os.time()), marker and (" " .. marker) or "", "\n")
+        f:close()
+    end
+end
+
+-- Force-quit a logger that does not answer: it is stuck in a call. Its
+-- journal is at most one poll old and is recovered by the caller or by the
+-- next logger.
+local function killLogger(P)
+    os.execute(killCommand(P) .. " >/dev/null 2>&1")
+    os.remove(P.heartbeat)
 end
 
 -- Ask a running logger to close its span and exit. The stop file is left
 -- in place; callers remove it once they are done.
 local function stopLogger(P)
-    local f = io.open(P.stop, "wb")
-    if f then
-        f:write(tostring(os.time()), "\n")
-        f:close()
-    end
+    writeStopFile(P)
     if not loggerState(P) then
         return
     end
-    if waitFor(CONFIG.POLL_S + 5, function() return not loggerState(P) end) then
-        return
+    if not waitFor(CONFIG.POLL_S + 5, function() return not loggerState(P) end) then
+        killLogger(P)
     end
-    -- Not answering: it is stuck in a call. Its journal is at most one poll
-    -- old and is recovered by the caller or by the next logger.
-    os.execute(killCommand(P) .. " >/dev/null 2>&1")
-    os.remove(P.heartbeat)
+end
+
+-- Ask the logger to step aside while the daily files change: it writes its
+-- open time and waits (see sitOutPause). The pause file is left in place;
+-- resumeLogger or startLogger takes it away. Returns
+--   "paused"  the logger has stepped aside and is still running
+--   "gone"    no logger is running now: there was none, it was one from
+--             before pauses were sat out (those exit instead), or it did
+--             not answer and was killed
+local function pauseLogger(P)
+    writeStopFile(P, "pause")
+    local answer = nil
+    local answered = waitFor(CONFIG.POLL_S + 5, function()
+        local state = loggerState(P)
+        if state == "paused" then
+            answer = "paused"
+        elseif not state then
+            answer = "gone"
+        end
+        return answer ~= nil
+    end, CONFIG.PAUSE_CHECK_S)
+    if not answered then
+        killLogger(P)
+        answer = "gone"
+    end
+    return answer
+end
+
+-- End a pause that the logger sat out. True once it is logging again.
+local function resumeLogger(P)
+    os.remove(P.stop)
+    return waitFor(2, function()
+        local state = loggerState(P)
+        return state == "run" or state == "wait"
+    end, CONFIG.PAUSE_CHECK_S)
 end
 
 -- Start a fresh logger now (enabling does not wait for the next launch)
@@ -2350,7 +2705,11 @@ local function startLogger(P)
     if not execSucceeded(code) then
         return nil, "Could not start the logger process."
     end
-    if waitFor(15, function() return loggerState(P) ~= nil end) then
+    local function running()
+        local state = loggerState(P)
+        return state == "run" or state == "wait"
+    end
+    if waitFor(15, running) then
         waitFor(3, function() return loggerState(P) == "run" end)  -- let it pick up the open project
         return true, nil
     end
@@ -2531,6 +2890,372 @@ local function totalLines(report, hidden, hideMinutes)
     return line, table.concat(notes, " ")
 end
 
+-- One line in the logger's log, written by the window: what was asked to be
+-- deleted, by which way in, and what came of it. Time leaving the logs is
+-- worth a record, and the Console is gone once Resolve quits.
+local function logFromWindow(P, message)
+    local file = P.log and io.open(P.log, "ab")
+    if file then
+        file:write(os.date("%Y-%m-%d %H:%M:%S"), "  Window: ", message, "\n")
+        file:close()
+    end
+end
+
+-- The warning shown before time is deleted. list is what goes, in table
+-- order: { { label, seconds, timeline = <set for a timeline> } }. openLabel
+-- names the entry the logger is working in right now, when there is one.
+-- Returns the text and the seconds it speaks of.
+local function deleteWarningText(list, periodLabel, openLabel)
+    local projects, timelines, seconds = 0, 0, {}
+    for _, entry in ipairs(list) do
+        if entry.timeline ~= nil then
+            timelines = timelines + 1
+        else
+            projects = projects + 1
+        end
+        for state, value in pairs(entry.seconds) do
+            seconds[state] = (seconds[state] or 0) + value
+        end
+    end
+
+    local lines = {}
+    if #list > 1 then
+        local counts = {}
+        if projects > 0 then
+            counts[#counts + 1] = projects .. (projects == 1 and " project" or " projects")
+        end
+        if timelines > 0 then
+            counts[#counts + 1] = timelines .. (timelines == 1 and " timeline" or " timelines")
+        end
+        lines[#lines + 1] = table.concat(counts, " and ")
+    end
+    for index, entry in ipairs(list) do
+        if index > CONFIG.DIALOG_MAX_NAMES then
+            lines[#lines + 1] = "and " .. (#list - CONFIG.DIALOG_MAX_NAMES) .. " more"
+            break
+        end
+        lines[#lines + 1] = shortenMiddle(entry.label, 40)
+    end
+
+    local logged, work = loggedSeconds(seconds), workSeconds(seconds)
+    local workText = formatDuration(work) .. " of it work"
+    if work <= 0 then
+        workText = "none of it work"
+    elseif work >= logged then
+        workText = "all of it work"
+    end
+    lines[#lines + 1] = string.format("%s: %s logged, %s.", periodLabel, formatDuration(logged), workText)
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "The rows move to the Deleted folder inside the log folder."
+    if openLabel then
+        lines[#lines + 1] = shortenMiddle(openLabel, 40)
+            .. " is open in Resolve, so it starts logging again from zero."
+    end
+    return table.concat(lines, "\n"), logged
+end
+
+-- What a delete takes, from the lines selected in the Hours table. placed
+-- holds one { row, rowIndex, child, childIndex } per line: row is the
+-- project's row of the view, child the timeline under it (nil when the
+-- project itself is selected). Returns
+-- { targets, list = { { label, seconds, project, timeline } }, folded }:
+-- targets is what deleteLoggedTime takes, list what the warning names, in
+-- table order. A selected project covers its own timelines. folded counts
+-- the rows that stand for several projects, which are left alone.
+local function pickDeleteTargets(placed)
+    local ordered = {}
+    for index, place in ipairs(placed) do
+        ordered[index] = place
+    end
+    table.sort(ordered, function(a, b)
+        if a.rowIndex ~= b.rowIndex then
+            return a.rowIndex < b.rowIndex
+        end
+        return (a.childIndex or 0) < (b.childIndex or 0)
+    end)
+
+    local picked = { targets = { projects = {}, timelines = {} }, list = {}, folded = 0 }
+    local projects, timelines = picked.targets.projects, picked.targets.timelines
+    for _, place in ipairs(ordered) do
+        if place.row.key == nil then
+            picked.folded = picked.folded + 1
+        elseif not place.child then
+            projects[place.row.key] = true
+        end
+    end
+    local listed = {}   -- a project once, however often it was selected
+    for _, place in ipairs(ordered) do
+        local project, child = place.row.key, place.child
+        if project == nil then
+            -- a folded row: nothing to take
+        elseif not child then
+            if not listed[project] then
+                listed[project] = true
+                picked.list[#picked.list + 1] = { label = place.row.label, seconds = place.row.seconds,
+                    project = project }
+            end
+        elseif not projects[project] then
+            timelines[project] = timelines[project] or {}
+            if not timelines[project][child.key] then
+                timelines[project][child.key] = true
+                picked.list[#picked.list + 1] = { label = place.row.label .. " / " .. child.label,
+                    seconds = child.seconds, project = project, timeline = child.key }
+            end
+        end
+    end
+    return picked
+end
+
+-- Names for a line in the log: the first few, then how many more
+local function listedNames(labels)
+    local names = {}
+    for index, label in ipairs(labels) do
+        if index > CONFIG.DIALOG_MAX_NAMES then
+            names[#names + 1] = "and " .. (#labels - CONFIG.DIALOG_MAX_NAMES) .. " more"
+            break
+        end
+        names[#names + 1] = label
+    end
+    return table.concat(names, ", ")
+end
+
+-- Run a change to the daily files with the logger out of the way. The
+-- logger appends to those files, so it steps aside meanwhile: it closes its
+-- span, writes it and waits, and goes on logging afterwards whatever
+-- happened in between (see pauseLogger). A logger that is gone by then is
+-- started again instead. logging says whether there is a logger to step
+-- aside. Returns the change's result and error, then why the logger did not
+-- come back (nil when it did, or when there was none), then how long it all
+-- took: { held = "paused" or "gone" (nil without a logger), pause, change,
+-- back }, the last three in seconds.
+local function withLoggerPaused(P, logging, change, ...)
+    local timing = { pause = 0, change = 0, back = 0 }
+    local mark = clockNow()
+    if logging then
+        timing.held = pauseLogger(P)
+        -- Rows left by a logger that had to be killed. Never while the
+        -- logger sits the pause out: its journal is its own, and reading it
+        -- back would write its running render jobs out as interrupted.
+        if timing.held == "gone" and utils.fileExists(P.journal) then
+            recoverNow(P, openLog(P))
+        end
+    end
+    timing.pause, mark = clockNow() - mark, clockNow()
+
+    local ran, result, changeErr = pcall(change, ...)
+    timing.change, mark = clockNow() - mark, clockNow()
+
+    local started, startErr = true, nil
+    if logging and not (timing.held == "paused" and resumeLogger(P)) then
+        started, startErr = startLogger(P)
+    end
+    timing.back = clockNow() - mark
+
+    if not ran then
+        result, changeErr = { rows = 0, renderRows = 0, seconds = {}, files = 0 }, tostring(result)
+    end
+    return result, changeErr, (not started) and (startErr or "The logger did not start again.") or nil, timing
+end
+
+-- A line for the log: how long a change to the daily files took (timing
+-- from withLoggerPaused), and where the time went
+local function timingLine(timing)
+    local total = timing.pause + timing.change + timing.back
+    if timing.held == "paused" then
+        return string.format("took %.2f s: logger paused in place %.2f s, files %.2f s, logger back %.2f s",
+            total, timing.pause, timing.change, timing.back)
+    elseif timing.held == "gone" then
+        return string.format("took %.2f s: logger out of the way %.2f s, files %.2f s, a new logger started %.2f s",
+            total, timing.pause, timing.change, timing.back)
+    end
+    return string.format("took %.2f s: no logger to pause, files %.2f s", total, timing.change)
+end
+
+-- Delete the time of the placed lines (see pickDeleteTargets) from the daily
+-- files of a range of days, after ask(warning text) returned true. The span
+-- the logger had open is deleted with the rest when it belongs to a deleted
+-- row (see withLoggerPaused).
+-- Returns what the window has to do: { changed = the logs were touched,
+-- note = a line for under the table, refused = a warning to show,
+-- problems = { errors to show } }, each only when it applies.
+local function deletePlaced(P, hookPath, outputDir, fromDay, toDay, periodLabel, placed, ask)
+    local picked = pickDeleteTargets(placed)
+    if #picked.list == 0 then
+        return { note = picked.folded > 0
+            and "That row stands for several projects and cannot be deleted as one." or nil }
+    end
+    local labels = {}
+    for index, entry in ipairs(picked.list) do
+        labels[index] = entry.label
+    end
+    local names = listedNames(labels)
+
+    -- Another copy's logger writes to the logs and cannot be paused from here
+    local owner = hookOwner(P, hookPath)
+    if owner == "other" then
+        local refused = "Automatic logging runs from another copy of Time Tracker. "
+            .. "Delete the time from that copy's window."
+        utils.printWarning(refused)
+        logFromWindow(P, "delete refused, logging runs from another copy: " .. names)
+        return { refused = refused }
+    end
+
+    local alive = loggerState(P) ~= nil
+    local open = alive and openSpan(utils.readJSONFile(P.journal)) or nil
+    local openLabel = nil
+    for _, entry in ipairs(picked.list) do
+        if open and entry.project == open.project
+            and (entry.timeline == nil or entry.timeline == open.timeline) then
+            openLabel = entry.label
+            break
+        end
+    end
+    local warning = deleteWarningText(picked.list, periodLabel, openLabel)
+    if not ask(warning) then
+        print("Delete cancelled")
+        logFromWindow(P, "delete cancelled: " .. names)
+        return {}
+    end
+
+    local result, deleteErr, startErr, timing = withLoggerPaused(P, owner == "this" or alive, deleteLoggedTime,
+        outputDir, fromDay, toDay, picked.targets)
+
+    local outcome = { changed = true, problems = {} }
+    local rows = result.rows + result.renderRows
+    local deleted = formatDuration(loggedSeconds(result.seconds))
+    if rows > 0 then
+        utils.printSuccess(string.format("Deleted %s from %s: %d time row(s) and %d render row(s) in %d file(s)",
+            deleted, periodLabel:lower(), result.rows, result.renderRows, result.files))
+        print("The rows are kept in: " .. tostring(result.dir))
+        outcome.note = "Deleted " .. deleted .. ". The rows are in the Deleted folder."
+    else
+        outcome.note = "Nothing was deleted: that time was not in the log files."
+    end
+    if deleteErr then
+        outcome.note = nil
+        outcome.problems[#outcome.problems + 1] = "The delete stopped early: " .. tostring(deleteErr)
+            .. (rows > 0 and (" " .. deleted .. " was deleted before that.") or "")
+    end
+    if startErr then
+        outcome.problems[#outcome.problems + 1] = startErr
+    end
+    logFromWindow(P, string.format("deleted %s from %s, %d time row(s) and %d render row(s) in %d file(s): %s",
+        rows > 0 and deleted or "nothing", periodLabel:lower(), result.rows, result.renderRows, result.files, names))
+    logFromWindow(P, timingLine(timing))
+    for _, problem in ipairs(outcome.problems) do
+        utils.printError(problem)
+        logFromWindow(P, "delete problem: " .. problem)
+    end
+    return outcome
+end
+
+-- The text of the merge dialog, above its name field. labels are the
+-- projects that become one, in table order.
+local function mergeWarningText(labels)
+    local lines = { #labels .. " projects" }
+    for index, label in ipairs(labels) do
+        if index > CONFIG.DIALOG_MAX_NAMES then
+            lines[#lines + 1] = "and " .. (#labels - CONFIG.DIALOG_MAX_NAMES) .. " more"
+            break
+        end
+        lines[#lines + 1] = shortenMiddle(label, 40)
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "All of their logged time, in every period, moves under one name. "
+        .. "The rows as they were are kept in the Merged folder inside the log folder."
+    return table.concat(lines, "\n")
+end
+
+-- Put the projects among the placed lines (see pickDeleteTargets; timelines
+-- and rows that stand for several projects do not count) under one name, in
+-- every daily file whatever period is on screen. ask(text, name) shows the
+-- dialog, its field holding the name that was logged last, and returns the
+-- name to use or nil to leave things as they are.
+-- Returns what the window has to do, as deletePlaced does.
+local function mergePlaced(P, hookPath, outputDir, placed, ask)
+    local ordered = {}
+    for index, place in ipairs(placed) do
+        ordered[index] = place
+    end
+    table.sort(ordered, function(a, b) return a.rowIndex < b.rowIndex end)
+    local projects, labels, selected = {}, {}, {}
+    for _, place in ipairs(ordered) do
+        local project = place.row.key
+        if project ~= nil and not place.child and not selected[project] then
+            selected[project] = true
+            projects[#projects + 1] = project
+            labels[#labels + 1] = place.row.label
+        end
+    end
+    if #projects < 2 then
+        return { note = "Select two or more projects to merge." }
+    end
+    local names = listedNames(labels)
+
+    -- Another copy's logger writes to the logs and cannot be paused from here
+    local owner = hookOwner(P, hookPath)
+    if owner == "other" then
+        local refused = "Automatic logging runs from another copy of Time Tracker. "
+            .. "Merge the projects from that copy's window."
+        utils.printWarning(refused)
+        logFromWindow(P, "merge refused, logging runs from another copy: " .. names)
+        return { refused = refused }
+    end
+
+    local alive = loggerState(P) ~= nil
+    local journal = alive and utils.readJSONFile(P.journal) or nil
+    local answer = ask(mergeWarningText(labels), latestProject(outputDir, projects, journal))
+    if answer == nil then
+        print("Merge cancelled")
+        logFromWindow(P, "merge cancelled: " .. names)
+        return {}
+    end
+    local typed = tostring(answer):gsub("%c", " ")  -- a name is one line of plain text
+    local name = typed:match("^%s*(.-)%s*$")
+    if name == "" then
+        logFromWindow(P, "merge without a name, nothing done: " .. names)
+        return { note = "Type the name to merge under. Nothing was merged." }
+    end
+
+    local result, mergeErr, startErr, timing = withLoggerPaused(P, owner == "this" or alive, mergeLoggedTime,
+        outputDir, projects, name)
+
+    local outcome = { changed = true, problems = {} }
+    local rows = result.rows + result.renderRows
+    if rows > 0 then
+        utils.printSuccess(string.format("Merged %d projects into %s: %d time row(s) and %d render row(s) in %d file(s)",
+            #projects, name, result.rows, result.renderRows, result.files))
+        print("The rows as they were are kept in: " .. tostring(result.dir))
+        outcome.note = string.format("Merged %d projects into %s. The rows as they were are in the Merged folder.",
+            #projects, shortenMiddle(name, 40))
+        -- A project that was renamed away and is open in Resolve goes on
+        -- being logged under the name it has there
+        local open = openSpan(journal)
+        if open and open.project ~= name and selected[open.project] then
+            outcome.note = outcome.note .. " " .. shortenMiddle(open.project, 40)
+                .. " is open in Resolve, so new time is still logged under that name."
+        end
+    else
+        outcome.note = "Nothing was merged: that time was not in the log files."
+    end
+    if mergeErr then
+        outcome.note = nil
+        outcome.problems[#outcome.problems + 1] = "The merge stopped early: " .. tostring(mergeErr)
+            .. (rows > 0 and (" " .. rows .. " row(s) were renamed before that.") or "")
+    end
+    if startErr then
+        outcome.problems[#outcome.problems + 1] = startErr
+    end
+    logFromWindow(P, string.format("merged into %s, %d time row(s) and %d render row(s) in %d file(s): %s",
+        name, result.rows, result.renderRows, result.files, names))
+    logFromWindow(P, timingLine(timing))
+    for _, problem in ipairs(outcome.problems) do
+        utils.printError(problem)
+        logFromWindow(P, "merge problem: " .. problem)
+    end
+    return outcome
+end
+
 -- The card on the Export page: what the chosen period holds (from
 -- exportPreview), or why there is nothing to export
 local function exportCardHtml(preview, reason)
@@ -2579,14 +3304,6 @@ local function treeColor(cssColor)
         return nil
     end
     return { R = r / 255, G = g / 255, B = b / 255, A = 1 }
-end
-
--- Seconds on a clock that keeps running while Resolve works, for timing
-local function clockNow()
-    if bmd and bmd.gettime then
-        return bmd.gettime()
-    end
-    return os.clock()
 end
 
 local function sectionLabel(ui, text)
@@ -2651,16 +3368,47 @@ local function hoursPage(ui)
             SortingEnabled = false,  -- rows are sorted before they are added: Tree sorting compares text
             Font = ui:Font{ PixelSize = 12 },
             MinimumSize = {300, CONFIG.REPORT_TREE_MIN_HEIGHT},
-            StyleSheet = STYLES.TREE,
+            -- Rows and headings of a set height, so that the script can
+            -- work out how many rows the table has room for (see
+            -- reportLayout). The heights are for the text alone: the
+            -- padding and the border that STYLES.TREE gives a row (3 px
+            -- above and below) and a heading (4 px above and below, 1 px
+            -- line) come on top.
+            StyleSheet = STYLES.TREE .. string.format(
+                " QTreeWidget::item { height: %dpx; } QHeaderView::section { min-height: %dpx; }",
+                CONFIG.REPORT_ROW_HEIGHT - 6, CONFIG.REPORT_HEADER_HEIGHT - 9),
             Events = {
                 ItemExpanded = true,
+                ItemCollapsed = true,           -- the empty rows under the list make room, and take it back
+                ItemClicked = true,             -- an empty row under the list lets go of the selection
+                ItemSelectionChanged = true,    -- Merge shows while projects are selected
             },
         },
 
         ui:VGap(10),
 
-        lineLabel(ui, "TotalLabel", 13, TOTAL_STYLE),
-        lineLabel(ui, "TotalNote", 11, HINT_STYLE),
+        -- The two lines of the total and the button are the same height, so
+        -- the button costs the page none, shown or hidden
+        ui:HGroup{
+            Weight = 0,
+            Spacing = 12,
+            ui:VGroup{
+                Weight = 1,
+                Spacing = 0,
+                lineLabel(ui, "TotalLabel", 13, TOTAL_STYLE),
+                lineLabel(ui, "TotalNote", 11, HINT_STYLE),
+            },
+            ui:Button{
+                ID = "MergeButton",
+                Text = "Merge...",
+                Weight = 0,
+                Hidden = true,  -- until two or more projects are selected
+                MinimumSize = {CONFIG.MERGE_BUTTON_WIDTH, 40},
+                MaximumSize = {CONFIG.MERGE_BUTTON_WIDTH, 40},
+                Font = ui:Font{ PixelSize = 12 },
+                StyleSheet = STYLES.BUTTON_SECONDARY,
+            },
+        },
     }
 end
 
@@ -2889,6 +3637,596 @@ local function loggingBanner(ui)
     }
 end
 
+-- The pages in sidebar order: PAGE_HOURS, PAGE_EXPORT, PAGE_STATUS, then
+-- Settings
+local function dialogPages(ui, prefs)
+    return {
+        { id = "PageHours", nav = "Hours", content = hoursPage(ui),
+            stretch = { id = "ReportTree", height = CONFIG.REPORT_TREE_HEIGHT } },
+        { id = "PageExport", nav = "Export", content = exportPage(ui) },
+        { id = "PageStatus", nav = "Status", content = statusPage(ui) },
+        { id = "PageSettings", nav = "Settings", content = settingsPage(ui, prefs) },
+    }
+end
+
+-- What the script keeps in hand of the Hours table's layout: the widths of
+-- its columns, and the empty rows under its list.
+--
+-- Column widths. The script sets them and the user drags them, and nothing
+-- tells the script about a drag. So the widths are read back from the table
+-- before they are next needed, and whatever the table has by then is kept.
+-- They are held by what a column shows and not by where it sits, because
+-- the Started column comes and goes:
+--   started, work, active, render, idle   one width each. Away is the last
+--                                         column and takes what is left.
+--   afterName   what lies to the right of the name column, Started not
+--               counted. The name column is given the rest of the table's
+--               width, so a wider window gives its room to the names.
+-- saved holds the widths the table was left with last time
+-- (prefs.columnWidths; 0 or missing: the normal width).
+--
+-- Empty rows. A click on the table's own blank space never reaches a
+-- script, and with alternating row colors that space is striped like rows.
+-- So the list ends in real empty rows, to click on to let go of a
+-- selection: as many as the table has room for under the list, and one when
+-- the list fills it. lines(count) says how many lines the list shows, and
+-- is called again when that changes (a row opened or closed); a resize
+-- refits them too. A row that is one too many is hidden, not removed, and
+-- shown again when there is room for it. cleared() is for after the table
+-- was emptied.
+--
+-- P is for the log.
+-- Returns { capture(), apply(startedShown), resized(), saved(), cleared(),
+-- lines(count) }.
+local function reportLayout(tree, saved, P)
+    local normal = {
+        started = CONFIG.REPORT_STARTED_WIDTH,
+        work = CONFIG.REPORT_VALUE_WIDTH, active = CONFIG.REPORT_VALUE_WIDTH,
+        render = CONFIG.REPORT_VALUE_WIDTH, idle = CONFIG.REPORT_VALUE_WIDTH,
+        afterName = CONFIG.REPORT_EDGE_WIDTH + 5 * CONFIG.REPORT_VALUE_WIDTH,
+    }
+    local widths = {}
+    for role, width in pairs(normal) do
+        local kept = type(saved) == "table" and tonumber(saved[role]) or 0
+        widths[role] = kept > 0 and kept or width
+    end
+
+    local layout = nil      -- what the columns show now, left to right: "name" first
+    local set = {}          -- the width each column was last given or found with, by its number in the table (from 0)
+    local tableWidth = nil  -- the table's size when the name column was last set
+    local tableHeight = nil
+    local unreadable = false
+
+    local blanks = {}       -- the empty rows under the list, top to bottom: { item, hidden }
+    local listLines = 0     -- the lines the list shows now
+    local cannotHide = false
+
+    local function startedWidth()
+        return layout[2] == "started" and widths.started or 0
+    end
+
+    -- The table's width and height now; the size it opens with while it
+    -- is not laid out yet
+    local function readTableSize()
+        local ok, size = pcall(function() return tree:Size() end)
+        local width = ok and type(size) == "table" and tonumber(size[1]) or nil
+        local height = ok and type(size) == "table" and tonumber(size[2]) or nil
+        if not width or width < 300 then
+            width = utils.getSidebarContentWidth(CONFIG.DIALOG_WIDTH)
+        end
+        if not height or height < CONFIG.REPORT_TREE_MIN_HEIGHT then
+            height = CONFIG.REPORT_TREE_HEIGHT
+        end
+        return width, height
+    end
+
+    -- Make the empty rows fit: what the table has room for under the list,
+    -- and never fewer than one
+    local function fitBlanks()
+        local room = math.floor((tableHeight - CONFIG.REPORT_FRAME_HEIGHT - CONFIG.REPORT_HEADER_HEIGHT)
+            / CONFIG.REPORT_ROW_HEIGHT)
+        local wanted = math.max(1, room - listLines)
+        for index = #blanks + 1, wanted do
+            local item = tree:NewItem()
+            tree:AddTopLevelItem(item)
+            blanks[index] = { item = item, hidden = false }
+        end
+        for index, blank in ipairs(blanks) do
+            local hide = index > wanted
+            if hide ~= blank.hidden and not cannotHide then
+                local ok, err = pcall(function() blank.item.Hidden = hide end)
+                if ok then
+                    blank.hidden = hide
+                else
+                    cannotHide = true
+                    logFromWindow(P, "the table does not hide a row (" .. tostring(err)
+                        .. "); empty rows may run on below the table's edge")
+                end
+            end
+        end
+    end
+
+    local function cleared()
+        blanks = {}
+    end
+
+    local function lines(count)
+        listLines = count
+        if tableHeight then
+            fitBlanks()
+        end
+    end
+
+    -- The width a column has in the table now; nil when the table does not say
+    local function readWidth(column)
+        local ok, value = pcall(function() return tree.ColumnWidth[column] end)
+        local width = ok and tonumber(value) or nil
+        if not width or width < 1 then
+            if not unreadable then
+                unreadable = true
+                logFromWindow(P, string.format("the table does not give its column widths (column %d: %s); "
+                    .. "widths dragged by hand are not kept", column, tostring(value)))
+            end
+            return nil
+        end
+        return math.floor(width + 0.5)
+    end
+
+    local function nameWidth()
+        return math.max(CONFIG.REPORT_NAME_MIN_WIDTH,
+            math.floor(tableWidth - widths.afterName - startedWidth()))
+    end
+
+    -- Take the widths as the table has them now: whatever was dragged since
+    -- they were last set stays that way
+    local function capture()
+        if not layout then
+            return
+        end
+        for column = 1, #layout - 1 do
+            local width = readWidth(column)
+            if width then
+                widths[layout[column + 1]], set[column] = width, width
+            end
+        end
+        -- The name column last: what lies right of it is counted with the
+        -- width Started has now
+        local name = readWidth(0)
+        if name then
+            widths.afterName, set[0] = tableWidth - name - startedWidth(), name
+        end
+    end
+
+    -- Give the columns their widths. Call once the header labels are set.
+    local function apply(startedShown)
+        layout = startedShown and { "name", "started", "work", "active", "render", "idle" }
+            or { "name", "work", "active", "render", "idle" }
+        tableWidth, tableHeight = readTableSize()
+        set = { [0] = nameWidth() }
+        for column = 1, #layout - 1 do
+            set[column] = widths[layout[column + 1]]
+        end
+        for column = 0, #layout - 1 do
+            tree.ColumnWidth[column] = set[column]
+        end
+    end
+
+    -- The window was resized: the change in width goes to the name column,
+    -- and the empty rows follow the change in height
+    local function resized()
+        if not layout then
+            return
+        end
+        local name = readWidth(0)
+        if name then
+            -- a name column dragged since then stays as it was dragged
+            widths.afterName, set[0] = tableWidth - name - startedWidth(), name
+        end
+        tableWidth, tableHeight = readTableSize()
+        local width = nameWidth()
+        if width ~= set[0] then
+            set[0] = width
+            tree.ColumnWidth[0] = width
+        end
+        if #blanks > 0 then
+            fitBlanks()
+        end
+    end
+
+    -- The widths for the preferences. A column at its normal width is saved
+    -- as 0, so that a later version can change what normal is.
+    local function savedWidths()
+        local out = {}
+        for role, width in pairs(widths) do
+            width = math.floor(width + 0.5)
+            out[role] = width ~= normal[role]
+                and math.max(CONFIG.REPORT_COLUMN_MIN_WIDTH, math.min(CONFIG.REPORT_COLUMN_MAX_WIDTH, width)) or 0
+        end
+        return out
+    end
+
+    return { capture = capture, apply = apply, resized = resized, saved = savedWidths,
+        cleared = cleared, lines = lines }
+end
+
+-- Deleting and merging on the Hours page: everything that acts on the rows
+-- selected in the table. d holds the window's pieces:
+--   dialog, ui, dispatcher, P, hookPath
+--   tree            the table
+--   note            the hint line under it
+--   mergeButton     hidden until two or more projects are selected
+--   shown           what the table shows now (group, fromDay, toDay)
+--   rows()          the rows the table was filled with, then its lines
+--                   (see shownRows and shownLines in runDialog)
+--   logFolder(), periodLabel()
+--   onHoursPage()   whether the Hours page is the one in front
+--   reload()        read the logs again after they changed
+-- Returns { listChanged = call it once the table was filled again }.
+local function wireRowActions(d)
+    local dialog, tree = d.dialog, d.tree
+
+    local BLANK = {}    -- stands for one of the empty rows under the list
+
+    -- The row a top-level line of the table stands for and its position;
+    -- BLANK for an empty row under the list; nil for a line underneath a
+    -- row. Raises when the line cannot be placed.
+    local function rowOfItem(item)
+        local index = tonumber(tree:IndexOfTopLevelItem(item))
+        if not index then
+            error("the table gave no position for a line", 0)
+        end
+        if index < 0 then
+            return nil, nil
+        end
+        local rows = d.rows()
+        if index >= #rows then
+            return BLANK, nil
+        end
+        local row = rows[index + 1]  -- the table counts from 0
+        if tostring(item.Text[0]) ~= row.label then
+            error("a line is not the row the table says it is", 0)
+        end
+        return row, index + 1
+    end
+
+    -- One selected line as { row, rowIndex, child, childIndex }; child is
+    -- nil for a project; BLANK for an empty row. A timeline is told from a
+    -- project by where it sits and never by its name: a timeline is often
+    -- named like its project.
+    local function placeItem(item)
+        local row, rowIndex = rowOfItem(item)
+        if row == BLANK then
+            return BLANK
+        elseif row then
+            return { row = row, rowIndex = rowIndex }
+        end
+        local parent = item:Parent()
+        if not parent then
+            error("a line has no row above it", 0)
+        end
+        row, rowIndex = rowOfItem(parent)
+        if not row or row == BLANK then
+            error("a line sits deeper than a timeline", 0)
+        end
+        local label, child, childIndex = tostring(item.Text[0]), nil, nil
+        for index, candidate in ipairs(row.children) do
+            if candidate.label == label then
+                if child then
+                    error("two timelines of one project share a name", 0)
+                end
+                child, childIndex = candidate, index
+            end
+        end
+        if not child then
+            error("a timeline is not under its project", 0)
+        end
+        return { row = row, rowIndex = rowIndex, child = child, childIndex = childIndex }
+    end
+
+    -- The same without asking the table where a line sits: by its name,
+    -- and where several lines carry that name, by which of them the selected
+    -- line is. Raises when that leaves no line, or more than one.
+    local function placeItemByName(item)
+        local text, matches = item.Text[0], {}
+        if text == nil or tostring(text) == "" then
+            return BLANK    -- only the empty rows have no name
+        end
+        local label = tostring(text)
+        local rows, lines = d.rows()
+        for rowIndex, row in ipairs(rows) do
+            local held = lines[rowIndex] or { children = {} }
+            if row.label == label then
+                matches[#matches + 1] = { line = held.item, place = { row = row, rowIndex = rowIndex } }
+            end
+            for childIndex, child in ipairs(row.children) do
+                if child.label == label and held.children[childIndex] then
+                    matches[#matches + 1] = { line = held.children[childIndex],
+                        place = { row = row, rowIndex = rowIndex, child = child, childIndex = childIndex } }
+                end
+            end
+        end
+        if #matches == 1 then
+            return matches[1].place
+        end
+        local place = nil
+        for _, match in ipairs(matches) do
+            if match.line == item then
+                if place then
+                    error("lines of the same name cannot be told apart", 0)
+                end
+                place = match.place
+            end
+        end
+        if not place then
+            error(#matches == 0 and "a selected line is not in the table"
+                or "lines of the same name cannot be told apart", 0)
+        end
+        return place
+    end
+
+    -- The lines selected in the table. The call's result can hold more than
+    -- the lines, so only those are returned. nil when it could not be read.
+    local function selectedItems()
+        local ok, selected = pcall(function() return tree:SelectedItems() end)
+        if not ok or type(selected) ~= "table" then
+            return nil
+        end
+        local items = {}
+        for _, item in pairs(selected) do   -- pairs: how the table is indexed is not known
+            if type(item) == "table" or type(item) == "userdata" then
+                items[#items + 1] = item
+            end
+        end
+        return items
+    end
+
+    -- Where each selected line sits, the empty rows left out: asked of the
+    -- table first, worked out from the names when the table cannot say.
+    -- One line that cannot be placed for certain stops everything, because
+    -- a guess here would change the wrong time. Returns the places, or nil
+    -- and why.
+    local function placeSelected(items)
+        if not items then
+            return nil, "the table did not say what is selected"
+        end
+        local placed, byPosition, byName = {}, 0, 0
+        for _, item in ipairs(items) do
+            local ok, place = pcall(placeItem, item)
+            if ok then
+                byPosition = byPosition + 1
+            else
+                local named, namedPlace = pcall(placeItemByName, item)
+                if not named then
+                    return nil, tostring(place) .. "; " .. tostring(namedPlace)
+                end
+                place, byName = namedPlace, byName + 1
+            end
+            if place ~= BLANK then
+                placed[#placed + 1] = place
+            end
+        end
+        logFromWindow(d.P, string.format("lines placed: %d by position, %d by name", byPosition, byName))
+        return placed, nil
+    end
+
+    local function clearSelection()
+        for _, item in ipairs(selectedItems() or {}) do
+            pcall(function() item.Selected = false end)
+        end
+    end
+
+    local mergeShown = false
+    local function showMerge(wanted)
+        if wanted ~= mergeShown then
+            mergeShown = wanted
+            d.mergeButton.Hidden = not wanted
+            dialog:RecalcLayout()
+        end
+    end
+
+    -- While something is selected that can be deleted, the line under the
+    -- total names the key for it. Command-Delete, because Resolve has a
+    -- command of its own on the plain Delete key: once the user has clicked
+    -- in the timeline, Resolve keeps that key and acts on it there,
+    -- whichever window is in front, and only the Command combination still
+    -- arrives here. Afterwards the line gets back what it said before,
+    -- unless something else was written to it meanwhile.
+    local DELETE_HINT = "Command-Delete deletes the selected time."
+    local hintOver = nil    -- what the line said before the hint; nil while the hint is not up
+    local function noteText()
+        local ok, text = pcall(function() return d.note.Text end)
+        return ok and type(text) == "string" and text or nil
+    end
+    local function showDeleteHint(wanted)
+        if wanted and hintOver == nil then
+            hintOver = noteText() or ""
+            d.note.Text = DELETE_HINT
+        elseif not wanted and hintOver ~= nil then
+            local now = noteText()
+            if now == nil or now == DELETE_HINT then
+                d.note.Text = hintOver
+            end
+            hintOver = nil
+        end
+    end
+
+    -- What the window does with the outcome of deletePlaced or mergePlaced
+    local function apply(outcome)
+        if outcome.changed then
+            local started = clockNow()
+            d.reload()
+            logFromWindow(d.P, string.format("table read and filled again in %.2f s", clockNow() - started))
+        end
+        if outcome.note then
+            d.note.Text = outcome.note
+        end
+        if outcome.refused then
+            utils.showWarningDialog(d.ui, d.dispatcher, outcome.refused, SCRIPT_INFO.NAME)
+        end
+        for _, problem in ipairs(outcome.problems or {}) do
+            utils.showErrorDialog(d.ui, d.dispatcher, problem, SCRIPT_INFO.NAME)
+        end
+    end
+
+    -- The places of the selected lines for an action, or nil after saying
+    -- on screen and in the log why there are none
+    local function placesFor(action, route)
+        local items = selectedItems()
+        logFromWindow(d.P, string.format("%s asked by the %s: %s line(s) selected, grouped by %s", action, route,
+            items and #items or "unreadable", tostring(d.shown.group)))
+        if d.shown.group ~= "project" then
+            if items and #items > 0 then
+                d.note.Text = "Group by Project to " .. action .. " time."
+            end
+            return nil
+        end
+        local placed, reason = placeSelected(items)
+        if not placed then
+            utils.printWarning(action .. ": " .. reason .. ". Nothing was changed.")
+            logFromWindow(d.P, action .. " refused, a line could not be placed: " .. reason)
+            d.note.Text = "Could not tell which rows are selected. Nothing was changed."
+            return nil
+        end
+        return placed
+    end
+
+    -- The Delete key on the Hours page: warn, then take the time of the
+    -- selected rows out of the daily files for the period on screen
+    local function deleteSelected(route)
+        local placed = placesFor("delete", route)
+        if not placed then
+            return
+        end
+        apply(deletePlaced(d.P, d.hookPath, d.logFolder(), d.shown.fromDay, d.shown.toDay, d.periodLabel(), placed,
+            function(message)
+                return utils.showStatusDialog(d.ui, d.dispatcher, {
+                    icon = 'warning',
+                    title = 'Delete Logged Time?',
+                    message = message,
+                    closeValue = false,
+                    buttons = {
+                        { id = 'DeleteBtn', text = 'Delete', value = true, style = 'secondary' },
+                        { id = 'CancelBtn', text = 'Cancel', value = false, style = 'primary' },
+                    },
+                })
+            end))
+    end
+
+    -- The Merge button: ask for the name, then put the selected projects
+    -- under it in every daily file
+    local function mergeSelected(route)
+        local placed = placesFor("merge", route)
+        if not placed then
+            return
+        end
+        apply(mergePlaced(d.P, d.hookPath, d.logFolder(), placed, function(message, name)
+            local confirmed, typed = utils.showStatusDialog(d.ui, d.dispatcher, {
+                icon = 'warning',
+                title = 'Merge Projects?',
+                message = message,
+                closeValue = false,
+                input = { label = "Name", text = name },
+                buttons = {
+                    { id = 'MergeBtn', text = 'Merge', value = true, style = 'primary' },
+                    { id = 'CancelBtn', text = 'Cancel', value = false, style = 'secondary' },
+                },
+            })
+            if not confirmed then
+                return nil
+            end
+            return typed or ""
+        end))
+    end
+
+    local busy = false      -- an action is on screen or at work
+    local endedAt = nil     -- when the last one was over, on clockNow's clock
+
+    -- One way in for the key and the button. A key held down repeats: only
+    -- the first press counts.
+    local function run(action, route)
+        if busy or (endedAt and clockNow() - endedAt < 0.5) or not d.onHoursPage() then
+            return
+        end
+        busy = true
+        utils.runWithDialogBusy(dialog, action, route)
+        busy = false
+        endedAt = clockNow()
+    end
+
+    -- Delete, with or without Command: both arrive here as the same key
+    function dialog.On.TimeTrackerDialog.KeyPress(ev)
+        local key = ev and tonumber(ev.Key)
+        if key and (key == utils.KEY_CODES.BACKSPACE or key == utils.KEY_CODES.DELETE) then
+            run(deleteSelected, "key")
+        end
+    end
+
+    function dialog.On.MergeButton.Clicked(ev)
+        run(mergeSelected, "button")
+    end
+
+    -- A click on the window itself (its background or its plain text) lets
+    -- go of the selected rows. Clicks on rows, buttons and menus are taken
+    -- by those and never get here, and neither is a click on the table's
+    -- own blank space, which is why the list ends in empty rows.
+    function dialog.On.TimeTrackerDialog.MousePress(ev)
+        clearSelection()
+    end
+
+    -- A click on one of the empty rows under the list lets go as well
+    function dialog.On.ReportTree.ItemClicked(ev)
+        if not ev.item then
+            return
+        end
+        local ok, index = pcall(function() return tonumber(tree:IndexOfTopLevelItem(ev.item)) end)
+        local rows = d.rows()
+        if ok and index and index >= #rows then
+            clearSelection()
+        end
+    end
+
+    -- Merge shows while two or more projects are selected, and the line
+    -- under the total names the Delete key while there is anything to
+    -- delete. An empty row that a range swept up is let go of again.
+    function dialog.On.ReportTree.ItemSelectionChanged(ev)
+        local rows, projects, timelines = d.rows(), 0, 0
+        for _, item in ipairs(selectedItems() or {}) do
+            local ok, index = pcall(function() return tonumber(tree:IndexOfTopLevelItem(item)) end)
+            if ok and index and index >= 0 then
+                local row = rows[index + 1]
+                if not row then
+                    pcall(function() item.Selected = false end)
+                elseif row.key ~= nil then
+                    projects = projects + 1
+                end
+            elseif ok and index then
+                timelines = timelines + 1   -- a line underneath a row
+            end
+        end
+        local byProject = d.shown.group == "project"
+        showMerge(byProject and projects >= 2)
+        showDeleteHint(byProject and projects + timelines >= 1)
+    end
+
+    -- For when a click on blank space does not do what is expected of it
+    local read, mode = pcall(function() return tree.SelectionMode end)
+    logFromWindow(d.P, "window opened, table selection mode: " .. tostring(read and mode or "unreadable"))
+
+    return {
+        -- A freshly filled table has nothing selected, and the line under
+        -- the total is written anew by whoever filled it
+        listChanged = function()
+            showMerge(false)
+            hintOver = nil
+        end,
+    }
+end
+
+-- LuaJIT gives one function at most 60 upvalues, and every function or
+-- constant of this file that runDialog names is one: it sits just under
+-- that. Logic that needs more of them goes into a function out here (as
+-- dialogPages and wireRowActions do), or the script stops loading with "has
+-- more than 60 upvalues".
 local function runDialog(ctx, P)
     local ui, dispatcher, fusion = ctx.ui, ctx.dispatcher, ctx.fusion
     local prefs = loadPrefs()
@@ -2904,13 +4242,7 @@ local function runDialog(ctx, P)
         os.remove(hookPath)
     end
 
-    local pages = {
-        { id = "PageHours", nav = "Hours", content = hoursPage(ui),
-            stretch = { id = "ReportTree", height = CONFIG.REPORT_TREE_HEIGHT } },
-        { id = "PageExport", nav = "Export", content = exportPage(ui) },
-        { id = "PageStatus", nav = "Status", content = statusPage(ui) },
-        { id = "PageSettings", nav = "Settings", content = settingsPage(ui, prefs) },
-    }
+    local pages = dialogPages(ui, prefs)
 
     local dialog = dispatcher:AddWindow({
         ID = 'TimeTrackerDialog',
@@ -2921,6 +4253,7 @@ local function runDialog(ctx, P)
             Close = true,
             Resize = true,      -- the table's name column follows the window's width
             MousePress = true,  -- a click on the window itself lets go of the selected rows
+            KeyPress = true,    -- Command-Delete removes the time of the selected rows
         },
     }, ui:VGroup{
         ID = 'DialogContent',
@@ -2952,6 +4285,7 @@ local function runDialog(ctx, P)
     local reportTree = dialog:Find("ReportTree")
     local totalLabel = dialog:Find("TotalLabel")
     local totalNote = dialog:Find("TotalNote")
+    local mergeButton = dialog:Find("MergeButton")
     local statusCard = dialog:Find("StatusCard")
     local installButton = dialog:Find("InstallButton")
     local installHint = dialog:Find("InstallHint")
@@ -3030,18 +4364,12 @@ local function runDialog(ctx, P)
     local startedShown = false  -- the table has its Started column now
     local columnCount = nil     -- how many columns the table was last given
 
-    -- The name column takes what the other columns, the frame and the
-    -- scroll bar leave of the table's width, which follows the window
-    local function nameColumnWidth()
-        local ok, size = pcall(function() return reportTree:Size() end)
-        local width = ok and type(size) == "table" and tonumber(size[1]) or nil
-        if not width or width < 300 then    -- not laid out yet
-            width = utils.getSidebarContentWidth(CONFIG.DIALOG_WIDTH)
-        end
-        return math.floor(width - 5 * CONFIG.REPORT_VALUE_WIDTH - 24
-            - (startedShown and CONFIG.REPORT_STARTED_WIDTH or 0))
-    end
-    local nameWidthSet = nil    -- the width the name column has now
+    -- The column widths: the ones the table was left with last time, and
+    -- from here on whatever the user drags them to. The name column takes
+    -- what the others leave of the table's width, which follows the window.
+    -- And the empty rows under the list, which fill what room the list
+    -- leaves in the table.
+    local layout = reportLayout(reportTree, prefs.columnWidths, P)
     local dimColor = treeColor(COLORS.textHint)
     reportTree.AlternatingRowColors = true
     -- In this mode a click on the table's empty area clears the selection,
@@ -3050,13 +4378,26 @@ local function runDialog(ctx, P)
 
     -- What the table shows now. A combo box echoes a change made from code
     -- as an event, so the handlers compare against this before working.
-    local shown = { period = nil, group = nil, sort = nil, report = nil, startDays = nil }
+    -- fromDay and toDay are the days the report was read for (nil, nil: all).
+    local shown = { period = nil, group = nil, sort = nil, report = nil, startDays = nil,
+        fromDay = nil, toDay = nil }
+    -- The rows the table was last filled with, in the order of its top-level
+    -- lines: what a selected line is traced back to when time is deleted.
+    -- shownLines holds the lines themselves the same way, one
+    -- { item, children = { [position among the row's children] = item } }
+    -- per row, with only the lines that are in the table.
+    local shownRows, shownLines = {}, {}
+    local rowActions = nil  -- deleting and merging, wired once the pages below exist
 
     -- The script runs in its own process, so every cell written is a round
     -- trip to Resolve. The table therefore starts with as little as it can:
     -- each row gets only the first line underneath it, enough to make it
     -- openable, and the rest are added when the row is opened.
     local unopened = {}  -- row label -> { item, children } still waiting to be added
+    -- The rows that are open now, for the empty rows under the list:
+    -- children[row label] is the number of lines under a row, rows[row
+    -- label] is set while it is open, lines adds up the lines that shows
+    local open = { children = {}, rows = {}, lines = 0 }
 
     -- Text goes on before the line joins the tree
     local function addReportLine(row, parent)
@@ -3084,7 +4425,9 @@ local function runDialog(ctx, P)
     -- withStarted adds the Started column after the names. Returns the
     -- number of lines added.
     local function fillReportTree(view, group, withStarted)
+        layout.capture()    -- before the table is emptied: a column the user dragged keeps its width
         reportTree:Clear()
+        layout.cleared()
         startedShown = withStarted and true or false
         local labels = { group.label, "Work", "Active", "Render", "Idle", "Away" }
         if startedShown then
@@ -3096,21 +4439,18 @@ local function runDialog(ctx, P)
         end
         columnCount = #labels
         reportTree:SetHeaderLabels(labels)
+        layout.apply(startedShown)
 
         local firstHours = startedShown and 2 or 1
-        nameWidthSet = nameColumnWidth()
-        reportTree.ColumnWidth[0] = nameWidthSet
-        if startedShown then
-            reportTree.ColumnWidth[1] = CONFIG.REPORT_STARTED_WIDTH
-        end
-        for column = firstHours, firstHours + 3 do
-            reportTree.ColumnWidth[column] = CONFIG.REPORT_VALUE_WIDTH
-        end
 
         unopened = {}
+        open = { children = {}, rows = {}, lines = 0 }
+        shownRows, shownLines = foldRows(view.rows, CONFIG.REPORT_MAX_ROWS, group.rest), {}
         local lines = 0
-        for _, row in ipairs(foldRows(view.rows, CONFIG.REPORT_MAX_ROWS, group.rest)) do
+        for rowIndex, row in ipairs(shownRows) do
             local item = addReportLine(row, nil)
+            local held = { item = item, children = {} }
+            shownLines[rowIndex] = held
             lines = lines + 1
             if dimColor then
                 -- Idle and away are not working time
@@ -3118,51 +4458,58 @@ local function runDialog(ctx, P)
                 item.TextColor[firstHours + 4] = dimColor
             end
             if row.children[1] then
-                addReportLine(row.children[1], item)
+                held.children[1] = addReportLine(row.children[1], item)
                 lines = lines + 1
             end
             if #row.children > 1 then
-                unopened[row.label] = { item = item, children = row.children }
+                unopened[row.label] = { item = item, children = row.children, held = held.children }
+            end
+            if #row.children > 0 then
+                open.children[row.label] = #row.children
             end
         end
+        -- Empty rows under the list, to click on to let go of the selection:
+        -- a click on the table's own blank space never reaches the script.
+        -- Every row is closed now, so the list shows one line per row.
+        layout.lines(#shownRows)
         return lines
     end
 
-    -- A row is opened for the first time: add the lines that were left out
+    -- A row is opened: the first time, the lines that were left out are
+    -- added. The lines under it take their room from the empty rows.
     function dialog.On.ReportTree.ItemExpanded(ev)
         local label = ev.item and tostring(ev.item.Text[0])
-        local waiting = label and unopened[label]
-        if not waiting then
+        if not label then
             return
         end
-        unopened[label] = nil
-        for index = 2, #waiting.children do
-            addReportLine(waiting.children[index], waiting.item)
-        end
-    end
-
-    -- The window was resized: extra width goes to the names
-    function dialog.On.TimeTrackerDialog.Resize(ev)
-        local width = nameColumnWidth()
-        if width ~= nameWidthSet then
-            nameWidthSet = width
-            reportTree.ColumnWidth[0] = width
-        end
-    end
-
-    -- A click on the window itself (its background or its plain text) lets
-    -- go of the selected rows. Clicks on rows, buttons and menus are taken
-    -- by those and never get here.
-    function dialog.On.TimeTrackerDialog.MousePress(ev)
-        local ok, selected = pcall(function() return reportTree:SelectedItems() end)
-        if not ok or type(selected) ~= "table" then
-            return
-        end
-        for _, item in pairs(selected) do   -- pairs: how the table is indexed is not known
-            if type(item) == "table" or type(item) == "userdata" then
-                pcall(function() item.Selected = false end)
+        local waiting = unopened[label]
+        if waiting then
+            unopened[label] = nil
+            for index = 2, #waiting.children do
+                waiting.held[index] = addReportLine(waiting.children[index], waiting.item)
             end
         end
+        if open.children[label] and not open.rows[label] then
+            open.rows[label] = true
+            open.lines = open.lines + open.children[label]
+            layout.lines(#shownRows + open.lines)
+        end
+    end
+
+    -- A row is closed: the empty rows take the room back
+    function dialog.On.ReportTree.ItemCollapsed(ev)
+        local label = ev.item and tostring(ev.item.Text[0])
+        if label and open.rows[label] then
+            open.rows[label] = nil
+            open.lines = open.lines - open.children[label]
+            layout.lines(#shownRows + open.lines)
+        end
+    end
+
+    -- The window was resized: extra width goes to the names, extra height
+    -- to empty rows
+    function dialog.On.TimeTrackerDialog.Resize(ev)
+        layout.resized()
     end
 
     -- Fill the table for the chosen period, grouping and sort. reload reads
@@ -3180,6 +4527,7 @@ local function runDialog(ctx, P)
                 report = newReport()
             end
             shown.report = report
+            shown.fromDay, shown.toDay = fromDay, toDay
             wasRead = true
         end
         local readDone = clockNow()
@@ -3197,6 +4545,9 @@ local function runDialog(ctx, P)
         local view = reportView(visible, group.id, sort.id, byStart and shown.startDays or nil)
         local lines = fillReportTree(view, group, byStart)
         shown.period, shown.group, shown.sort = period.id, group.id, sort.id
+        if rowActions then
+            rowActions.listChanged()
+        end
         totalLabel.Text, totalNote.Text = totalLines(report, hidden, prefs.hideUnderMinutes)
 
         print(string.format("Hours: %s by %s, %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
@@ -3389,6 +4740,26 @@ local function runDialog(ctx, P)
     end
 
     -- ------------------------------------------------------------------
+    -- Deleting and merging (Hours page)
+    -- ------------------------------------------------------------------
+
+    rowActions = wireRowActions({
+        dialog = dialog, ui = ui, dispatcher = dispatcher, P = P, hookPath = hookPath,
+        tree = reportTree, note = totalNote, mergeButton = mergeButton, shown = shown,
+        rows = function() return shownRows, shownLines end,
+        logFolder = function() return logDir(prefs) end,
+        periodLabel = function()
+            return (PERIODS[indexOfId(PERIODS, shown.period) or 0] or selectedPeriod()).label
+        end,
+        onHoursPage = function() return sidebar ~= nil and sidebar.current() == PAGE_HOURS end,
+        reload = function()
+            shown.report, shown.startDays = nil, nil
+            showReport(true)
+            refreshStatus()
+        end,
+    })
+
+    -- ------------------------------------------------------------------
     -- Settings page
     -- ------------------------------------------------------------------
 
@@ -3431,11 +4802,14 @@ local function runDialog(ctx, P)
     -- ------------------------------------------------------------------
 
     function dialog.On.TimeTrackerDialog.Close(ev)
-        -- The next open starts at the size the window has now
+        -- The next open starts at the size the window has now, with the
+        -- table's columns as wide as they are now
         local width, height = sidebar.size()
         if width and height then
             prefs.windowWidth, prefs.windowHeight = math.floor(width), math.floor(height)
         end
+        layout.capture()
+        prefs.columnWidths = layout.saved()
         collectAndSave()
         dispatcher:ExitLoop()
     end
@@ -3471,7 +4845,7 @@ local function runDialog(ctx, P)
             end
         end,
     })
-    utils.prewarmDialogSections(dialog, { banner })  -- hidden until now: laid out once before it can show
+    utils.prewarmDialogSections(dialog, { banner, mergeButton })  -- hidden until now: laid out once before they can show
     updateBanner()
     showReport(true)
     refreshExportPage()
@@ -3489,6 +4863,240 @@ end
 -- ============================================================================
 -- SELF TEST (span engine, CSV helpers and reports; needs no Resolve)
 -- ============================================================================
+
+-- The checks for pausing the logger in place and for the Hours table's
+-- column widths. A function of their own: runSelfTest already names most of
+-- this file, and LuaJIT gives one function 60 upvalues at most (see
+-- runDialog).
+local function checkPauseAndColumns(check)
+    local scratch = os.tmpname()
+    os.remove(scratch)
+    utils.createDirectory(scratch)
+    local logs = utils.joinPath(scratch, "logs")
+    local paths = {
+        dataDir = scratch, scriptPath = utils.joinPath(scratch, "no_such_script.lua"),
+        settings = utils.joinPath(scratch, "user_preferences.json"),
+        journal = utils.joinPath(scratch, "time_tracker_state.json"),
+        heartbeat = utils.joinPath(scratch, "time_tracker_heartbeat"),
+        stop = utils.joinPath(scratch, "time_tracker_stop"),
+        log = utils.joinPath(scratch, "time_tracker.log"),
+    }
+    -- Rows written by a mistake in here would land in the scratch folder,
+    -- never in the real logs
+    writeFileAtomic(paths.settings, utils.encodeJSON({ [SETTINGS_KEY] = { outputDir = logs } }))
+
+    -- The logger's side of a pause
+    writeFileAtomic(paths.stop, (os.time() - CONFIG.PAUSE_EXPIRES_S - 5) .. " pause\n")
+    local satOut = sitOutPause(paths, "S1")
+    local beat = readHeartbeat(paths)
+    check("a paused logger says so in its heartbeat, stays alive and goes on once the pause is over",
+        satOut == nil and beat ~= nil and beat.marker == "paused" and beat.extra == "S1"
+        and loggerState(paths) == "paused" and not utils.fileExists(paths.stop), satOut)
+    writeFileAtomic(paths.stop, "100\n")
+    check("a pause that becomes a stop ends as a stop", sitOutPause(paths, "S1") == "stop")
+    os.remove(paths.stop)
+
+    -- The window's side
+    os.remove(paths.heartbeat)
+    check("no logger running: the pause is asked for and nothing is waited for",
+        pauseLogger(paths) == "gone" and stopRequest(paths) == "pause")
+    writeHeartbeat(paths, "paused", "S1")
+    check("a logger that stepped aside counts as paused", pauseLogger(paths) == "paused")
+    writeHeartbeat(paths, "run", "S1")
+    check("ending the pause takes the stop file away and finds the logger back",
+        resumeLogger(paths) == true and not utils.fileExists(paths.stop))
+
+    -- A change made while the logger waits. Its journal is its own: read
+    -- back, the render job in it would be written out as interrupted.
+    local now = os.time()
+    local journalText = utils.encodeJSON({ version = 1, session = "S1", resolvePid = "1", lastT = now, pending = {},
+        render = { start = now - 60, project = "Keep", jobs = { { start = now - 60, finish = now - 60,
+            status = "Interrupted", project = "Keep", timeline = "T1", jobName = "Job 1", outputPath = "/tmp/x.mov",
+            preset = "", format = "", codec = "", resolution = "", frameRate = "" } } } })
+    writeFileAtomic(paths.journal, journalText)
+    writeHeartbeat(paths, "paused", "S1")
+    local seenPause = nil
+    local result, changeErr, startErr, timing = withLoggerPaused(paths, true, function(value)
+        seenPause = stopRequest(paths)
+        writeHeartbeat(paths, "run", "S1")  -- stands for the logger going on once the pause ends
+        return { rows = value, renderRows = 0, seconds = {}, files = 1 }, nil
+    end, 7)
+    check("a change runs while the logger waits, and the logger is left running",
+        seenPause == "pause" and result.rows == 7 and changeErr == nil and startErr == nil
+        and timing.held == "paused" and not utils.fileExists(paths.stop), startErr)
+    check("the waiting logger's journal is left alone",
+        readFile(paths.journal) == journalText and not utils.directoryExists(logs))
+    os.remove(paths.heartbeat)
+    local _, _, _, quiet = withLoggerPaused(paths, false, function()
+        return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
+    end)
+    check("without a logger nothing is asked of one", quiet.held == nil and not utils.fileExists(paths.stop))
+    local failed, failedErr = withLoggerPaused(paths, false, function() error("boom", 0) end)
+    check("a change that raises is reported and not passed on", failed.rows == 0 and failedErr == "boom", failedErr)
+    check("the log line says where the time went",
+        timingLine({ held = "paused", pause = 0.124, change = 0.02, back = 0.05 })
+            == "took 0.19 s: logger paused in place 0.12 s, files 0.02 s, logger back 0.05 s"
+        and timingLine({ held = "gone", pause = 1.2, change = 0.02, back = 1.68 })
+            == "took 2.90 s: logger out of the way 1.20 s, files 0.02 s, a new logger started 1.68 s"
+        and timingLine({ pause = 0, change = 0.021, back = 0 }) == "took 0.02 s: no logger to pause, files 0.02 s",
+        timingLine({ held = "paused", pause = 0.124, change = 0.02, back = 0.05 }))
+
+    -- The Hours table's columns, against a stand-in for the table
+    local function fakeTree(width)
+        local tree = { ColumnWidth = {}, width = width }
+        function tree:Size()
+            return { self.width, 300 }
+        end
+        return tree
+    end
+    local edge, hours, startedWidth = CONFIG.REPORT_EDGE_WIDTH, CONFIG.REPORT_VALUE_WIDTH, CONFIG.REPORT_STARTED_WIDTH
+    local tree = fakeTree(700)
+    local w = tree.ColumnWidth
+    local columns = reportLayout(tree, nil, paths)
+    columns.capture()   -- nothing is set yet: nothing to read, nothing to resize
+    columns.resized()
+    columns.apply(false)
+    check("columns open at their normal widths, the names taking what the others leave",
+        w[0] == 700 - edge - 5 * hours and w[1] == hours and w[4] == hours and w[5] == nil, w[0])
+    columns.capture()
+    columns.apply(true)
+    check("the Started column takes its width from the names",
+        w[0] == 700 - edge - 5 * hours - startedWidth and w[1] == startedWidth and w[2] == hours and w[5] == hours,
+        w[0])
+
+    w[0], w[2] = 300, 100   -- the name column and Work, dragged wider
+    columns.capture()
+    columns.apply(true)
+    check("columns dragged by hand keep their widths when the table is filled again",
+        w[0] == 300 and w[1] == startedWidth and w[2] == 100 and w[3] == hours, w[0])
+    columns.capture()
+    columns.apply(false)
+    check("when the Started column goes the names take its room back, and Work stays as dragged",
+        w[0] == 300 + startedWidth and w[1] == 100 and w[2] == hours, w[0])
+
+    tree.width = 820
+    columns.resized()
+    check("a wider window gives its room to the names", w[0] == 300 + startedWidth + 120 and w[1] == 100, w[0])
+    w[0], tree.width = 400, 800     -- the names dragged narrower, then the window
+    columns.resized()
+    check("a name column dragged before a resize goes on from where it was dragged to", w[0] == 380, w[0])
+
+    columns.capture()
+    local kept = columns.saved()
+    check("the widths to remember: what was dragged, and 0 for a column left at its normal width",
+        kept.work == 100 and kept.afterName == 420 and kept.active == 0 and kept.render == 0
+        and kept.idle == 0 and kept.started == 0, kept.afterName)
+    local reopened = fakeTree(800)
+    reportLayout(reopened, normalizeSettings({ columnWidths = kept }).columnWidths, paths).apply(false)
+    check("the next window opens with the columns as they were left",
+        reopened.ColumnWidth[0] == 380 and reopened.ColumnWidth[1] == 100 and reopened.ColumnWidth[2] == hours,
+        reopened.ColumnWidth[0])
+    local narrow = fakeTree(400)
+    reportLayout(narrow, { afterName = 2000 }, paths).apply(true)
+    check("the name column never gets less than its minimum",
+        narrow.ColumnWidth[0] == CONFIG.REPORT_NAME_MIN_WIDTH, narrow.ColumnWidth[0])
+
+    -- A table that takes widths but does not give them back
+    local written = {}
+    local mute = { ColumnWidth = setmetatable({}, {
+        __index = function() return "?" end,
+        __newindex = function(_, column, width) written[column] = width end,
+    }) }
+    function mute:Size()
+        return { 700, 300 }
+    end
+    os.remove(paths.log)
+    local muted = reportLayout(mute, nil, paths)
+    muted.apply(false)
+    muted.capture()
+    muted.resized()
+    muted.apply(false)
+    local muteLog = readFile(paths.log) or ""
+    local _, notes = muteLog:gsub("does not give its column widths", "")
+    check("a table that does not give its widths back keeps the normal ones, and the log says so once",
+        written[0] == 700 - edge - 5 * hours and written[1] == hours and muted.saved().afterName == 0
+        and muted.saved().work == 0 and notes == 1, muteLog)
+
+    -- The empty rows under the list, against a stand-in that keeps its rows
+    local function rowTree(height, refusesHiding)
+        local fake = { ColumnWidth = {}, height = height, rows = {} }
+        function fake:Size()
+            return { 700, self.height }
+        end
+        function fake:NewItem()
+            if refusesHiding then
+                return setmetatable({}, { __newindex = function() error("no such property", 0) end })
+            end
+            return {}
+        end
+        function fake:AddTopLevelItem(item)
+            self.rows[#self.rows + 1] = item
+        end
+        function fake:shown()
+            local count = 0
+            for _, item in ipairs(self.rows) do
+                if not item.Hidden then
+                    count = count + 1
+                end
+            end
+            return count
+        end
+        return fake
+    end
+    local rowHeight = CONFIG.REPORT_ROW_HEIGHT
+    local room = math.floor((300 - CONFIG.REPORT_FRAME_HEIGHT - CONFIG.REPORT_HEADER_HEIGHT) / rowHeight)
+    local short = rowTree(300)
+    local shortLayout = reportLayout(short, nil, paths)
+    shortLayout.lines(4)    -- before the columns are set the table's size is not known: nothing yet
+    local early = #short.rows
+    shortLayout.apply(false)
+    shortLayout.lines(4)
+    check("a short list is filled up with empty rows, as many as the table has room for",
+        early == 0 and room > 8 and #short.rows == room - 4 and short:shown() == room - 4, #short.rows)
+    shortLayout.lines(4 + 3)    -- a row with three lines under it is opened
+    check("an opened row takes its room from the empty rows, which are hidden and not removed",
+        #short.rows == room - 4 and short:shown() == room - 7, short:shown())
+    shortLayout.lines(4)
+    check("the empty rows are shown again once the row is closed", short:shown() == room - 4, short:shown())
+    short.height = 300 + 3 * rowHeight
+    shortLayout.resized()
+    check("a taller table gets more empty rows",
+        #short.rows == room - 4 + 3 and short:shown() == room - 4 + 3, #short.rows)
+    short.height = 300
+    shortLayout.resized()
+    check("a lower table hides the ones it has no room for", short:shown() == room - 4, short:shown())
+    shortLayout.lines(room + 20)
+    check("a list that fills the table keeps one empty row at its end", short:shown() == 1, short:shown())
+    shortLayout.cleared()
+    short.rows = {}
+    shortLayout.lines(2)
+    check("an emptied table starts over", #short.rows == room - 2 and short:shown() == room - 2, #short.rows)
+
+    local stubborn = rowTree(300, true)
+    os.remove(paths.log)
+    local stubbornLayout = reportLayout(stubborn, nil, paths)
+    stubbornLayout.apply(false)
+    stubbornLayout.lines(4)
+    stubbornLayout.lines(7)
+    stubbornLayout.lines(4)
+    local _, hideNotes = (readFile(paths.log) or ""):gsub("does not hide a row", "")
+    check("a table that will not hide a row keeps its empty rows, and the log says so once",
+        #stubborn.rows == room - 4 and hideNotes == 1, hideNotes)
+
+    local tidied = normalizeSettings({ columnWidths = { work = "100.7", idle = 5, active = 99999, started = -3,
+        afterName = "x" } }).columnWidths
+    check("remembered column widths: none by default, whole pixels, within their limits",
+        normalizeSettings(nil).columnWidths.work == 0 and normalizeSettings({ columnWidths = 7 }).columnWidths.idle == 0
+        and tidied.work == 100 and tidied.idle == CONFIG.REPORT_COLUMN_MIN_WIDTH
+        and tidied.active == CONFIG.REPORT_COLUMN_MAX_WIDTH and tidied.started == 0 and tidied.afterName == 0
+        and tidied.render == 0, tidied.work)
+
+    for _, path in ipairs({ paths.settings, paths.journal, paths.heartbeat, paths.stop, paths.log }) do
+        os.remove(path)
+    end
+    os.remove(scratch)
+    check("the pause test folder is cleaned up", not utils.directoryExists(scratch))
+end
 
 local function runSelfTest()
     local failures, checks = 0, 0
@@ -4004,6 +5612,382 @@ local function runSelfTest()
     os.remove(logFolder)
     check("the test folders are cleaned up", not utils.directoryExists(logFolder)
         and not utils.directoryExists(exportDir) and not utils.directoryExists(startFolder))
+
+    -- Deleting time: rows leave the daily files and are kept in Deleted
+    local function aTimeRow(date, seconds, state, project, timeline)
+        return csvLine({ date, "s", "e", seconds, state, project, timeline, "edit", "id", "change" })
+    end
+    local function aRenderRow(date, project, timeline)
+        return csvLine({ date, "s", "e", 60, "Complete", project, timeline, "job", "/out/a.mov", "preset",
+            "mov", "h264", "1920x1080", "25", "", "", "id" })
+    end
+    local function fileOf(header, lines)
+        return header .. "\n" .. table.concat(lines, "\n") .. "\n"
+    end
+    local keepName = 'Keep, "A"'    -- a name that needs quoting in a CSV
+    local febJunk, febKeep = aTimeRow("2026-02-27", 600, "active", "Junk", "T1"),
+        aTimeRow("2026-02-27", 300, "active", keepName, "Main")
+    local junkOne, junkTwo = aTimeRow("2026-03-10", 1200, "active", "Junk", "T1"),
+        aTimeRow("2026-03-10", 100, "idle", "Junk", "T2")
+    local keepMain, keepScratch = aTimeRow("2026-03-10", 700, "active", keepName, "Main"),
+        aTimeRow("2026-03-10", 50, "away", keepName, "Scratch")
+    local keepNamedJunk = aTimeRow("2026-03-10", 30, "active", keepName, "Junk")  -- a timeline named like a project
+    local tornRow = "2026-03-10,s,e,40,active,Junk"     -- cut short after the project: the Hours page counts it
+    local tornLine = "2026-03-10,s,e"                   -- cut short before the seconds: no row at all
+    local junkAlone = aTimeRow("2026-03-11", 900, "render", "Junk", "T1")
+    local junkRender, keepRender = aRenderRow("2026-03-10", "Junk", "T1"), aRenderRow("2026-03-10", keepName, "Main")
+
+    local delFolder = os.tmpname()
+    os.remove(delFolder)
+    utils.createDirectory(delFolder)
+    local keptFolder = deletedDir(delFolder)
+    local febFile, marFile = fileOf(TIME_HEADER, { febJunk, febKeep }),
+        fileOf(TIME_HEADER, { junkOne, keepMain, junkTwo, keepScratch, keepNamedJunk, tornLine, tornRow })
+    writeFileAtomic(utils.joinPath(delFolder, "2026-02-27_time.csv"), febFile)
+    writeFileAtomic(utils.joinPath(delFolder, "2026-03-10_time.csv"), marFile)
+    writeFileAtomic(utils.joinPath(delFolder, "2026-03-11_time.csv"), fileOf(TIME_HEADER, { junkAlone }))
+    writeFileAtomic(utils.joinPath(delFolder, "2026-03-10_renders.csv"), fileOf(RENDER_HEADER, { junkRender, keepRender }))
+
+    local noTargets = { projects = { Missing = true }, timelines = { Junk = { Missing = true } } }
+    local untouched, untouchedErr = deleteLoggedTime(delFolder, nil, nil, noTargets)
+    check("deleting something that is not there changes nothing", untouchedErr == nil and untouched.rows == 0
+        and untouched.files == 0 and readFile(utils.joinPath(delFolder, "2026-03-10_time.csv")) == marFile
+        and not utils.directoryExists(keptFolder), untouchedErr)
+
+    local junkTargets = { projects = { Junk = true }, timelines = {} }
+    local gone, goneErr = deleteLoggedTime(delFolder, "2026-03-01", "2026-03-31", junkTargets)
+    check("a deleted project: its time rows and render rows in the period, counted by state",
+        goneErr == nil and gone.rows == 4 and gone.renderRows == 1 and gone.files == 3
+        and gone.seconds.active == 1240 and gone.seconds.idle == 100 and gone.seconds.render == 900
+        and loggedSeconds(gone.seconds) == 2240, goneErr or gone.rows)
+    check("the other rows stay as the text they were, in their order, a line that is no row among them",
+        readFile(utils.joinPath(delFolder, "2026-03-10_time.csv"))
+            == fileOf(TIME_HEADER, { keepMain, keepScratch, keepNamedJunk, tornLine })
+        and readFile(utils.joinPath(delFolder, "2026-03-10_renders.csv")) == fileOf(RENDER_HEADER, { keepRender }))
+    check("days outside the period are not touched",
+        readFile(utils.joinPath(delFolder, "2026-02-27_time.csv")) == febFile)
+    check("a daily file left without rows is removed",
+        not utils.fileExists(utils.joinPath(delFolder, "2026-03-11_time.csv")))
+    check("deleted rows are kept in the Deleted folder, in files named like the daily ones",
+        readFile(utils.joinPath(keptFolder, "2026-03-10_time.csv")) == fileOf(TIME_HEADER, { junkOne, junkTwo, tornRow })
+        and readFile(utils.joinPath(keptFolder, "2026-03-11_time.csv")) == fileOf(TIME_HEADER, { junkAlone })
+        and readFile(utils.joinPath(keptFolder, "2026-03-10_renders.csv")) == fileOf(RENDER_HEADER, { junkRender }))
+    local afterDelete = loadReport(delFolder, nil, nil, nil)
+    check("the Hours page and exports never read the Deleted folder", afterDelete ~= nil and afterDelete.days == 2
+        and afterDelete.total.active == 600 + 300 + 700 + 30 and afterDelete.total.render == nil
+        and exportPreview(delFolder, "all", base).days == 2, afterDelete and afterDelete.total.active)
+
+    local scratchTargets = { projects = {}, timelines = { [keepName] = { Scratch = true } } }
+    local oneTimeline, timelineErr = deleteLoggedTime(delFolder, nil, nil, scratchTargets)
+    check("a deleted timeline takes only its own time out of its project", timelineErr == nil
+        and oneTimeline.rows == 1 and oneTimeline.seconds.away == 50 and oneTimeline.renderRows == 0
+        and readFile(utils.joinPath(delFolder, "2026-03-10_time.csv"))
+            == fileOf(TIME_HEADER, { keepMain, keepNamedJunk, tornLine }), timelineErr)
+    check("a second delete adds to the same file in Deleted, under its one header",
+        readFile(utils.joinPath(keptFolder, "2026-03-10_time.csv"))
+            == fileOf(TIME_HEADER, { junkOne, junkTwo, tornRow, keepScratch }))
+    local noProject = { projects = { [""] = true }, timelines = {} }
+    check("time with no project can be a target, a line that is no row never is",
+        isDeleteTarget(noProject, parseCsvLine(aTimeRow("2026-03-10", 5, "active", "", "")), "time")
+        and not isDeleteTarget(noProject, parseCsvLine(tornLine), "time")
+        and not isDeleteTarget(noProject, parseCsvLine("2026-03-10,s,e,60,Complete"), "renders")
+        and isDeleteTarget(noProject, parseCsvLine(aRenderRow("2026-03-10", "", "")), "renders"))
+    check("a timeline named like a deleted project is not that project",
+        not isDeleteTarget(junkTargets, parseCsvLine(keepNamedJunk), "time")
+        and isDeleteTarget({ projects = {}, timelines = { [keepName] = { Junk = true } } },
+            parseCsvLine(keepNamedJunk), "time"))
+
+    -- No room for the kept rows: the daily file must stay whole
+    local blockedFolder = delFolder .. "_blocked"
+    utils.createDirectory(blockedFolder)
+    writeFileAtomic(utils.joinPath(blockedFolder, "2026-03-10_time.csv"), marFile)
+    writeFileAtomic(deletedDir(blockedFolder), "a file where the folder should be")
+    local blocked, blockedErr = deleteLoggedTime(blockedFolder, nil, nil, junkTargets)
+    check("rows that cannot be kept are not deleted", blockedErr ~= nil and blocked.rows == 0
+        and readFile(utils.joinPath(blockedFolder, "2026-03-10_time.csv")) == marFile, blockedErr)
+
+    for _, name in ipairs({ "2026-03-10_time.csv", "2026-03-11_time.csv", "2026-03-10_renders.csv" }) do
+        os.remove(utils.joinPath(keptFolder, name))
+    end
+    os.remove(keptFolder)
+    for _, name in ipairs({ "2026-02-27_time.csv", "2026-03-10_time.csv", "2026-03-10_renders.csv" }) do
+        os.remove(utils.joinPath(delFolder, name))
+    end
+    os.remove(delFolder)
+    os.remove(utils.joinPath(blockedFolder, "2026-03-10_time.csv"))
+    os.remove(deletedDir(blockedFolder))
+    os.remove(blockedFolder)
+    check("the delete test folders are cleaned up", not utils.directoryExists(delFolder)
+        and not utils.directoryExists(blockedFolder))
+
+    -- The warning before a delete
+    local oneProject = { { label = "Junk", project = "Junk", seconds = { active = 3600, idle = 600 } } }
+    check("the warning names one project, its hours and the period",
+        deleteWarningText(oneProject, "This month", nil) == "Junk\nThis month: 1h 10m logged, 1h 00m of it work.\n\n"
+            .. "The rows move to the Deleted folder inside the log folder.",
+        deleteWarningText(oneProject, "This month", nil))
+    local several = { oneProject[1] }
+    for index = 1, 7 do
+        several[#several + 1] = { label = "Job / Cut " .. index, project = "Job", timeline = "Cut " .. index,
+            seconds = { away = 60 } }
+    end
+    local severalText, severalSeconds = deleteWarningText(several, "All time", "Junk")
+    check("several rows: counted, six named, the rest summed up, the open one called out",
+        severalText:find("1 project and 7 timelines\nJunk\nJob / Cut 1\n", 1, true) == 1
+        and severalText:find("\nJob / Cut 5\nand 2 more\nAll time: 1h 17m logged, 1h 00m of it work.", 1, true) ~= nil
+        and severalText:find("\nJunk is open in Resolve, so it starts logging again from zero.", 1, true) ~= nil
+        and severalSeconds == 4620, severalText)
+    check("the warning says when none or all of the time is work",
+        deleteWarningText({ several[2] }, "Today", nil):find("Today: 1m logged, none of it work.", 1, true) ~= nil
+        and deleteWarningText({ { label = "A", seconds = { render = 120 } } }, "Today", nil)
+            :find("2m logged, all of it work.", 1, true) ~= nil)
+
+    -- What a selection takes
+    local rowA = { key = "A", label = "A", seconds = { active = 100 }, children = {
+        { key = "A", label = "A", seconds = { active = 60 } },
+        { key = "", label = "(no timeline)", seconds = { active = 40 } },
+    } }
+    local rowNone = { key = "", label = "(no project)", seconds = { idle = 5 }, children = {
+        { key = "Cut", label = "Cut", seconds = { idle = 5 } },
+    } }
+    local restRow = { label = "More projects (3)", seconds = {}, children = {} }
+    local mixed = pickDeleteTargets({
+        { row = rowNone, rowIndex = 2, child = rowNone.children[1], childIndex = 1 },
+        { row = rowA, rowIndex = 1, child = rowA.children[1], childIndex = 1 },
+        { row = rowA, rowIndex = 1 },
+        { row = restRow, rowIndex = 3 },
+    })
+    check("a selection in table order: a project covers its own timelines, a folded row is left alone",
+        mixed.targets.projects.A == true and mixed.targets.timelines.A == nil
+        and mixed.targets.timelines[""].Cut == true and #mixed.list == 2 and mixed.list[1].label == "A"
+        and mixed.list[1].timeline == nil and mixed.list[2].label == "(no project) / Cut"
+        and mixed.list[2].timeline == "Cut" and mixed.folded == 1, #mixed.list)
+    local timelineOnly = pickDeleteTargets({ { row = rowA, rowIndex = 1, child = rowA.children[1], childIndex = 1 } })
+    check("a timeline named like its project takes the timeline, not the project",
+        timelineOnly.targets.projects.A == nil and timelineOnly.targets.timelines.A.A == true
+        and #timelineOnly.list == 1 and timelineOnly.list[1].label == "A / A")
+    local unnamed = pickDeleteTargets({ { row = rowA, rowIndex = 1, child = rowA.children[2], childIndex = 2 } })
+    check("time with no timeline can be taken on its own", unnamed.targets.timelines.A[""] == true
+        and unnamed.list[1].timeline == "")
+
+    -- The whole delete as the window runs it, here with logging off
+    local runFolder = os.tmpname()
+    os.remove(runFolder)
+    utils.createDirectory(runFolder)
+    local runDay = utils.joinPath(runFolder, "2026-03-10_time.csv")
+    writeFileAtomic(runDay, marFile)
+    local noLogger = {
+        dataDir = runFolder .. "_data", heartbeat = runFolder .. "_data/time_tracker_heartbeat",
+        journal = runFolder .. "_data/time_tracker_state.json", stop = runFolder .. "_data/time_tracker_stop",
+        log = runFolder .. "_window.log",
+    }
+    local runHook = runFolder .. "_hook"
+    local junkPlaced = { { row = { key = "Junk", label = "Junk", seconds = { active = 1240, idle = 100 },
+        children = {} }, rowIndex = 1 } }
+    local function neverAsked()
+        error("the warning was shown")
+    end
+    local askedText = nil
+    local cancelled = deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", junkPlaced, function(text)
+        askedText = text
+        return false
+    end)
+    check("a cancelled delete touches nothing",
+        tostring(askedText):find("Junk\nAll time: 22m logged, 20m of it work.", 1, true) == 1
+        and next(cancelled) == nil and readFile(runDay) == marFile, askedText)
+    local confirmedRun = deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", junkPlaced,
+        function() return true end)
+    check("a confirmed delete takes the time and says how much", confirmedRun.changed == true
+        and confirmedRun.note == "Deleted 22m. The rows are in the Deleted folder." and #confirmedRun.problems == 0
+        and readFile(runDay) == fileOf(TIME_HEADER, { keepMain, keepScratch, keepNamedJunk, tornLine })
+        and not utils.fileExists(noLogger.stop), confirmedRun.note)
+    local repeated = deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", junkPlaced,
+        function() return true end)
+    check("time that is no longer in the files: said so, no error",
+        repeated.note == "Nothing was deleted: that time was not in the log files." and #repeated.problems == 0)
+    local foldedOnly = deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time",
+        { { row = restRow, rowIndex = 1 } }, neverAsked)
+    check("a folded row alone gets a hint and no warning", not foldedOnly.changed
+        and foldedOnly.note == "That row stands for several projects and cannot be deleted as one.")
+    check("nothing selected, nothing said",
+        next(deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", {}, neverAsked)) == nil)
+
+    local otherData = runFolder .. "_other"
+    utils.createDirectory(otherData)
+    writeFileAtomic(runHook, buildHookContent({
+        scriptPath = otherData .. "/time_tracker.lua", dataDir = otherData,
+        heartbeat = otherData .. "/time_tracker_heartbeat", lock = otherData .. "/time_tracker.lock",
+        bootLog = otherData .. "/time_tracker_boot.log",
+    }, runHook))
+    local keepPlaced = { { row = { key = keepName, label = keepName, seconds = { active = 730 }, children = {} },
+        rowIndex = 1 } }
+    local refusedRun = deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", keepPlaced, neverAsked)
+    check("logging from another copy: refused before anything is asked or touched", refusedRun.refused ~= nil
+        and not refusedRun.changed
+        and readFile(runDay) == fileOf(TIME_HEADER, { keepMain, keepScratch, keepNamedJunk, tornLine }))
+
+    local windowLog = readFile(noLogger.log) or ""
+    check("the log keeps what the window was asked to delete and what came of it",
+        windowLog:find("  Window: delete cancelled: Junk\n", 1, true) ~= nil
+        and windowLog:find("  Window: deleted 22m from all time, 3 time row(s) and 0 render row(s) in 1 file(s): Junk\n",
+            1, true) ~= nil
+        and windowLog:find("  Window: deleted nothing from all time, 0 time row(s)", 1, true) ~= nil
+        and windowLog:find("  Window: delete refused, logging runs from another copy: " .. keepName .. "\n", 1, true)
+            ~= nil, windowLog)
+    logFromWindow({}, "no log file named: nothing written, nothing raised")
+    os.remove(noLogger.log)
+    os.remove(runHook)
+    os.remove(otherData)
+    os.remove(utils.joinPath(deletedDir(runFolder), "2026-03-10_time.csv"))
+    os.remove(deletedDir(runFolder))
+    os.remove(runDay)
+    os.remove(runFolder)
+    check("the delete run folders are cleaned up", not utils.directoryExists(runFolder)
+        and not utils.directoryExists(otherData) and not utils.fileExists(runHook))
+
+    -- Merging: rows take one project name, the rows as they were are kept
+    local quotedOld = 'Old, "Name" 2'   -- an old name that needs quoting
+    local oldFeb = aTimeRow("2026-02-27", 600, "active", "Old Name", "T1")
+    local oldMar = aTimeRow("2026-03-10", 100, "idle", quotedOld, "T2")
+    local newMar = aTimeRow("2026-03-10", 700, "active", "New Name", "T1")
+    local otherMar = aTimeRow("2026-03-10", 50, "away", keepName, "Scratch")
+    local oldRender = aRenderRow("2026-03-10", "Old Name", "T1")
+    local mergeFolder = os.tmpname()
+    os.remove(mergeFolder)
+    utils.createDirectory(mergeFolder)
+    local mergeKept = mergedDir(mergeFolder)
+    local mergeFeb = utils.joinPath(mergeFolder, "2026-02-27_time.csv")
+    local mergeMar = utils.joinPath(mergeFolder, "2026-03-10_time.csv")
+    local mergeRenders = utils.joinPath(mergeFolder, "2026-03-10_renders.csv")
+    writeFileAtomic(mergeFeb, fileOf(TIME_HEADER, { oldFeb }))
+    writeFileAtomic(mergeMar, fileOf(TIME_HEADER, { oldMar, newMar, otherMar, tornLine }))
+    writeFileAtomic(mergeRenders, fileOf(RENDER_HEADER, { oldRender, keepRender }))
+    local oneRecord = { "Old Name", quotedOld, "New Name" }
+
+    check("the name logged last is the one in the latest row",
+        latestProject(mergeFolder, oneRecord, nil) == "New Name"
+        and latestProject(mergeFolder, { "Old Name", quotedOld }, nil) == quotedOld,
+        latestProject(mergeFolder, oneRecord, nil))
+    check("the project the logger is in right now counts as the latest; names never logged fall back to the first",
+        latestProject(mergeFolder, oneRecord, { lastT = base + 600,
+            span = { start = base, state = "active", project = "Old Name", timeline = "T", page = "edit" } }) == "Old Name"
+        and latestProject(mergeFolder, { "Never", "Logged" }, nil) == "Never")
+
+    local merged, mergeErr = mergeLoggedTime(mergeFolder, oneRecord, "New Name")
+    check("a merge renames the other names' time rows and render rows, in every daily file",
+        mergeErr == nil and merged.rows == 2 and merged.renderRows == 1 and merged.files == 3
+        and merged.seconds.active == 600 and merged.seconds.idle == 100, mergeErr or merged.rows)
+    check("renamed rows keep their place and all but the name; the other rows keep their exact text",
+        readFile(mergeFeb) == fileOf(TIME_HEADER, { aTimeRow("2026-02-27", 600, "active", "New Name", "T1") })
+        and readFile(mergeMar) == fileOf(TIME_HEADER,
+            { aTimeRow("2026-03-10", 100, "idle", "New Name", "T2"), newMar, otherMar, tornLine })
+        and readFile(mergeRenders) == fileOf(RENDER_HEADER, { aRenderRow("2026-03-10", "New Name", "T1"), keepRender }),
+        readFile(mergeMar))
+    check("the rows as they were are kept in the Merged folder, in files named like the daily ones",
+        readFile(utils.joinPath(mergeKept, "2026-02-27_time.csv")) == fileOf(TIME_HEADER, { oldFeb })
+        and readFile(utils.joinPath(mergeKept, "2026-03-10_time.csv")) == fileOf(TIME_HEADER, { oldMar })
+        and readFile(utils.joinPath(mergeKept, "2026-03-10_renders.csv")) == fileOf(RENDER_HEADER, { oldRender }))
+    local afterMerge = reportView(loadReport(mergeFolder, nil, nil, nil), "project")
+    check("the merged project is one record, from its first day on, and Merged is never read",
+        #afterMerge.rows == 2 and afterMerge.rows[1].key == "New Name" and afterMerge.rows[1].seconds.active == 1300
+        and afterMerge.rows[1].seconds.idle == 100 and afterMerge.rows[1].first == "2026-02-27", #afterMerge.rows)
+
+    local again, againErr = mergeLoggedTime(mergeFolder, { "New Name", keepName }, keepName)
+    check("a name that needs quoting goes in as a CSV field, and a second merge adds to the Merged files",
+        againErr == nil and again.rows == 3 and again.renderRows == 1
+        and readFile(mergeMar) == fileOf(TIME_HEADER, { aTimeRow("2026-03-10", 100, "idle", keepName, "T2"),
+            aTimeRow("2026-03-10", 700, "active", keepName, "T1"), otherMar, tornLine })
+        and readFile(utils.joinPath(mergeKept, "2026-03-10_time.csv")) == fileOf(TIME_HEADER,
+            { oldMar, aTimeRow("2026-03-10", 100, "idle", "New Name", "T2"), newMar }), againErr or again.rows)
+    check("names without rows are nothing to merge",
+        (mergeLoggedTime(mergeFolder, { "Nobody", "No one" }, "Nobody")).files == 0)
+    check("the merge dialog names the projects and says where their time goes",
+        mergeWarningText({ "A", "B" }) == "2 projects\nA\nB\n\nAll of their logged time, in every period, moves "
+            .. "under one name. The rows as they were are kept in the Merged folder inside the log folder.",
+        mergeWarningText({ "A", "B" }))
+
+    -- The whole merge as the window runs it, with logging off
+    local mergePaths = {
+        dataDir = mergeFolder .. "_data", heartbeat = mergeFolder .. "_data/time_tracker_heartbeat",
+        journal = mergeFolder .. "_data/time_tracker_state.json", stop = mergeFolder .. "_data/time_tracker_stop",
+        log = mergeFolder .. "_window.log",
+    }
+    local mergeHook = mergeFolder .. "_hook"
+    local function projectPlace(name, index)
+        return { row = { key = name, label = name, seconds = {}, children = {} }, rowIndex = index }
+    end
+    local twoPlaced = {
+        projectPlace(keepName, 2), projectPlace("Extra", 1),
+        { row = restRow, rowIndex = 3 },
+        { row = rowA, rowIndex = 4, child = rowA.children[1], childIndex = 1 },
+    }
+    local mergeText, mergeDefault = nil, nil
+    local cancelledMerge = mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, function(text, name)
+        mergeText, mergeDefault = text, name
+        return nil
+    end)
+    check("the merge dialog opens with the name logged last; cancelled, nothing changes",
+        next(cancelledMerge) == nil and mergeDefault == keepName
+        and tostring(mergeText):find("2 projects\nExtra\n" .. keepName .. "\n", 1, true) == 1
+        and (readFile(mergeMar) or ""):find("Final", 1, true) == nil, mergeDefault)
+    local unnamedMerge = mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, function() return "   " end)
+    check("no name typed, nothing merged", not unnamedMerge.changed
+        and unnamedMerge.note == "Type the name to merge under. Nothing was merged.")
+    local mergedRun = mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, function() return "  Final\tCut " end)
+    check("a typed name is tidied and every selected project goes under it", mergedRun.changed == true
+        and #mergedRun.problems == 0
+        and mergedRun.note == "Merged 2 projects into Final Cut. The rows as they were are in the Merged folder."
+        and readFile(mergeFeb) == fileOf(TIME_HEADER, { aTimeRow("2026-02-27", 600, "active", "Final Cut", "T1") })
+        and not utils.fileExists(mergePaths.stop), mergedRun.note)
+    check("one project, with timelines and folded rows around it, is nothing to merge",
+        mergePlaced(mergePaths, mergeHook, mergeFolder, { twoPlaced[1], twoPlaced[3], twoPlaced[4] }, neverAsked).note
+            == "Select two or more projects to merge.")
+
+    local mergeOther = mergeFolder .. "_other"
+    utils.createDirectory(mergeOther)
+    writeFileAtomic(mergeHook, buildHookContent({
+        scriptPath = mergeOther .. "/time_tracker.lua", dataDir = mergeOther,
+        heartbeat = mergeOther .. "/time_tracker_heartbeat", lock = mergeOther .. "/time_tracker.lock",
+        bootLog = mergeOther .. "/time_tracker_boot.log",
+    }, mergeHook))
+    check("logging from another copy: the merge is refused before anything is asked",
+        mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, neverAsked).refused ~= nil)
+    local mergeLog = readFile(mergePaths.log) or ""
+    check("the log keeps what was merged into what",
+        mergeLog:find("  Window: merge cancelled: Extra, " .. keepName .. "\n", 1, true) ~= nil
+        and mergeLog:find("  Window: merged into Final Cut, 4 time row(s) and 2 render row(s) in 3 file(s): Extra, "
+            .. keepName .. "\n", 1, true) ~= nil
+        and mergeLog:find("  Window: merge refused, logging runs from another copy: ", 1, true) ~= nil, mergeLog)
+
+    os.remove(mergePaths.log)
+    os.remove(mergeHook)
+    os.remove(mergeOther)
+    for _, name in ipairs({ "2026-02-27_time.csv", "2026-03-10_time.csv", "2026-03-10_renders.csv" }) do
+        os.remove(utils.joinPath(mergeKept, name))
+        os.remove(utils.joinPath(mergeFolder, name))
+    end
+    os.remove(mergeKept)
+    os.remove(mergeFolder)
+    check("the merge test folders are cleaned up", not utils.directoryExists(mergeFolder)
+        and not utils.directoryExists(mergeOther) and not utils.fileExists(mergeHook))
+
+    -- The stop file: a stop stays, a pause runs out
+    local stopFile = os.tmpname()
+    local stopPaths = { stop = stopFile }
+    local function stopFileWith(text)
+        writeFileAtomic(stopFile, text)
+        return stopRequest(stopPaths)
+    end
+    check("a stop is a stop however old it is", stopFileWith("100\n") == "stop" and readFile(stopFile) ~= nil
+        and stopFileWith("") == "stop")
+    check("a fresh pause is a pause", stopFileWith(os.time() .. " pause\n") == "pause"
+        and readFile(stopFile) ~= nil)
+    check("a pause left behind runs out and is cleared",
+        stopFileWith((os.time() - CONFIG.PAUSE_EXPIRES_S - 5) .. " pause\n") == nil and readFile(stopFile) == nil)
+    check("no stop file, nothing asked", stopRequest(stopPaths) == nil)
+    os.remove(stopFile)
+
+    checkPauseAndColumns(check)
 
     print()
     if failures == 0 then

@@ -698,7 +698,14 @@ end
 --     title: Window title (optional, defaults based on icon)
 --     message: Main message text
 --     icon: 'success'|'warning'|'error'|'info' (default: 'info')
+--     buttons: { {id, text, value, style = 'primary'|'secondary'} } stacked
+--       top to bottom (default: one OK button); closeValue: the result when
+--       the window is closed instead
+--     input: { label, text } adds one text field under the message, opening
+--       with text in it. Return in the field presses the primary button.
 --   }
+-- Returns the clicked button's value, and with an input the field's text as
+-- a second value.
 function UI.showStatusDialog(ui, dispatcher, options)
     options = options or {}
 
@@ -726,6 +733,8 @@ function UI.showStatusDialog(ui, dispatcher, options)
     -- Buttons: default to a single OK that returns nil (back-compat). Callers can
     -- pass a vertical stack of {id, text, value, style} and get the clicked value.
     local buttons = options.buttons or {{ id = 'OkButton', text = 'OK', value = nil, style = 'primary' }}
+    local input = type(options.input) == "table" and options.input or nil
+    local INPUT_LABEL_HEIGHT, INPUT_HEIGHT, INPUT_GAP = 20, 34, 16
 
     local DIALOG_PADDING = 28
     local DIALOG_WIDTH = 320
@@ -793,10 +802,11 @@ function UI.showStatusDialog(ui, dispatcher, options)
     -- 230 base (not 224): the extra ~6px keeps the button off the bottom edge in
     -- the long-message branch, where height lands exactly on FIXED + message and
     -- gets no slack from the MIN_HEIGHT floor.
-    local FIXED_HEIGHT = 230 + (#buttons - 1) * PER_BUTTON
+    local inputHeight = input and (INPUT_LABEL_HEIGHT + INPUT_HEIGHT + INPUT_GAP) or 0
+    local FIXED_HEIGHT = 230 + (#buttons - 1) * PER_BUTTON + inputHeight
     local messageHeight = estimateMessageHeight(statusMessage, CONTENT_WIDTH)
-    local MIN_HEIGHT = 260 + (#buttons - 1) * PER_BUTTON
-    local MAX_HEIGHT = 500 + (#buttons - 1) * PER_BUTTON
+    local MIN_HEIGHT = 260 + (#buttons - 1) * PER_BUTTON + inputHeight
+    local MAX_HEIGHT = 500 + (#buttons - 1) * PER_BUTTON + inputHeight
     local DIALOG_HEIGHT = math.max(MIN_HEIGHT, math.min(MAX_HEIGHT, FIXED_HEIGHT + messageHeight))
 
     -- Build the content column, then append the vertical button stack.
@@ -847,6 +857,29 @@ function UI.showStatusDialog(ui, dispatcher, options)
         ui:VGap(20),
     }
 
+    -- The text field, its label above it so the field gets the full width
+    if input then
+        table.insert(content, ui:Label{
+            Text = input.label or "",
+            Font = ui:Font{ PixelSize = 12 },
+            Weight = 0,
+            MinimumSize = {0, INPUT_LABEL_HEIGHT},
+            MaximumSize = {16777215, INPUT_LABEL_HEIGHT},
+            StyleSheet = "color: " .. C.statusTextDim .. ";",
+        })
+        table.insert(content, ui:LineEdit{
+            ID = 'StatusInput',
+            Text = tostring(input.text or ""),
+            Weight = 0,
+            MinimumSize = {0, INPUT_HEIGHT},
+            MaximumSize = {16777215, INPUT_HEIGHT},
+            Font = ui:Font{ PixelSize = 12 },
+            StyleSheet = S.INPUT,
+            Events = { ReturnPressed = true },
+        })
+        table.insert(content, ui:VGap(INPUT_GAP))
+    end
+
     for i, btn in ipairs(buttons) do
         if i > 1 then table.insert(content, ui:VGap(8)) end
         table.insert(content, ui:HGroup{
@@ -889,11 +922,31 @@ function UI.showStatusDialog(ui, dispatcher, options)
     UI.applyDialogPlatformAttributes(win)
 
     local result = options.closeValue
+    local inputText = nil   -- the field's text when a button was pressed
+
+    local function finish(value)
+        result = value
+        if input then
+            inputText = tostring(win:Find('StatusInput').Text or "")
+        end
+        dispatcher:ExitLoop()
+    end
 
     for _, btn in ipairs(buttons) do
         win.On[btn.id].Clicked = function(ev)
-            result = btn.value
-            dispatcher:ExitLoop()
+            finish(btn.value)
+        end
+    end
+
+    if input then
+        -- Return in the field is the primary button
+        function win.On.StatusInput.ReturnPressed(ev)
+            for _, btn in ipairs(buttons) do
+                if btn.style ~= 'secondary' then
+                    finish(btn.value)
+                    return
+                end
+            end
         end
     end
 
@@ -908,7 +961,7 @@ function UI.showStatusDialog(ui, dispatcher, options)
     dispatcher:RunLoop()
     win:Hide()
 
-    return result
+    return result, inputText
 end
 
 -- Convenience wrapper: Show success dialog
