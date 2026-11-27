@@ -19,11 +19,19 @@ local Core = {}
 -- PLATFORM DETECTION
 -- ============================================================================
 
--- Detect platform using Fusion's built-in FuPLATFORM_* globals
--- These are always available in DaVinci Resolve's Lua environment
-Core.IS_WINDOWS = FuPLATFORM_WINDOWS or false
-Core.IS_MACOS = FuPLATFORM_MAC or false
-Core.IS_LINUX = FuPLATFORM_LINUX or false
+-- Detect the platform from Fusion's FuPLATFORM_* globals. A host that sets
+-- none of them is read from the Lua runtime instead: the path separator gives
+-- Windows away, and LuaJIT's jit.os tells macOS from Linux.
+local onWindows, onMac, onLinux = FuPLATFORM_WINDOWS, FuPLATFORM_MAC, FuPLATFORM_LINUX
+if not (onWindows or onMac or onLinux) then
+    local jitOS = type(jit) == "table" and jit.os or nil
+    onWindows = package.config:sub(1, 1) == "\\"
+    onMac = not onWindows and jitOS == "OSX"
+    onLinux = not onWindows and jitOS == "Linux"
+end
+Core.IS_WINDOWS = onWindows and true or false
+Core.IS_MACOS = onMac and true or false
+Core.IS_LINUX = onLinux and true or false
 
 -- Path separator
 Core.PATH_SEP = Core.IS_WINDOWS and '\\' or '/'
@@ -444,7 +452,8 @@ end
 -- flashes on Windows. Never route URLs through bmd.openfileexternal - it only
 -- handles filesystem paths, and for a URL it returns false and opens nothing
 -- (verified macOS, Resolve 21.2). os.execute branches remain as fallback for
--- when openurl is missing or reports failure.
+-- when openurl is missing or reports failure; the POSIX ones quote the URL so
+-- the shell cannot expand anything inside it.
 function Core.openURL(url)
     if bmd and bmd.openurl then
         local ok, opened = pcall(bmd.openurl, url)
@@ -453,10 +462,10 @@ function Core.openURL(url)
     if Core.IS_WINDOWS then
         os.execute('start "" "' .. url .. '"')
     elseif Core.IS_MACOS then
-        os.execute('open "' .. url .. '"')
+        os.execute('open ' .. Core.shellQuote(url))
     else
         -- Linux: use xdg-open
-        os.execute('xdg-open "' .. url .. '" 2>/dev/null &')
+        os.execute('xdg-open ' .. Core.shellQuote(url) .. ' 2>/dev/null &')
     end
 end
 
@@ -469,9 +478,9 @@ function Core.openFolder(path)
         return
     end
     if Core.IS_MACOS then
-        os.execute(string.format('open "%s"', path))
+        os.execute('open ' .. Core.shellQuote(path))
     elseif Core.IS_LINUX then
-        os.execute(string.format('xdg-open "%s" &', path))
+        os.execute('xdg-open ' .. Core.shellQuote(path) .. ' &')
     else
         -- Windows: use explorer, convert path separators
         local winPath = path:gsub("/", "\\")
@@ -496,8 +505,8 @@ function Core.copyToClipboard(text)
     elseif Core.IS_LINUX then
         command = "xclip -selection clipboard 2>/dev/null"
     else
-        -- Default to pbcopy: FuPLATFORM_* globals are absent under bare
-        -- fuscript, so an undetected platform is most likely still macOS
+        -- Default to pbcopy: a platform that could not be detected is most
+        -- likely still macOS
         command = "pbcopy"
     end
 

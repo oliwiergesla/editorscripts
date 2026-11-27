@@ -137,12 +137,15 @@ end
 
 -- Get all selected timeline items from the Media Pool
 -- Returns: array of {name = string, timeline = timeline object, clipItem = clip object}, error message
+-- On failure a third value tells the two kinds of failure apart:
+-- "no-selection" when no timeline is selected (the user can fix that), nil
+-- when timelines are selected but could not be resolved.
 function Timeline.getSelectedTimelines(project, mediaPool, forceLegacy)
 
     local selectedClips = mediaPool:GetSelectedClips()
 
     if not selectedClips or #selectedClips == 0 then
-        return nil, "No items selected in Media Pool"
+        return nil, "No items selected in Media Pool", "no-selection"
     end
 
     local lookupTimeline, lookupErr =
@@ -196,7 +199,7 @@ function Timeline.getSelectedTimelines(project, mediaPool, forceLegacy)
         if skippedCount > 0 then
             return nil, "Selected timelines could not be matched to any timeline in the project"
         end
-        return nil, "No timelines selected (only non-timeline items found)"
+        return nil, "No timelines selected (only non-timeline items found)", "no-selection"
     end
 
     return timelines, nil
@@ -465,56 +468,6 @@ function Timeline.deleteEmptyVideoTracks(project, timeline, trackType)
     -- Check tracks from bottom to top (reverse order to avoid index shifting issues)
     for trackIndex = trackCount, 1, -1 do
         if Timeline.isTrackEmpty(timeline, trackType, trackIndex) then
-            -- Try to delete track directly first
-            local deleteSuccess = timeline:DeleteTrack(trackType, trackIndex)
-
-            -- If direct deletion fails and we haven't set current yet, try with current timeline
-            if not deleteSuccess and not isTimelineCurrent and project then
-                local success, setErr = Timeline.setCurrentTimeline(project, timeline)
-                if success then
-                    isTimelineCurrent = true
-                    -- Retry deletion with timeline as current
-                    deleteSuccess = timeline:DeleteTrack(trackType, trackIndex)
-                else
-                    return tracksDeleted, setErr or "Could not set timeline as current"
-                end
-            end
-
-            if deleteSuccess then
-                tracksDeleted = tracksDeleted + 1
-            end
-        end
-    end
-
-    return tracksDeleted, nil
-end
-
--- Delete all tracks except specified track index
--- Parameters:
---   project: Project object
---   timeline: Timeline object
---   trackType: Track type to process (default: "video")
---   keepTrackIndex: Track index to keep (default: 1)
--- Returns: Number of tracks deleted, error message
-function Timeline.deleteAllTracksExcept(project, timeline, trackType, keepTrackIndex)
-    if not timeline then
-        return 0, "Timeline not available"
-    end
-
-    trackType = trackType or "video"
-    keepTrackIndex = keepTrackIndex or 1
-    local isTimelineCurrent = false
-    local trackCount = Timeline.getTrackCount(timeline, trackType)
-    local tracksDeleted = 0
-
-    if trackCount <= 1 then
-        return 0, nil  -- Nothing to delete
-    end
-
-    -- Delete from highest to lowest to avoid index shifting issues
-    for trackIndex = trackCount, 1, -1 do
-        -- Skip the track we want to keep
-        if trackIndex ~= keepTrackIndex then
             -- Try to delete track directly first
             local deleteSuccess = timeline:DeleteTrack(trackType, trackIndex)
 
@@ -835,7 +788,8 @@ function Timeline.replaceClip(project, timeline, mediaPool, oldClipInfo, newMedi
     local addedClips = mediaPool:AppendToTimeline({clipInfo})
 
     if not addedClips or #addedClips == 0 then
-        return false, "Failed to add replacement clip"
+        -- Say so: the caller is left with a gap where the clip was
+        return false, "Failed to add replacement clip; the original clip was already removed"
     end
 
     return true, nil

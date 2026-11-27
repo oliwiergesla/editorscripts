@@ -8,7 +8,6 @@
 
     This module provides:
     - Bin/folder operations in the Media Pool
-    - Media item search and management
     - Render settings calculations
 --]]
 
@@ -104,79 +103,6 @@ function Media.collectClips(folder, filterFn, results)
     end
 
     return results
-end
-
--- Build a clip name -> MediaPoolItem cache for O(1) lookups
--- Use this when you need to find multiple media pool items in a single script run
--- Parameters:
---   mediaPool: MediaPool object
---   currentBin: Optional starting bin (defaults to root folder)
---   cache: Optional existing cache table to extend
--- Returns: Table mapping clip names to MediaPoolItem objects
-function Media.buildMediaPoolCache(mediaPool, currentBin, cache)
-    cache = cache or {}
-    currentBin = currentBin or mediaPool:GetRootFolder()
-
-    if not currentBin then
-        return cache
-    end
-
-    local clips = currentBin:GetClipList()
-    if clips then
-        for _, clip in ipairs(clips) do
-            cache[clip:GetName()] = clip
-        end
-    end
-
-    local subFolders = currentBin:GetSubFolderList()
-    if subFolders then
-        for _, folder in ipairs(subFolders) do
-            Media.buildMediaPoolCache(mediaPool, folder, cache)
-        end
-    end
-
-    return cache
-end
-
--- Find a media pool item by name (searches recursively through bins)
--- Parameters:
---   mediaPool: MediaPool object
---   itemName: Name of the item to find
---   currentBin: Optional starting bin (defaults to root folder)
--- Returns: MediaPoolItem object or nil
-function Media.findMediaPoolItem(mediaPool, itemName, currentBin)
-    if not itemName then
-        return nil
-    end
-
-    currentBin = currentBin or mediaPool:GetRootFolder()
-
-    if not currentBin then
-        return nil
-    end
-
-    -- Check clips in current bin
-    local clips = currentBin:GetClipList()
-    if clips then
-        for _, clip in ipairs(clips) do
-            if clip:GetName() == itemName then
-                return clip
-            end
-        end
-    end
-
-    -- Check subfolders recursively
-    local subFolders = currentBin:GetSubFolderList()
-    if subFolders then
-        for _, folder in ipairs(subFolders) do
-            local result = Media.findMediaPoolItem(mediaPool, itemName, folder)
-            if result then
-                return result
-            end
-        end
-    end
-
-    return nil
 end
 
 -- ============================================================================

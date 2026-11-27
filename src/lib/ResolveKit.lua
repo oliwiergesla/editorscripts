@@ -177,7 +177,6 @@ ResolveKit.timelineNameContains = Timeline.timelineNameContains
 ResolveKit.getTrackCount = Timeline.getTrackCount
 ResolveKit.isTrackEmpty = Timeline.isTrackEmpty
 ResolveKit.deleteEmptyVideoTracks = Timeline.deleteEmptyVideoTracks
-ResolveKit.deleteAllTracksExcept = Timeline.deleteAllTracksExcept
 
 -- Clip Operations
 ResolveKit.findDisabledClips = Timeline.findDisabledClips
@@ -281,8 +280,6 @@ ResolveKit.newPdfWriter = PdfWriter.new
 -- Bin/Folder Operations
 ResolveKit.getBin = Media.getBin
 ResolveKit.collectClips = Media.collectClips
-ResolveKit.buildMediaPoolCache = Media.buildMediaPoolCache
-ResolveKit.findMediaPoolItem = Media.findMediaPoolItem
 
 -- Render Settings
 ResolveKit.calculateBitrateForFileSize = Media.calculateBitrateForFileSize
@@ -292,20 +289,27 @@ ResolveKit.calculateBitrateForFileSize = Media.calculateBitrateForFileSize
 -- ============================================================================
 
 -- Get selected timelines with built-in error handling
--- Shows warning + error dialog if no timelines selected, returns nil
+-- Shows warning + error dialog and returns nil when no timeline is selected,
+-- or when the selected ones cannot be resolved (the dialog then says why)
 -- Parameters:
 --   project, mediaPool: Resolve objects
 --   ui, dispatcher: UI objects for error dialog
 --   dialogMessage: (optional) Custom dialog body text
 -- Returns: selectedTimelines array or nil
 function ResolveKit.requireSelectedTimelines(project, mediaPool, ui, dispatcher, dialogMessage)
-    local selectedTimelines, err = Timeline.getSelectedTimelines(project, mediaPool)
+    local selectedTimelines, err, reason = Timeline.getSelectedTimelines(project, mediaPool)
 
     if not selectedTimelines then
         Core.printWarning(err or "No timelines selected in Media Pool.")
-        UI.showErrorDialog(ui, dispatcher,
-            dialogMessage or "No timelines selected.\nSelect one or more timelines in the Media Pool.",
-            "No Selection")
+        if reason == "no-selection" or not err then
+            UI.showErrorDialog(ui, dispatcher,
+                dialogMessage or "No timelines selected.\nSelect one or more timelines in the Media Pool.",
+                "No Selection")
+        else
+            -- Timelines are selected, so asking for a selection would send the
+            -- user in a circle: show what went wrong instead
+            UI.showErrorDialog(ui, dispatcher, err .. ".", "Selection Not Readable")
+        end
         return nil
     end
 

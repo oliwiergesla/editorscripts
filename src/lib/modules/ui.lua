@@ -17,7 +17,12 @@ local UI = {}
 
 local WEBSITE_URL = "https://editorscripts.com"
 
-local IS_MACOS = FuPLATFORM_MAC or false
+-- Same detection as core.lua, repeated because this module does not load it:
+-- Fusion's flag, or LuaJIT's jit.os on a host that sets no FuPLATFORM_* global
+local IS_MACOS = FuPLATFORM_MAC and true or false
+if not (FuPLATFORM_WINDOWS or FuPLATFORM_MAC or FuPLATFORM_LINUX) then
+    IS_MACOS = type(jit) == "table" and jit.os == "OSX"
+end
 
 -- ============================================================================
 -- Platform Window Flags
