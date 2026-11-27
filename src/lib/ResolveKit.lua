@@ -50,9 +50,10 @@ local function resolveTheme()
     return Core.getResolveTheme()
 end
 
--- UI module needs the composed theme resolver and a way to put embedded
--- images on disk (stylesheets cannot load them from memory)
-UI._injectDependencies(resolveTheme, FileSystem.writeEmbeddedFile)
+-- UI module needs the composed theme resolver, a way to put embedded images
+-- on disk (stylesheets cannot load them from memory), and the Console opener
+-- behind the footer's version text
+UI._injectDependencies(resolveTheme, FileSystem.writeEmbeddedFile, Core.showConsole)
 
 -- Timeline module needs the Resolve version check for its behaviour gates
 Timeline._injectDependencies(Core.resolveAtLeast)
@@ -137,6 +138,7 @@ ResolveKit.sleep = Core.sleep
 ResolveKit.openURL = Core.openURL
 ResolveKit.openFolder = Core.openFolder
 ResolveKit.copyToClipboard = Core.copyToClipboard
+ResolveKit.showConsole = Core.showConsole
 ResolveKit.showSystemAlert = Core.showSystemAlert
 
 -- Platform Detection

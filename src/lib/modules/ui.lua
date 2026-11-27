@@ -38,12 +38,48 @@ function UI.getDialogFlags()
     return { Window = true }
 end
 
--- Call after AddWindow: keeps macOS Tool windows floating above Resolve.
--- No-op on other platforms (regular windows manage their own stacking).
+-- The footer's version text (createFooter) is a hidden switch for power
+-- users: a double-click on it opens Resolve's Console. A Button has no
+-- double-click event, so the second of two Clicked events inside the interval
+-- counts as one.
+local FOOTER_VERSION_ID = "FooterVersion"
+local DOUBLE_CLICK_SECONDS = 0.5
+
+-- Seconds on a clock that keeps running while the script waits for events
+-- (os.clock counts only the script's own CPU time, which stands still then)
+local function clickClock()
+    if bmd and bmd.gettime then
+        return bmd.gettime()
+    end
+    return os.time()
+end
+
+-- Sets the window's handler for the footer's version text. A plain Lua table
+-- write: no call to Resolve, and a window without a footer never fires it.
+local function wireFooterVersion(win)
+    local lastClick = nil
+    win.On[FOOTER_VERSION_ID].Clicked = function()
+        local now = clickClock()
+        if lastClick and now - lastClick <= DOUBLE_CLICK_SECONDS then
+            lastClick = nil
+            if UI._showConsole then
+                UI._showConsole()
+            end
+        else
+            lastClick = now
+        end
+    end
+end
+
+-- Call after AddWindow: keeps macOS Tool windows floating above Resolve
+-- (regular windows on other platforms manage their own stacking), and wires
+-- the footer's version text on every platform.
 function UI.applyDialogPlatformAttributes(win)
     if IS_MACOS then
         win:SetAttribute('WA_MacAlwaysShowToolWindow', true)
     end
+    -- The hidden switch must never stand in the way of a dialog opening
+    pcall(wireFooterVersion, win)
 end
 
 -- ============================================================================
@@ -321,10 +357,12 @@ local STATUS_ICON_STYLE = [[
 UI._resolveTheme = nil   -- () -> "gray"|"blue"; composed by the facade
                          -- (user_preferences.json override, then file detection)
 UI._writeEmbeddedFile = nil  -- (filename, base64) -> path | nil, err
+UI._showConsole = nil        -- () -> true | nil, err; opens Resolve's Console
 
-function UI._injectDependencies(resolveTheme, writeEmbeddedFile)
+function UI._injectDependencies(resolveTheme, writeEmbeddedFile, showConsole)
     UI._resolveTheme = resolveTheme
     UI._writeEmbeddedFile = writeEmbeddedFile
+    UI._showConsole = showConsole
 end
 
 local resolvedTheme, resolvedColors, resolvedStyles
@@ -1036,7 +1074,7 @@ end
 
 --- Creates a reusable footer element for script dialogs
 -- Layout: EditorScripts logo (links to the website) on the left, script name
--- and version on the right.
+-- and version on the right. A double-click on the version opens the Console.
 -- @param ui Fusion UIManager instance
 -- @param options Table with footer options:
 --   - scriptName (string): Display name for the script
@@ -1092,10 +1130,19 @@ function UI.createFooter(ui, options)
                 Weight = 0,
                 StyleSheet = "color: " .. C.textMuted .. "; font-size: 10px;",
             },
-            ui:Label{
+            -- The version is a flat Button dressed as the Label beside it,
+            -- because a Label takes no clicks: a double-click on it opens
+            -- the Console (wired in applyDialogPlatformAttributes). It looks
+            -- the same in every state, so nothing gives it away.
+            ui:Button{
+                ID = FOOTER_VERSION_ID,
                 Text = "v" .. version,
                 Weight = 0,
-                StyleSheet = "color: " .. C.versionGhost .. "; font-size: 10px;",
+                Flat = true,
+                StyleSheet = "QPushButton, QPushButton:hover, QPushButton:pressed, QPushButton:disabled {"
+                    .. " background-color: transparent; border: none; outline: none;"
+                    .. " padding: 0px; margin: 0px; min-width: 0px; min-height: 0px;"
+                    .. " color: " .. C.versionGhost .. "; font-size: 10px; }",
             },
             ui:HGap(padding),
         },

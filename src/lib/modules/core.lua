@@ -488,6 +488,21 @@ function Core.openFolder(path)
     end
 end
 
+-- Open Resolve's Console window (Workspace > Console), where the print output
+-- of every script run from the Scripts menu lands
+-- Returns: true, nil on success / nil, error message on failure
+function Core.showConsole()
+    local ok, err = pcall(function()
+        local resolve = assert(Core.getResolve())
+        local fusion = assert(resolve:Fusion(), "Fusion not available")
+        fusion:ShowConsole()
+    end)
+    if not ok then
+        return nil, tostring(err)
+    end
+    return true, nil
+end
+
 -- Copy text to the system clipboard
 -- Returns: true, nil on success / nil, error message on failure
 function Core.copyToClipboard(text)
