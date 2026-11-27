@@ -25,6 +25,11 @@
 # embedding every production script from src/scripts/ with a per-script
 # selection dialog and never-downgrade version checks. Filtered runs skip it
 # (the suite needs all payloads freshly built); run ./build.sh to refresh it.
+# The built scripts all end in the same bytes (the bundled library), so the
+# suite installer stores that ending once and each script as its own beginning.
+#
+# Every installer is checked after it is written: the script it would install
+# must equal the standalone build (tools/suite_payload.lua verify).
 #
 # Requirements:
 #   - luabundler (npm): npm install -g luabundler
@@ -43,6 +48,7 @@ DIST_DIR="$SCRIPT_DIR/dist"
 LIB_DIR="$SRC_DIR/lib"
 TEMPLATE="$SRC_DIR/installer/installer_template.lua"
 EMBED_TOOL="$SCRIPT_DIR/tools/embed_content.lua"
+SUITE_PAYLOAD_TOOL="$SCRIPT_DIR/tools/suite_payload.lua"
 
 # Copyright holder stamped into built file headers. If you fork this repo to
 # build your own scripts, change this to your own name.
@@ -167,6 +173,11 @@ check_dependencies() {
         missing=1
     fi
 
+    if [ ! -f "$SUITE_PAYLOAD_TOOL" ]; then
+        log_error "Suite payload tool not found: $SUITE_PAYLOAD_TOOL"
+        missing=1
+    fi
+
     if [ $missing -eq 1 ]; then
         exit 1
     fi
@@ -222,12 +233,15 @@ kebab_name() {
 # ============================================================================
 
 # Writes the Lua SCRIPTS-table entries for the installer template's
-# {{SCRIPTS_TABLE}} placeholder. Takes the output file followed by
-# name/version/filename triplets; entry i gets a {{SCRIPTi_CONTENT}}
-# placeholder that a later embed_content.lua pair fills with the payload.
+# {{SCRIPTS_TABLE}} placeholder. Takes the output file, the field the payload
+# goes in, then name/version/filename triplets; entry i gets a
+# {{SCRIPTi_CONTENT}} placeholder that a later embed_content.lua pair fills.
+# The field is "content" for a whole script, or "prefix" for a script stored
+# as its own beginning plus the installer's shared ending.
 generate_scripts_fragment() {
     local out_file="$1"
-    shift
+    local field="$2"
+    shift 2
     : > "$out_file"
 
     local i=1
@@ -242,7 +256,7 @@ generate_scripts_fragment() {
         name = "$(lua_escape "$name")",
         version = "$(lua_escape "$version")",
         filename = "$(lua_escape "$filename")",
-        content = [=====[
+        ${field} = [=====[
 {{SCRIPT${i}_CONTENT}}
 ]=====],
     },
@@ -399,14 +413,26 @@ build_script() {
     # payloads (the fragment pair must come first: it introduces the
     # {{SCRIPT1_CONTENT}} placeholder the next pair fills)
     local fragment="$BUILD_TMP/scripts_fragment.lua"
-    generate_scripts_fragment "$fragment" "$display_name" "$version" "$install_filename"
+    generate_scripts_fragment "$fragment" content "$display_name" "$version" "$install_filename"
+
+    # A single-script installer embeds its script whole: no shared ending
+    local empty_tail="$BUILD_TMP/empty_tail.lua"
+    : > "$empty_tail"
 
     local dist_installer="$dist_path/$installer_filename"
     lua "$EMBED_TOOL" "$installer_temp" "$dist_installer" \
         "raw:{{SCRIPTS_TABLE}}" "$fragment" \
         "{{SCRIPT1_CONTENT}}" "$dist_script" \
+        "{{COMMON_TAIL}}" "$empty_tail" \
         "{{TOOL1_CONTENT}}" "${TOOL_FILES[0]}" \
         "{{TOOL2_CONTENT}}" "${TOOL_FILES[1]}"
+
+    # The script the installer would write must equal the standalone build
+    if ! lua "$SUITE_PAYLOAD_TOOL" verify "$dist_installer" "$dist_script"; then
+        log_error "  Installer payload does not match the built script"
+        rm -f "$dist_installer"
+        return 1
+    fi
 
     local installer_size
     installer_size=$(wc -c < "$dist_installer" | tr -d ' ')
@@ -487,7 +513,37 @@ build_suite() {
     for i in "${!sorted_names[@]}"; do
         triplets+=("${sorted_names[$i]}" "${sorted_versions[$i]}" "${sorted_names[$i]}.lua")
     done
-    generate_scripts_fragment "$fragment" "${triplets[@]}"
+
+    # Store the ending the finished scripts share (the bundled library) once:
+    # each script is embedded as its own beginning and the installer rebuilds
+    # it. When no shared ending holds the library (status 3), the scripts are
+    # embedded whole, exactly as in a single-script installer.
+    local split_dir="$BUILD_TMP/suite_split"
+    rm -rf "$split_dir"
+    mkdir -p "$split_dir"
+    local empty_tail="$BUILD_TMP/empty_tail.lua"
+    : > "$empty_tail"
+
+    local payload_field="content"
+    local payload_files=("${sorted_files[@]}")
+    local tail_file="$empty_tail"
+    local split_status=0
+    lua "$SUITE_PAYLOAD_TOOL" split "$split_dir" "${sorted_files[@]}" || split_status=$?
+    if [ "$split_status" -eq 0 ]; then
+        payload_field="prefix"
+        tail_file="$split_dir/tail.lua"
+        payload_files=()
+        for i in "${!sorted_files[@]}"; do
+            payload_files+=("$split_dir/prefix_$((i + 1)).lua")
+        done
+    elif [ "$split_status" -eq 3 ]; then
+        log_warn "  Shared ending not stored; embedding the scripts whole"
+    else
+        log_error "Suite payload split failed"
+        return 1
+    fi
+
+    generate_scripts_fragment "$fragment" "$payload_field" "${triplets[@]}"
 
     # Replace metadata placeholders
     local installer_temp="$BUILD_TMP/suite_installer_temp.lua"
@@ -504,9 +560,10 @@ build_suite() {
 
     # Embed the fragment first, then every payload it references
     local embed_args=("raw:{{SCRIPTS_TABLE}}" "$fragment")
-    for i in "${!sorted_files[@]}"; do
-        embed_args+=("{{SCRIPT$((i + 1))_CONTENT}}" "${sorted_files[$i]}")
+    for i in "${!payload_files[@]}"; do
+        embed_args+=("{{SCRIPT$((i + 1))_CONTENT}}" "${payload_files[$i]}")
     done
+    embed_args+=("{{COMMON_TAIL}}" "$tail_file")
     embed_args+=("{{TOOL1_CONTENT}}" "${TOOL_FILES[0]}")
     embed_args+=("{{TOOL2_CONTENT}}" "${TOOL_FILES[1]}")
 
@@ -516,7 +573,15 @@ build_suite() {
         return 1
     fi
 
+    # Every script the installer would write must equal its standalone build
+    if ! lua "$SUITE_PAYLOAD_TOOL" verify "$dist_installer" "${sorted_files[@]}"; then
+        log_error "Suite installer payload does not match the built scripts"
+        rm -f "$dist_installer"
+        return 1
+    fi
+
     rm -f "$fragment" "$installer_temp"
+    rm -rf "$split_dir"
 
     local installer_size
     installer_size=$(wc -c < "$dist_installer" | tr -d ' ')

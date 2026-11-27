@@ -32,6 +32,16 @@ local SCRIPTS = {
 {{SCRIPTS_TABLE}}
 }
 
+-- The ending all embedded scripts share (the bundled library), stored once.
+-- The suite installer carries each script as its own beginning (`prefix`), and
+-- the loop below the tools table puts the two together. A single-script
+-- installer embeds its script whole (`content`) and leaves this empty.
+-- Populated by build script, which also checks every script against its
+-- standalone build (tools/suite_payload.lua).
+local COMMON_TAIL = [=====[
+{{COMMON_TAIL}}
+]=====]
+
 -- Bundled utility tools, installed into the Tools/ subfolder alongside every
 -- script (populated by build script)
 local TOOLS = {
@@ -52,6 +62,16 @@ local TOOLS = {
 ]=====],
     },
 }
+
+-- Rebuild every script that is stored as a beginning plus the shared ending.
+-- This stays above the environment check section: tools/suite_payload.lua runs
+-- everything above that section outside Resolve to verify the result, so
+-- nothing up here may use a Fusion global.
+for _, entry in ipairs(SCRIPTS) do
+    if entry.prefix then
+        entry.content = entry.prefix .. COMMON_TAIL
+    end
+end
 
 -- ============================================================================
 -- ENVIRONMENT CHECK
