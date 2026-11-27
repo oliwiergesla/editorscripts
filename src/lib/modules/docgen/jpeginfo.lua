@@ -75,6 +75,9 @@ function JpegInfo.parse(bytes)
             -- Is this an SOF (frame header) marker?
             if marker >= 0xC0 and marker <= 0xCF and not NON_SOF[marker] then
                 -- Segment payload: precision(1) height(2 BE) width(2 BE) components(1)
+                if pos + 7 > len then
+                    return nil, "truncated JPEG frame header"
+                end
                 local bits = string.byte(bytes, pos + 2)
                 local height = BinWriter.u16be(bytes, pos + 3)
                 local width = BinWriter.u16be(bytes, pos + 5)

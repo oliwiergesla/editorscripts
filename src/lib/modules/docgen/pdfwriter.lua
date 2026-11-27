@@ -31,8 +31,9 @@ local PdfWriter = {}
 PdfWriter.__index = PdfWriter
 
 -- ============================================================================
--- HELVETICA AFM WIDTHS (units / 1000 em) for ASCII 32..126
+-- HELVETICA AFM WIDTHS (units / 1000 em) for WinAnsi codes 32..126 and 128..255
 -- Used for word-wrap and centering so text never overflows cell borders.
+-- Taken from Adobe's Helvetica.afm (version 002.000).
 -- ============================================================================
 
 local HELV_W = {
@@ -48,6 +49,22 @@ local HELV_W = {
     [104]=556,[105]=222,[106]=222,[107]=500,[108]=222,[109]=833,[110]=556,[111]=556,
     [112]=556,[113]=556,[114]=333,[115]=500,[116]=278,[117]=556,[118]=500,[119]=722,
     [120]=500,[121]=500,[122]=500,[123]=334,[124]=260,[125]=334,[126]=584,
+    [128]=556,[130]=222,[131]=556,[132]=333,[133]=1000,[134]=556,[135]=556,[136]=333,
+    [137]=1000,[138]=667,[139]=333,[140]=1000,[142]=611,[145]=222,[146]=222,[147]=333,
+    [148]=333,[149]=350,[150]=556,[151]=1000,[152]=333,[153]=1000,[154]=500,[155]=333,
+    [156]=944,[158]=500,[159]=667,[160]=278,[161]=333,[162]=556,[163]=556,[164]=556,
+    [165]=556,[166]=260,[167]=556,[168]=333,[169]=737,[170]=370,[171]=556,[172]=584,
+    [173]=333,[174]=737,[175]=333,[176]=400,[177]=584,[178]=333,[179]=333,[180]=333,
+    [181]=556,[182]=537,[183]=278,[184]=333,[185]=333,[186]=365,[187]=556,[188]=834,
+    [189]=834,[190]=834,[191]=611,[192]=667,[193]=667,[194]=667,[195]=667,[196]=667,
+    [197]=667,[198]=1000,[199]=722,[200]=667,[201]=667,[202]=667,[203]=667,[204]=278,
+    [205]=278,[206]=278,[207]=278,[208]=722,[209]=722,[210]=778,[211]=778,[212]=778,
+    [213]=778,[214]=778,[215]=584,[216]=778,[217]=722,[218]=722,[219]=722,[220]=722,
+    [221]=667,[222]=667,[223]=611,[224]=556,[225]=556,[226]=556,[227]=556,[228]=556,
+    [229]=556,[230]=889,[231]=500,[232]=556,[233]=556,[234]=556,[235]=556,[236]=278,
+    [237]=278,[238]=278,[239]=278,[240]=556,[241]=556,[242]=556,[243]=556,[244]=556,
+    [245]=556,[246]=556,[247]=584,[248]=611,[249]=556,[250]=556,[251]=556,[252]=556,
+    [253]=500,[254]=556,[255]=500,
 }
 
 local function stringWidth(s, size)
@@ -120,19 +137,120 @@ end
 -- TEXT HELPERS
 -- ============================================================================
 
+-- The built-in fonts are declared with WinAnsiEncoding (Windows-1252), one
+-- byte per character. Report text arrives as UTF-8 and is converted once,
+-- before any measuring or wrapping, so widths and line breaks are worked out
+-- on the bytes that end up in the file.
+
+-- Code points Windows-1252 keeps in its 0x80-0x9F block
+local CP1252_HIGH = {
+    [0x20AC] = 0x80, [0x201A] = 0x82, [0x0192] = 0x83, [0x201E] = 0x84,
+    [0x2026] = 0x85, [0x2020] = 0x86, [0x2021] = 0x87, [0x02C6] = 0x88,
+    [0x2030] = 0x89, [0x0160] = 0x8A, [0x2039] = 0x8B, [0x0152] = 0x8C,
+    [0x017D] = 0x8E, [0x2018] = 0x91, [0x2019] = 0x92, [0x201C] = 0x93,
+    [0x201D] = 0x94, [0x2022] = 0x95, [0x2013] = 0x96, [0x2014] = 0x97,
+    [0x02DC] = 0x98, [0x2122] = 0x99, [0x0161] = 0x9A, [0x203A] = 0x9B,
+    [0x0153] = 0x9C, [0x017E] = 0x9E, [0x0178] = 0x9F,
+}
+
+-- Latin Extended-A (U+0100 to U+017F) has no place in Windows-1252, so each
+-- letter is written as its base letter and stays readable. One character per
+-- code point, in order.
+local LATIN_EXT_A = "AaAaAaCcCcCcCcDd" .. "DdEeEeEeEeEeGgGg" .. "GgGgHhHhIiIiIiIi"
+    .. "IiIiJjKkkLlLlLlL" .. "lLlNnNnNnnNnOoOo" .. "OoOoRrRrRrSsSsSs"
+    .. "SsTtTtTtUuUuUuUu" .. "UuUuWwYyYZzZzZzs"
+
+-- Other characters with an obvious stand-in ("" drops the character)
+local FALLBACKS = {
+    [0x0218] = "S", [0x0219] = "s", [0x021A] = "T", [0x021B] = "t",
+    [0x2010] = "-", [0x2011] = "-", [0x2012] = "-", [0x2212] = "-",
+    [0x2015] = "\151",   -- horizontal bar, as an em dash
+    [0x2032] = "'", [0x2033] = '"',
+    [0x2028] = "\n", [0x2029] = "\n",
+    [0x200B] = "", [0x200C] = "", [0x200D] = "", [0x2060] = "", [0xFEFF] = "",
+}
+
+-- Decode the UTF-8 sequence starting at byte i.
+-- Returns: code point, sequence length; nil when the bytes are not valid UTF-8
+local function decodeUtf8(s, i)
+    local b = s:byte(i)
+    local extra, cp
+    if b < 0x80 then
+        return b, 1
+    elseif b >= 0xC2 and b <= 0xDF then
+        extra, cp = 1, b - 0xC0
+    elseif b >= 0xE0 and b <= 0xEF then
+        extra, cp = 2, b - 0xE0
+    elseif b >= 0xF0 and b <= 0xF4 then
+        extra, cp = 3, b - 0xF0
+    else
+        return nil
+    end
+    for k = 1, extra do
+        local c = s:byte(i + k)
+        if not c or c < 0x80 or c > 0xBF then
+            return nil
+        end
+        cp = cp * 64 + (c - 0x80)
+    end
+    return cp, extra + 1
+end
+
+-- Convert UTF-8 text to WinAnsi bytes. A character the fonts cannot show
+-- becomes "?", so the reader can see that something was there.
+local function toWinAnsi(s)
+    s = tostring(s or "")
+    -- Control characters have no glyph. Line feeds stay: the wrapper splits on them
+    s = s:gsub("[%z\1-\9\11-\31\127]", " ")
+    if not s:find("[\128-\255]") then
+        return s   -- plain ASCII, the common case
+    end
+
+    local out = {}
+    local i, len = 1, #s
+    while i <= len do
+        local cp, size = decodeUtf8(s, i)
+        local piece
+        if not cp then
+            piece, size = "?", 1
+        elseif cp < 0x80 or (cp >= 0xA0 and cp <= 0xFF) then
+            piece = string.char(cp)
+        elseif cp < 0xA0 then
+            piece = " "   -- C1 control characters
+        elseif CP1252_HIGH[cp] then
+            piece = string.char(CP1252_HIGH[cp])
+        elseif cp >= 0x100 and cp <= 0x17F then
+            piece = LATIN_EXT_A:sub(cp - 0xFF, cp - 0xFF)
+        elseif (cp >= 0x300 and cp <= 0x36F) or (cp >= 0xFE00 and cp <= 0xFE0F) then
+            piece = ""    -- combining mark or variation selector: the letter before it stays
+        elseif FALLBACKS[cp] then
+            piece = FALLBACKS[cp]
+        elseif (cp >= 0x2000 and cp <= 0x200A) or cp == 0x202F or cp == 0x205F or cp == 0x3000 then
+            piece = " "   -- typographic spaces
+        else
+            piece = "?"
+        end
+        out[#out + 1] = piece
+        i = i + size
+    end
+    return table.concat(out)
+end
+
+-- Escape WinAnsi text for a PDF literal string. Bytes above 127 are written
+-- as octal escapes, which keeps the content stream plain ASCII.
 local function pdfEscape(s)
     s = tostring(s or "")
-    s = s:gsub("\\", "\\\\")
-    s = s:gsub("%(", "\\(")
-    s = s:gsub("%)", "\\)")
-    s = s:gsub("[%z\1-\31\128-\255]", function(c)
-        return c == "\n" and "\n" or " "  -- newlines are handled by the wrapper; strip others
+    s = s:gsub("[\\()]", "\\%0")
+    s = s:gsub("[%z\1-\31\127]", " ")
+    s = s:gsub("[\128-\255]", function(c)
+        return string.format("\\%03o", c:byte())
     end)
     return s
 end
 
--- Greedy word-wrap to a pixel width, honoring explicit newlines. Long single
--- words are hard-broken so nothing overflows the column.
+-- Greedy word-wrap to a pixel width, honoring explicit newlines. A word wider
+-- than the column is hard-broken wherever it falls on the line, so nothing
+-- overflows the column. Expects WinAnsi text (one byte per character).
 local function wrapText(s, maxW, size)
     local lines = {}
     s = tostring(s or "")
@@ -145,22 +263,27 @@ local function wrapText(s, maxW, size)
                 local trial = (cur == "") and word or (cur .. " " .. word)
                 if stringWidth(trial, size) <= maxW then
                     cur = trial
-                elseif cur == "" then
-                    -- single word longer than the column: hard-break it
-                    local part = ""
-                    for i = 1, #word do
-                        local c = word:sub(i, i)
-                        if part ~= "" and stringWidth(part .. c, size) > maxW then
-                            lines[#lines + 1] = part
-                            part = c
-                        else
-                            part = part .. c
-                        end
-                    end
-                    cur = part
                 else
-                    lines[#lines + 1] = cur
-                    cur = word
+                    if cur ~= "" then
+                        lines[#lines + 1] = cur
+                        cur = ""
+                    end
+                    if stringWidth(word, size) <= maxW then
+                        cur = word
+                    else
+                        -- wider than the column on its own: hard-break it
+                        local part = ""
+                        for i = 1, #word do
+                            local c = word:sub(i, i)
+                            if part ~= "" and stringWidth(part .. c, size) > maxW then
+                                lines[#lines + 1] = part
+                                part = c
+                            else
+                                part = part .. c
+                            end
+                        end
+                        cur = part
+                    end
                 end
             end
             lines[#lines + 1] = cur
@@ -170,6 +293,24 @@ local function wrapText(s, maxW, size)
     if #lines > 1 and lines[#lines] == "" then lines[#lines] = nil end
     if #lines == 0 then lines[1] = "" end
     return lines
+end
+
+-- Cut a wrapped cell to maxLines. The last line kept ends in "..." so the cut
+-- shows, shortened where needed to stay inside the column.
+local function clampLines(lines, maxLines, maxW, size)
+    if #lines <= maxLines then
+        return lines
+    end
+    local kept = {}
+    for i = 1, maxLines do
+        kept[i] = lines[i]
+    end
+    local last = kept[maxLines]
+    while last ~= "" and stringWidth(last .. "...", size) > maxW do
+        last = last:sub(1, -2)
+    end
+    kept[maxLines] = last .. "..."
+    return kept
 end
 
 -- ============================================================================
@@ -200,22 +341,47 @@ function PdfWriter:build()
     local thumbBoxW = imgCol and (imgCol.w - 2 * padX) or 0
     local thumbBoxH = self.thumbMaxH
 
-    -- ---- Pre-compute every row's wrapped text + thumbnail size + height ----
+    local headerBlockH = 3 * (self.labelSize + 5) + 14   -- Project/Sequence/Date block (page 1)
+    local bottomLimit = self.margin + 18                 -- leave room for footer
+
+    -- A row is never split across pages, so the most lines a cell may hold is
+    -- what fits under the header of page 1, the page with the least room.
+    -- Longer text is cut there (the XLSX report carries it in full).
+    local firstPageRoom = self.pageH - self.margin - headerBlockH - self.colHeaderH - bottomLimit
+    local maxLines = math.max(1, math.floor((firstPageRoom - 2 * padV) / lead))
+
+    local meta = {
+        project = toWinAnsi(self.meta.project),
+        sequence = toWinAnsi(self.meta.sequence),
+        date = toWinAnsi(self.meta.date),
+    }
+
+    -- ---- Pre-compute every row's text + thumbnail size + height ----
+    local nameW = colByKey.name.w - 2 * padX
+    local noteW = colByKey.note.w - 2 * padX
     local rowInfos = {}
     for _, row in ipairs(self.rows) do
-        local info = { row = row }
-        info.nameLines = wrapText(row.name, colByKey.name.w - 2 * padX, fs)
-        info.noteLines = wrapText(row.note, colByKey.note.w - 2 * padX, fs)
+        local info = {
+            startTC = toWinAnsi(row.startTC),
+            endTC = toWinAnsi(row.endTC),
+            duration = toWinAnsi(row.duration),
+            color = toWinAnsi(row.color),
+        }
+        info.nameLines = clampLines(wrapText(toWinAnsi(row.name), nameW, fs), maxLines, nameW, fs)
+        info.noteLines = clampLines(wrapText(toWinAnsi(row.note), noteW, fs), maxLines, noteW, fs)
 
+        -- A thumbnail the JPEG parser cannot describe is left out: an image
+        -- object without its real dimensions breaks the page it sits on
         local drawW, drawH = 0, 0
         if imgCol and row.jpegBytes and #row.jpegBytes > 0 then
             local j = JpegInfo.parse(row.jpegBytes)
-            local w = j and j.width or thumbBoxW
-            local h = j and j.height or thumbBoxH
-            local scale = math.min(thumbBoxW / w, thumbBoxH / h)
-            if scale > 1 then scale = 1 end
-            drawW = w * scale
-            drawH = h * scale
+            if j and j.width > 0 and j.height > 0 then
+                local scale = math.min(thumbBoxW / j.width, thumbBoxH / j.height, 1)
+                drawW = j.width * scale
+                drawH = j.height * scale
+                info.jpeg = j
+                info.jpegBytes = row.jpegBytes
+            end
         end
         info.drawW, info.drawH = drawW, drawH
 
@@ -225,8 +391,6 @@ function PdfWriter:build()
     end
 
     -- ---- Paginate ----
-    local headerBlockH = 3 * (self.labelSize + 5) + 14   -- Project/Sequence/Date block (page 1)
-    local bottomLimit = self.margin + 18                 -- leave room for footer
     local pages = {}
     do
         local i = 1
@@ -281,9 +445,9 @@ function PdfWriter:build()
                 text(self.margin + 78, hy, ls, "F1", value or "")
                 hy = hy - (ls + 5)
             end
-            metaLine("Project:", self.meta.project)
-            metaLine("Sequence:", self.meta.sequence)
-            metaLine("Date:", self.meta.date)
+            metaLine("Project:", meta.project)
+            metaLine("Sequence:", meta.sequence)
+            metaLine("Date:", meta.date)
         end
 
         -- Column header row
@@ -299,7 +463,6 @@ function PdfWriter:build()
         local hDividers = { headerTop, page.top }   -- horizontal lines (header top + header bottom)
         local rowTop = page.top
         for ri, info in ipairs(page.rows) do
-            local row = info.row
             local rowH = info.rowH
             local rowBottom = rowTop - rowH
 
@@ -311,14 +474,12 @@ function PdfWriter:build()
             -- thumbnail (top-aligned in Frame column)
             if info.drawW > 0 then
                 local imgNum = alloc()
-                local data = row.jpegBytes
-                local j = JpegInfo.parse(data)
-                local cs = (j and j.colorSpace) or "/DeviceRGB"
-                local bits = (j and j.bits) or 8
-                local decode = (j and j.components == 4) and " /Decode [1 0 1 0 1 0 1 0]" or ""
+                local data = info.jpegBytes
+                local j = info.jpeg
+                local decode = (j.components == 4) and " /Decode [1 0 1 0 1 0 1 0]" or ""
                 objects[imgNum] = string.format(
                     "<< /Type /XObject /Subtype /Image /Width %d /Height %d /BitsPerComponent %d /ColorSpace %s /Filter /DCTDecode%s /Length %d >>\nstream\n%s\nendstream",
-                    j and j.width or 0, j and j.height or 0, bits, cs, decode, #data, data)
+                    j.width, j.height, j.bits, j.colorSpace, decode, #data, data)
                 local ix = imgCol.x + padX
                 local iy = rowTop - padV - info.drawH
                 emit(string.format("q %.2f 0 0 %.2f %.2f %.2f cm /Im%d Do Q",
@@ -332,10 +493,10 @@ function PdfWriter:build()
                 local c = colByKey[key]
                 text(c.x + padX, midBaseline, fs, "F1", str or "")
             end
-            cell("startTC", row.startTC)
-            cell("endTC", row.endTC)
-            cell("duration", row.duration)
-            cell("color", row.color)
+            cell("startTC", info.startTC)
+            cell("endTC", info.endTC)
+            cell("duration", info.duration)
+            cell("color", info.color)
 
             -- wrapped cells, top-aligned
             local function wrapped(key, lines)

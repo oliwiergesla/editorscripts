@@ -77,8 +77,64 @@ local S_DATA_ALTW = 6   -- + alternating fill + wrap
 -- XML HELPERS
 -- ============================================================================
 
+-- Replace every byte that is not part of a valid UTF-8 character with "?".
+-- The parts declare UTF-8, and a reader rejects the whole sheet at the first
+-- sequence that is not (names from legacy Windows media can carry such bytes).
+-- Also catches what XML itself forbids: surrogates, U+FFFE and U+FFFF.
+local function validUtf8(s)
+    if not s:find("[\128-\255]") then
+        return s   -- plain ASCII, the common case
+    end
+
+    local out = {}
+    local i, len = 1, #s
+    while i <= len do
+        local b = s:byte(i)
+        local size = 1
+        if b >= 0xC2 and b <= 0xDF then
+            size = 2
+        elseif b >= 0xE0 and b <= 0xEF then
+            size = 3
+        elseif b >= 0xF0 and b <= 0xF4 then
+            size = 4
+        end
+
+        local valid = b < 0x80 or size > 1
+        for k = 1, size - 1 do
+            local c = s:byte(i + k)
+            if not c or c < 0x80 or c > 0xBF then
+                valid = false
+                break
+            end
+        end
+        if valid and size > 2 then
+            local c1, c2 = s:byte(i + 1, i + 2)
+            if (b == 0xE0 and c1 < 0xA0)                     -- overlong
+                or (b == 0xED and c1 > 0x9F)                 -- surrogate
+                or (b == 0xEF and c1 == 0xBF and c2 >= 0xBE) -- U+FFFE, U+FFFF
+                or (b == 0xF0 and c1 < 0x90)                 -- overlong
+                or (b == 0xF4 and c1 > 0x8F) then            -- past U+10FFFF
+                valid = false
+            end
+        end
+
+        if valid then
+            out[#out + 1] = s:sub(i, i + size - 1)
+            i = i + size
+        else
+            out[#out + 1] = "?"
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
+-- Control characters other than tab, line feed and carriage return are not
+-- allowed in XML 1.0 in any form, and a single one makes the whole sheet
+-- unreadable, so they are removed.
 local function xmlEscape(s)
-    s = tostring(s or "")
+    s = validUtf8(tostring(s or ""))
+    s = s:gsub("[%z\1-\8\11\12\14-\31]", "")
     s = s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;")
     return s
 end
@@ -185,13 +241,15 @@ local SHEET_RELS = [[<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 -- BUILD
 -- ============================================================================
 
+-- Size a thumbnail is drawn at, in pixels. Returns nil when the bytes are not
+-- a JPEG the parser can describe: such a picture is left out of the sheet.
 local function thumbSize(jpegBytes)
     local info = jpegBytes and JpegInfo.parse(jpegBytes) or nil
-    local w = info and info.width or THUMB_MAX_W
-    local h = info and info.height or THUMB_MAX_H
-    local scale = math.min(THUMB_MAX_W / w, THUMB_MAX_H / h)
-    if scale > 1 then scale = 1 end
-    return math.floor(w * scale + 0.5), math.floor(h * scale + 0.5)
+    if not info or info.width < 1 or info.height < 1 then
+        return nil
+    end
+    local scale = math.min(THUMB_MAX_W / info.width, THUMB_MAX_H / info.height, 1)
+    return math.floor(info.width * scale + 0.5), math.floor(info.height * scale + 0.5)
 end
 
 function XlsxWriter:build()
@@ -235,8 +293,12 @@ function XlsxWriter:build()
         end
 
         local drawW, drawH = 0, 0
+        local hasPicture = false
         if self.includeImage then
             drawW, drawH = thumbSize(row.jpegBytes)
+            hasPicture = drawW ~= nil
+            -- a row without a picture keeps the height of one that has it
+            drawW, drawH = drawW or THUMB_MAX_W, drawH or THUMB_MAX_H
             local rowHeightPt = drawH * PT_PER_PX + CELL_PAD_PX * 2
             sheetRows[#sheetRows + 1] = string.format(
                 '<row r="%d" ht="%.2f" customHeight="1">%s</row>',
@@ -247,7 +309,7 @@ function XlsxWriter:build()
                 '<row r="%d">%s</row>', sheetRow, table.concat(cells))
         end
 
-        if self.includeImage and row.jpegBytes and #row.jpegBytes > 0 then
+        if hasPicture then
             local imgN = #drawingRels + 1
             local rid = "rId" .. imgN
             zip:add("xl/media/image" .. imgN .. ".jpeg", row.jpegBytes)
