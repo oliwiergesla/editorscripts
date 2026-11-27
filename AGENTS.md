@@ -364,5 +364,8 @@ Markers/flags and clip colors use two **different** 16-color palettes — never 
 ### Resolve Heartbeat Check
 `resolve:GetProductName()` returns nil if the Resolve connection is lost. Good heartbeat check for long-running scripts.
 
+### GetCurrentPage Returns Nothing During a Render
+`resolve:GetCurrentPage()` returns nil for as long as a render is in progress, and for the odd single call in between (measured on a 5 s poll over eight weeks of logs, macOS, Resolve 21). A script that samples the page keeps the last page it was given instead of recording none. See `namedOr` in `time_tracker.lua`.
+
 ### Dialog Window Flags (platform-dependent)
 On macOS, `Tool = true` + `SetAttribute('WA_MacAlwaysShowToolWindow', true)` keeps the window floating above Resolve (`Window = true` does NOT float there). On Windows/Linux, Tool windows get no taskbar entry and a non-standard frame (thin title bar, no minimize/maximize) — use a regular `Window = true` instead (no `WindowStaysOnTopHint`). Never hand-roll this: use `utils.getDialogFlags()` for `WindowFlags` and call `utils.applyDialogPlatformAttributes(dialog)` after `AddWindow`. The installer template has dependency-free copies (`dialogWindowFlags()` / `applyDialogPlatformAttributes()`) — keep them in sync with `ui.lua`.

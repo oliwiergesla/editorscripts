@@ -24,8 +24,10 @@ local SCRIPT_INFO = {
         - A second CSV with one row per render job and its duration
         - Hours page: the logged time for a day, a week, a month or all
           time, grouped by project, by day or by page, and sorted by time
-          worked, by the day a project was started or by name. Projects
-          under a chosen number of minutes can be left out of the table
+          worked, by the day a project was started or by name. Under a
+          project the Show menu lists its timelines or its pages, each page
+          with its share of the project's working time. Projects under a
+          chosen number of minutes can be left out of the table
         - Deleting time: grouped by project, select projects or the
           timelines under them and press Command-Delete. Their time in the
           period shown leaves the logs and is kept in a Deleted folder
@@ -99,9 +101,9 @@ local STYLES, COLORS = utils.STYLES, utils.COLORS
 -- ============================================================================
 
 local CONFIG = {
-    DIALOG_WIDTH = 800,             -- the width the window opens at, and its minimum
+    DIALOG_WIDTH = 920,             -- the width the window opens at, and its minimum: four menus in the Hours page's row
     DIALOG_FALLBACK_HEIGHT = 520,   -- only used if the page heights cannot be read
-    DIALOG_MAX_EXTRA_WIDTH = 400,   -- how much wider than that the window can be dragged
+    DIALOG_MAX_EXTRA_WIDTH = 280,   -- how much wider than that the window can be dragged
     DIALOG_MAX_EXTRA_HEIGHT = 300,  -- and how much taller
     REPORT_TREE_HEIGHT = 300,       -- Hours page: height of the table when the window opens
     REPORT_TREE_MIN_HEIGHT = 240,   -- ...and the least it gives up to the logging banner above it
@@ -144,7 +146,7 @@ local CONFIG = {
     EXPORT_FOLDER = "Exports",              -- inside the log folder: where "export" writes without a folder
     DELETED_FOLDER = "Deleted",             -- inside the log folder: where deleted rows are kept
     MERGED_FOLDER = "Merged",               -- inside the log folder: merged rows as they were before
-    DIALOG_MAX_NAMES = 6,                   -- names listed in a delete or merge dialog before "and N more"
+    DIALOG_MAX_NAMES = 6,                   -- names in the log line of a delete or a merge before "and N more"
 }
 
 local SETTINGS_KEY = "timeTracker"
@@ -177,7 +179,7 @@ stayed the same.
 | state | active, idle, away or render (see below) |
 | project | Resolve project name, empty when no project was open |
 | timeline | Current timeline name, empty when none was open |
-| page | media, cut, edit, fusion, color, fairlight, deliver or photo |
+| page | media, cut, edit, fusion, color, fairlight, deliver or photo. Empty where Resolve named none (rows from before this was carried over, mostly renders): such a row counts on the page of the row before it |
 | session_id | One value per Resolve launch (start time and process ID) |
 | end_reason | Why the row was closed (see below) |
 
@@ -249,7 +251,7 @@ day, add up the rows that share the project or the date.
 | Column | Meaning |
 |---|---|
 | date | Local date |
-| project, timeline, page | As in the time file |
+| project, timeline, page | As in the time file. The page starts with a capital, and a row without one takes the page before it |
 | active_hours, render_hours, idle_hours, away_hours | Decimal hours in each state, rounded to three places: 1.500 is 1 hour 30 minutes |
 
 Only rows already written to the daily files are included. The stretch of
@@ -516,6 +518,7 @@ local function normalizeSettings(raw)
         trackFocus = raw.trackFocus ~= false,
         reportPeriod = text(raw.reportPeriod),      -- Hours page: the period and grouping last shown
         reportGroup = text(raw.reportGroup),
+        reportDetail = text(raw.reportDetail),      -- ...and what the lines under a project show (empty: timelines)
         hideUnderMinutes = hide,                    -- Hours page: projects with less working time are left out
         exportDir = text(raw.exportDir),            -- the folder the last export went to
         exportPeriod = text(raw.exportPeriod),      -- Export page: the period last chosen there
@@ -1527,6 +1530,16 @@ local function isNoProject(api)
     return api.project == CONFIG.NO_PROJECT_NAME and not api.timeline
 end
 
+-- A value Resolve gave, or the one from before when it gave none. Resolve
+-- names no page for as long as a render runs, and for the odd single sample
+-- in between: that time belongs to the page it was last on.
+local function namedOr(value, before)
+    if type(value) == "string" and value ~= "" then
+        return value
+    end
+    return before
+end
+
 local function runLogger(P)
     utils.createDirectory(P.dataDir)
     local log = openLog(P)
@@ -1739,7 +1752,7 @@ local function runLogger(P)
                 stepBack(t, "No project open; waiting", false)
                 api = nil
             elseif api then
-                carried.page, carried.project = api.page or "", api.project or ""
+                carried.page, carried.project = namedOr(api.page, carried.page), api.project or ""
                 carried.timeline, carried.rendering = api.timeline, api.rendering
                 if not tracking then
                     tracking = true
@@ -1815,8 +1828,14 @@ local DEFAULT_PERIOD = "this_month"
 
 -- How the Hours page groups a report. Each row has a second level
 -- underneath: a project its timelines, a day or a page its projects.
+-- details, where a grouping has them, are what that second level can show
+-- instead (the Show menu), the first being the usual one. They sit in here
+-- so that runDialog reaches them through the grouping it already has.
 local REPORT_GROUPS = {
-    { id = "project", label = "Project", rest = "More projects" },
+    { id = "project", label = "Project", rest = "More projects", details = {
+        { id = "timeline", label = "Timelines" },
+        { id = "page", label = "Pages" },
+    } },
     { id = "day", label = "Day", rest = "Earlier days" },
     { id = "page", label = "Page", rest = "More pages" },
 }
@@ -1940,6 +1959,26 @@ local function addToReport(report, fields)
     report.rows = report.rows + 1
 end
 
+-- Rows without a page: Resolve named none while a render ran, and now and
+-- then for a single sample, and a logger from before namedOr wrote that
+-- down as it came. Such a row belongs to the page of the row before it.
+-- Returns a function for the rows of daily time files, fed oldest first: it
+-- gives the parsed fields of a row back, an empty page (field 8) filled in
+-- with the last one named in the same session (field 9). A row with no page
+-- named before it in its session stays as it is. The files are not changed.
+local function pageCarrier()
+    local last = {}     -- session -> the page last named in it
+    return function(fields)
+        local session = fields[9] or ""
+        if fields[8] and fields[8] ~= "" then
+            last[session] = fields[8]
+        elseif last[session] and #fields >= 7 then
+            fields[8] = last[session]
+        end
+        return fields
+    end
+end
+
 -- The span a running logger still has open, from its journal: time that is
 -- not in a daily file yet. The engine splits spans at midnight, so the span
 -- lies inside one day. Returns nil when there is none.
@@ -1970,8 +2009,9 @@ local function loadReport(outputDir, fromDay, toDay, journal)
             return nil, err
         end
         report.days = #files
+        local carryPage = pageCarrier()
         eachLogRow(files, function(line)
-            addToReport(report, parseCsvLine(line))
+            addToReport(report, carryPage(parseCsvLine(line)))
         end)
     end
     local open = openSpan(journal)
@@ -2076,22 +2116,51 @@ end
 
 local EMPTY_NAMES = { project = "(no project)", timeline = "(no timeline)", page = "(no page)" }
 
+-- A page as Resolve writes it on its own buttons: "edit" as "Edit". The
+-- logs keep what the API reports, which is all lower case.
+local function pageLabel(page)
+    if not page or page == "" then
+        return EMPTY_NAMES.page
+    end
+    return page:sub(1, 1):upper() .. page:sub(2)
+end
+
+-- A part of a whole as text, for a line of the Hours table: "62%", "<1%".
+-- Empty when there is no whole to be a part of.
+local function shareText(part, whole)
+    if (whole or 0) <= 0 then
+        return ""
+    end
+    local percent = math.floor((part or 0) / whole * 100 + 0.5)
+    if percent < 1 then
+        return (part or 0) > 0 and "<1%" or "0%"
+    end
+    return percent .. "%"
+end
+
 -- A report regrouped for the Hours page. groupBy is a REPORT_GROUPS ID,
 -- sortId a REPORT_SORTS ID (left out: the grouping's own, DEFAULT_SORT).
 -- startDays, from projectStartDays, gives the projects their real start;
--- without it a row starts on its first day in the report.
+-- without it a row starts on its first day in the report. detail is one of
+-- the grouping's details (left out: the usual one): "page" puts a project's
+-- pages underneath it in place of its timelines, each with its share of the
+-- project's working time in its label ("Edit  62%").
 -- Returns { rows = { { key, label, seconds, first, last, started,
--- children = { { key, label, seconds } } } }, total = seconds }. The level
--- underneath always comes most worked first.
-local function reportView(report, groupBy, sortId, startDays)
-    local childKind = groupBy == "project" and "timeline" or "project"
+-- children = { { key, label, seconds, kind } } } }, total = seconds }. kind
+-- says what a line underneath stands for: "timeline", "page" or "project".
+-- The level underneath always comes most worked first.
+local function reportView(report, groupBy, sortId, startDays, detail)
+    local childKind = "project"
+    if groupBy == "project" then
+        childKind = detail == "page" and "page" or "timeline"
+    end
     local function keysOf(cell)
         if groupBy == "day" then
             return cell.date, cell.project
         elseif groupBy == "page" then
             return cell.page, cell.project
         end
-        return cell.project, cell.timeline
+        return cell.project, childKind == "page" and cell.page or cell.timeline
     end
 
     local rows, byKey = {}, {}
@@ -2133,11 +2202,20 @@ local function reportView(report, groupBy, sortId, startDays)
         table.sort(row.children, mostWorkedFirst)
         if groupBy == "day" then
             row.label = dayLabel(row.key)
+        elseif groupBy == "page" then
+            row.label = pageLabel(row.key)
         else
             row.label = row.key ~= "" and row.key or EMPTY_NAMES[groupBy]
         end
+        local rowWork = workSeconds(row.seconds)
         for _, child in ipairs(row.children) do
-            child.label = child.key ~= "" and child.key or EMPTY_NAMES[childKind]
+            child.kind = childKind
+            if childKind == "page" then
+                local share = shareText(workSeconds(child.seconds), rowWork)
+                child.label = pageLabel(child.key) .. (share ~= "" and ("  " .. share) or "")
+            else
+                child.label = child.key ~= "" and child.key or EMPTY_NAMES[childKind]
+            end
         end
         row.started = groupBy == "project" and startDays and startDays[row.key] or row.first
         -- Days sort by date, not by the name of their weekday
@@ -2396,7 +2474,8 @@ local function hoursText(seconds)
     return string.format("%.3f", (seconds or 0) / 3600)
 end
 
--- A report as the summary CSV: one row per day, project, timeline and page
+-- A report as the summary CSV: one row per day, project, timeline and page.
+-- The page is written as the Hours page shows it ("Edit"); none stays empty.
 local function summaryCsv(report)
     table.sort(report.cells, function(a, b)
         if a.date ~= b.date then return a.date < b.date end
@@ -2408,7 +2487,7 @@ local function summaryCsv(report)
     for _, cell in ipairs(report.cells) do
         local s = cell.seconds
         lines[#lines + 1] = csvLine({
-            cell.date, cell.project, cell.timeline, cell.page,
+            cell.date, cell.project, cell.timeline, cell.page ~= "" and pageLabel(cell.page) or "",
             hoursText(s.active), hoursText(s.render), hoursText(s.idle), hoursText(s.away),
         })
     end
@@ -2505,8 +2584,11 @@ local function runExport(outputDir, exportDir, periodId, now)
         renderRows = 0,
     }
 
+    -- The rows file holds the rows as they were logged; the summary counts
+    -- a row without a page on the page before it, as the Hours page does
+    local carryPage = pageCarrier()
     local rows, writeErr = mergeLogFiles(timeFiles, TIME_HEADER, utils.joinPath(exportDir, names.timeRows),
-        function(fields) addToReport(result.summary, fields) end)
+        function(fields) addToReport(result.summary, carryPage(fields)) end)
     if not rows then
         return nil, writeErr
     end
@@ -2902,10 +2984,14 @@ local function logFromWindow(P, message)
 end
 
 -- The warning shown before time is deleted. list is what goes, in table
--- order: { { label, seconds, timeline = <set for a timeline> } }. openLabel
--- names the entry the logger is working in right now, when there is one.
+-- order: { { label, seconds, timeline = <set for a timeline> } }. isOpen
+-- says the logger is working in one of the entries right now.
+-- One entry is named, cut to fit a line of the dialog (which breaks any
+-- word over 33 characters in two). Several are only counted: the rows are
+-- selected in the table behind the dialog, and a list of long names makes
+-- the dialog outgrow its height and lose its buttons.
 -- Returns the text and the seconds it speaks of.
-local function deleteWarningText(list, periodLabel, openLabel)
+local function deleteWarningText(list, periodLabel, isOpen)
     local projects, timelines, seconds = 0, 0, {}
     for _, entry in ipairs(list) do
         if entry.timeline ~= nil then
@@ -2918,6 +3004,15 @@ local function deleteWarningText(list, periodLabel, openLabel)
         end
     end
 
+    local logged, work = loggedSeconds(seconds), workSeconds(seconds)
+    local workText = formatDuration(work) .. " of it work"
+    if work <= 0 then
+        workText = "none of it work"
+    elseif work >= logged then
+        workText = "all of it work"
+    end
+    local hours = string.format("%s logged, %s.", formatDuration(logged), workText)
+
     local lines = {}
     if #list > 1 then
         local counts = {}
@@ -2927,29 +3022,17 @@ local function deleteWarningText(list, periodLabel, openLabel)
         if timelines > 0 then
             counts[#counts + 1] = timelines .. (timelines == 1 and " timeline" or " timelines")
         end
-        lines[#lines + 1] = table.concat(counts, " and ")
+        lines[#lines + 1] = table.concat(counts, " and ") .. ", " .. periodLabel:lower()
+        lines[#lines + 1] = hours
+    else
+        lines[#lines + 1] = shortenMiddle(list[1] and list[1].label or "", 32)
+        lines[#lines + 1] = periodLabel .. ": " .. hours
     end
-    for index, entry in ipairs(list) do
-        if index > CONFIG.DIALOG_MAX_NAMES then
-            lines[#lines + 1] = "and " .. (#list - CONFIG.DIALOG_MAX_NAMES) .. " more"
-            break
-        end
-        lines[#lines + 1] = shortenMiddle(entry.label, 40)
-    end
-
-    local logged, work = loggedSeconds(seconds), workSeconds(seconds)
-    local workText = formatDuration(work) .. " of it work"
-    if work <= 0 then
-        workText = "none of it work"
-    elseif work >= logged then
-        workText = "all of it work"
-    end
-    lines[#lines + 1] = string.format("%s: %s logged, %s.", periodLabel, formatDuration(logged), workText)
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "The rows move to the Deleted folder inside the log folder."
-    if openLabel then
-        lines[#lines + 1] = shortenMiddle(openLabel, 40)
-            .. " is open in Resolve, so it starts logging again from zero."
+    lines[#lines + 1] = "Kept in the Deleted folder."
+    if isOpen then
+        lines[#lines + 1] = (#list > 1 and "One of them is" or "It is")
+            .. " open in Resolve and starts logging again from zero."
     end
     return table.concat(lines, "\n"), logged
 end
@@ -2958,10 +3041,13 @@ end
 -- holds one { row, rowIndex, child, childIndex } per line: row is the
 -- project's row of the view, child the timeline under it (nil when the
 -- project itself is selected). Returns
--- { targets, list = { { label, seconds, project, timeline } }, folded }:
+-- { targets, list = { { label, seconds, project, timeline } }, folded, pages }:
 -- targets is what deleteLoggedTime takes, list what the warning names, in
 -- table order. A selected project covers its own timelines. folded counts
--- the rows that stand for several projects, which are left alone.
+-- the rows that stand for several projects, which are left alone. pages
+-- counts the lines underneath that are not timelines (the Show menu put a
+-- project's pages there): none of them is ever a target, because a page
+-- taken for a timeline of that name would delete the wrong time.
 local function pickDeleteTargets(placed)
     local ordered = {}
     for index, place in ipairs(placed) do
@@ -2974,7 +3060,7 @@ local function pickDeleteTargets(placed)
         return (a.childIndex or 0) < (b.childIndex or 0)
     end)
 
-    local picked = { targets = { projects = {}, timelines = {} }, list = {}, folded = 0 }
+    local picked = { targets = { projects = {}, timelines = {} }, list = {}, folded = 0, pages = 0 }
     local projects, timelines = picked.targets.projects, picked.targets.timelines
     for _, place in ipairs(ordered) do
         if place.row.key == nil then
@@ -2988,6 +3074,9 @@ local function pickDeleteTargets(placed)
         local project, child = place.row.key, place.child
         if project == nil then
             -- a folded row: nothing to take
+        elseif child and child.kind ~= "timeline" then
+            -- only a line that says it is a timeline is taken for one
+            picked.pages = picked.pages + 1
         elseif not child then
             if not listed[project] then
                 listed[project] = true
@@ -3080,6 +3169,13 @@ end
 -- problems = { errors to show } }, each only when it applies.
 local function deletePlaced(P, hookPath, outputDir, fromDay, toDay, periodLabel, placed, ask)
     local picked = pickDeleteTargets(placed)
+    if picked.pages > 0 then
+        -- A page of a project is among the selected lines, and a delete
+        -- takes whole projects and timelines only. Nothing of the selection
+        -- is deleted, the projects selected with it included.
+        logFromWindow(P, "delete refused, " .. picked.pages .. " of the selected line(s) are pages of a project")
+        return { note = "Set Show to Timelines to delete a single timeline." }
+    end
     if #picked.list == 0 then
         return { note = picked.folded > 0
             and "That row stands for several projects and cannot be deleted as one." or nil }
@@ -3102,15 +3198,15 @@ local function deletePlaced(P, hookPath, outputDir, fromDay, toDay, periodLabel,
 
     local alive = loggerState(P) ~= nil
     local open = alive and openSpan(utils.readJSONFile(P.journal)) or nil
-    local openLabel = nil
+    local isOpen = false
     for _, entry in ipairs(picked.list) do
         if open and entry.project == open.project
             and (entry.timeline == nil or entry.timeline == open.timeline) then
-            openLabel = entry.label
+            isOpen = true
             break
         end
     end
-    local warning = deleteWarningText(picked.list, periodLabel, openLabel)
+    local warning = deleteWarningText(picked.list, periodLabel, isOpen)
     if not ask(warning) then
         print("Delete cancelled")
         logFromWindow(P, "delete cancelled: " .. names)
@@ -3150,20 +3246,11 @@ local function deletePlaced(P, hookPath, outputDir, fromDay, toDay, periodLabel,
 end
 
 -- The text of the merge dialog, above its name field. labels are the
--- projects that become one, in table order.
+-- projects that become one, in table order. They are counted, not named,
+-- for the reason deleteWarningText gives.
 local function mergeWarningText(labels)
-    local lines = { #labels .. " projects" }
-    for index, label in ipairs(labels) do
-        if index > CONFIG.DIALOG_MAX_NAMES then
-            lines[#lines + 1] = "and " .. (#labels - CONFIG.DIALOG_MAX_NAMES) .. " more"
-            break
-        end
-        lines[#lines + 1] = shortenMiddle(label, 40)
-    end
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = "All of their logged time, in every period, moves under one name. "
-        .. "The rows as they were are kept in the Merged folder inside the log folder."
-    return table.concat(lines, "\n")
+    return #labels .. " projects become one, in every period.\n\n"
+        .. "The rows as they were are kept in the Merged folder."
 end
 
 -- Put the projects among the placed lines (see pickDeleteTargets; timelines
@@ -3330,9 +3417,11 @@ local function lineLabel(ui, id, pixelSize, style)
     }
 end
 
--- A menu with its label in front
-local function menuWithLabel(ui, text, id, width)
+-- A menu with its label in front. groupId names the pair, for a menu that
+-- is hidden at times together with its label.
+local function menuWithLabel(ui, text, id, width, groupId)
     return ui:HGroup{
+        ID = groupId,
         Weight = 0,
         Spacing = 6,
         ui:Label{
@@ -3357,6 +3446,11 @@ local function hoursPage(ui)
             menuWithLabel(ui, "Period", "PeriodCombo", 120),
             menuWithLabel(ui, "Group by", "GroupCombo", 92),
             menuWithLabel(ui, "Sort by", "SortCombo", 132),
+            -- What the lines under a row show. Only a grouping with details
+            -- has the choice (see REPORT_GROUPS), and the menu shows only
+            -- then: it is the last one so that the others stay where they
+            -- are when it comes and goes.
+            menuWithLabel(ui, "Show", "DetailCombo", 100, "DetailGroup"),
             ui:HGap(0, 1),
         },
 
@@ -3855,7 +3949,7 @@ end
 --   tree            the table
 --   note            the hint line under it
 --   mergeButton     hidden until two or more projects are selected
---   shown           what the table shows now (group, fromDay, toDay)
+--   shown           what the table shows now (group, detail, fromDay, toDay)
 --   rows()          the rows the table was filled with, then its lines
 --                   (see shownRows and shownLines in runDialog)
 --   logFolder(), periodLabel()
@@ -4205,7 +4299,10 @@ local function wireRowActions(d)
         end
         local byProject = d.shown.group == "project"
         showMerge(byProject and projects >= 2)
-        showDeleteHint(byProject and projects + timelines >= 1)
+        -- A line underneath can be deleted while it is a timeline, not
+        -- while the Show menu has put a project's pages there
+        local deletable = projects + (d.shown.detail == "page" and 0 or timelines)
+        showDeleteHint(byProject and deletable >= 1)
     end
 
     -- For when a click on blank space does not do what is expected of it
@@ -4276,6 +4373,8 @@ local function runDialog(ctx, P)
     local periodCombo = dialog:Find("PeriodCombo")
     local groupCombo = dialog:Find("GroupCombo")
     local sortCombo = dialog:Find("SortCombo")
+    local detailCombo = dialog:Find("DetailCombo")
+    local detailGroup = dialog:Find("DetailGroup")
     local exportPeriodCombo = dialog:Find("ExportPeriodCombo")
     local exportCard = dialog:Find("ExportCard")
     local exportFiles = dialog:Find("ExportFiles")
@@ -4338,6 +4437,30 @@ local function runDialog(ctx, P)
         return REPORT_SORTS[(tonumber(sortCombo.CurrentIndex) or 0) + 1] or REPORT_SORTS[1]
     end
 
+    -- The Show menu: what the lines under a row show, for a grouping that
+    -- has the choice. One grouping has it, so the menu is filled once, with
+    -- that grouping's details.
+    local detailChoices = {}
+    for _, group in ipairs(REPORT_GROUPS) do
+        if group.details then
+            detailChoices = group.details
+            break
+        end
+    end
+    for _, detail in ipairs(detailChoices) do
+        detailCombo:AddItem(detail.label)
+    end
+    detailCombo.CurrentIndex = (indexOfId(detailChoices, prefs.reportDetail) or 1) - 1
+
+    -- nil for a grouping without the choice
+    local function selectedDetail()
+        local details = selectedGroup().details
+        if not details then
+            return nil
+        end
+        return details[(tonumber(detailCombo.CurrentIndex) or 0) + 1] or details[1]
+    end
+
     -- Every option is saved the moment it changes: the running logger
     -- re-reads the settings file on its next poll
     local function collectAndSave()
@@ -4353,6 +4476,10 @@ local function runDialog(ctx, P)
         prefs.reportPeriod = selectedPeriod().id
         prefs.reportGroup = selectedGroup().id
         prefs.reportSort[prefs.reportGroup] = selectedSort().id
+        local detail = selectedDetail()
+        if detail then
+            prefs.reportDetail = detail.id
+        end
         prefs.exportPeriod = selectedExportPeriod().id
         savePrefs(prefs)
     end
@@ -4379,8 +4506,22 @@ local function runDialog(ctx, P)
     -- What the table shows now. A combo box echoes a change made from code
     -- as an event, so the handlers compare against this before working.
     -- fromDay and toDay are the days the report was read for (nil, nil: all).
-    local shown = { period = nil, group = nil, sort = nil, report = nil, startDays = nil,
+    -- detail is what the lines under a row show, nil for a grouping without
+    -- the choice.
+    local shown = { period = nil, group = nil, sort = nil, detail = nil, report = nil, startDays = nil,
         fromDay = nil, toDay = nil }
+
+    -- The Show menu and its label are there only for a grouping that has
+    -- the choice. They are built showing, so that the window lays them out
+    -- with the page, and hidden from the first fill of the table on.
+    local detailMenuShown = true
+    local function showDetailMenu(wanted)
+        if wanted ~= detailMenuShown then
+            detailMenuShown = wanted
+            detailGroup.Hidden = not wanted
+            dialog:RecalcLayout()
+        end
+    end
     -- The rows the table was last filled with, in the order of its top-level
     -- lines: what a selected line is traced back to when time is deleted.
     -- shownLines holds the lines themselves the same way, one
@@ -4542,16 +4683,19 @@ local function runDialog(ctx, P)
         if byStart and (wasRead or not shown.startDays) then
             shown.startDays = projectStartDays(logDir(prefs))
         end
-        local view = reportView(visible, group.id, sort.id, byStart and shown.startDays or nil)
+        local detail = selectedDetail()
+        showDetailMenu(detail ~= nil)
+        local view = reportView(visible, group.id, sort.id, byStart and shown.startDays or nil, detail and detail.id)
         local lines = fillReportTree(view, group, byStart)
-        shown.period, shown.group, shown.sort = period.id, group.id, sort.id
+        shown.period, shown.group, shown.sort, shown.detail = period.id, group.id, sort.id, detail and detail.id
         if rowActions then
             rowActions.listChanged()
         end
         totalLabel.Text, totalNote.Text = totalLines(report, hidden, prefs.hideUnderMinutes)
 
-        print(string.format("Hours: %s by %s, %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
-            period.label, group.label:lower(), sort.label:lower(), report.days, report.rows,
+        print(string.format("Hours: %s by %s%s, %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
+            period.label, group.label:lower(), detail and (" with " .. detail.label:lower()) or "",
+            sort.label:lower(), report.days, report.rows,
             wasRead and string.format(" read in %.0f ms", (readDone - started) * 1000) or "",
             lines, (clockNow() - readDone) * 1000,
             hidden.projects > 0 and string.format("; %d project(s) hidden", hidden.projects) or ""))
@@ -4642,6 +4786,14 @@ local function runDialog(ctx, P)
 
     function dialog.On.SortCombo.CurrentIndexChanged(ev)
         if selectedSort().id ~= shown.sort then
+            showReport(false)
+            collectAndSave()
+        end
+    end
+
+    function dialog.On.DetailCombo.CurrentIndexChanged(ev)
+        local detail = selectedDetail()
+        if detail and detail.id ~= shown.detail then
             showReport(false)
             collectAndSave()
         end
@@ -5098,6 +5250,124 @@ local function checkPauseAndColumns(check)
     check("the pause test folder is cleaned up", not utils.directoryExists(scratch))
 end
 
+-- The checks for page names, for time that was logged without a page and
+-- for the pages under a project. A function of their own for the same
+-- reason.
+local function checkPagesAndShares(check)
+    check("a page reads as Resolve writes it, and a missing one is named",
+        pageLabel("edit") == "Edit" and pageLabel("fairlight") == "Fairlight"
+        and pageLabel("") == "(no page)" and pageLabel(nil) == "(no page)")
+    check("a sample without a page keeps the page before it",
+        namedOr("color", "edit") == "color" and namedOr(nil, "edit") == "edit"
+        and namedOr("", "edit") == "edit" and namedOr(nil, "") == "")
+    check("a share reads as a whole percent", shareText(62, 100) == "62%" and shareText(1, 1000) == "<1%"
+        and shareText(0, 100) == "0%" and shareText(100, 100) == "100%" and shareText(5, 0) == "")
+
+    -- Rows as a logger from before namedOr wrote them: no page while a
+    -- render ran, and none for the odd sample
+    local function row(seconds, state, timeline, page, session)
+        return csvLine({ "2026-03-10", "s", "e", seconds, state, "Job", timeline, page, session, "change" })
+    end
+    local lines = {
+        row(40, "active", "Cut", "", "one"),        -- no page named before it
+        row(600, "active", "Cut", "edit", "one"),
+        row(5, "active", "Cut", "", "one"),
+        row(300, "active", "Cut", "deliver", "one"),
+        row(900, "render", "Cut", "", "one"),
+        row(60, "away", "Cut", "", "one"),
+        row(30, "active", "Grade", "", "two"),      -- another session: nothing is carried over
+        row(120, "active", "Grade", "color", "two"),
+    }
+    local carry, pages = pageCarrier(), {}
+    for index, line in ipairs(lines) do
+        pages[index] = carry(parseCsvLine(line))[8]
+    end
+    check("a row without a page takes the page before it, inside its own session only",
+        table.concat(pages, ",") == ",edit,edit,deliver,deliver,deliver,,color", table.concat(pages, ","))
+
+    local folder = os.tmpname()
+    os.remove(folder)
+    utils.createDirectory(folder)
+    local dayFile = utils.joinPath(folder, "2026-03-10_time.csv")
+    local asLogged = TIME_HEADER .. "\n" .. table.concat(lines, "\n") .. "\n"
+    writeFileAtomic(dayFile, asLogged)
+    local report = loadReport(folder, nil, nil, nil)
+    local byLabel = {}
+    for _, pageRow in ipairs(reportView(report, "page").rows) do
+        byLabel[pageRow.label] = pageRow.seconds
+    end
+    check("the Hours page counts a render on the page it was started from, and the file stays as logged",
+        byLabel.Deliver ~= nil and byLabel.Deliver.render == 900 and byLabel.Deliver.away == 60
+        and byLabel.Deliver.active == 300 and byLabel.Edit.active == 605 and byLabel.Color.active == 120
+        and byLabel["(no page)"].active == 70 and readFile(dayFile) == asLogged)
+
+    local exportDir = folder .. "_export"
+    local exported = runExport(folder, exportDir, "all", os.time())
+    local summary = exported and readFile(utils.joinPath(exportDir, exported.files[1])) or ""
+    local rowsText = exported and readFile(utils.joinPath(exportDir, exported.files[2])) or ""
+    check("the summary export counts the same way, and the rows export holds the rows as logged",
+        summary:find("2026-03-10,Job,Cut,Deliver,0.083,0.250,0.000,0.017\n", 1, true) ~= nil
+        and summary:find("2026-03-10,Job,Cut,,0.011,0.000,0.000,0.000\n", 1, true) ~= nil
+        and rowsText == asLogged, summary)
+
+    -- Under a project: working time is 1095 s active and 900 s render
+    local job = reportView(report, "project", nil, nil, "page").rows[1]
+    local pageSum = 0
+    for _, child in ipairs(job.children) do
+        pageSum = pageSum + loggedSeconds(child.seconds)
+    end
+    check("a project's pages: most worked first, each with its share of the project's working time",
+        #job.children == 4 and job.children[1].label == "Deliver  60%" and job.children[2].label == "Edit  30%"
+        and job.children[3].label == "Color  6%" and job.children[4].label == "(no page)  4%"
+        and job.children[1].key == "deliver" and job.children[1].kind == "page"
+        and job.children[1].seconds.render == 900 and pageSum == loggedSeconds(job.seconds),
+        job.children[1].label)
+    check("left to itself a project lists its timelines, and each line says what it is",
+        reportView(report, "project").rows[1].children[1].label == "Cut"
+        and reportView(report, "project").rows[1].children[1].kind == "timeline"
+        and reportView(report, "project", nil, nil, "timeline").rows[1].children[2].label == "Grade"
+        and reportView(report, "day", nil, nil, "page").rows[1].children[1].kind == "project"
+        and reportView(report, "page", nil, nil, "page").rows[1].children[1].label == "Job")
+    local awayOnly = newReport()
+    addSeconds(awayOnly, "2026-03-10", "Parked", "T", "edit", "away", 600)
+    check("a project without working time lists its pages without a share",
+        reportView(awayOnly, "project", nil, nil, "page").rows[1].children[1].label == "Edit")
+
+    -- A page line is never a timeline of that name
+    local pageLine = { row = job, rowIndex = 1, child = job.children[2], childIndex = 2 }
+    local picked = pickDeleteTargets({ pageLine })
+    check("a page under a project is not taken for a timeline",
+        picked.pages == 1 and #picked.list == 0 and next(picked.targets.projects) == nil
+        and next(picked.targets.timelines) == nil)
+    local paths = { log = folder .. "_window.log" }
+    local refused = deletePlaced(paths, folder .. "_hook", folder, nil, nil, "All time",
+        { { row = job, rowIndex = 1 }, pageLine }, function() error("the warning was shown") end)
+    check("a selection holding a page deletes nothing, the project selected with it included",
+        refused.note == "Set Show to Timelines to delete a single timeline." and not refused.changed
+        and readFile(dayFile) == asLogged
+        and (readFile(paths.log) or ""):find("delete refused, 1 of the selected line(s) are pages", 1, true) ~= nil,
+        refused.note)
+
+    check("the Show menu's choice is remembered, and only the Project grouping has one",
+        normalizeSettings({ reportDetail = "page" }).reportDetail == "page"
+        and normalizeSettings(nil).reportDetail == "" and normalizeSettings({ reportDetail = 3 }).reportDetail == ""
+        and REPORT_GROUPS[1].id == "project" and REPORT_GROUPS[1].details[1].id == "timeline"
+        and REPORT_GROUPS[1].details[2].id == "page" and REPORT_GROUPS[2].details == nil
+        and REPORT_GROUPS[3].details == nil)
+    check("the window is wide enough for four menus and no wider at most than before",
+        CONFIG.DIALOG_WIDTH == 920 and CONFIG.DIALOG_WIDTH + CONFIG.DIALOG_MAX_EXTRA_WIDTH == 1200)
+
+    for _, name in ipairs(exported and exported.files or {}) do
+        os.remove(utils.joinPath(exportDir, name))
+    end
+    os.remove(exportDir)
+    os.remove(dayFile)
+    os.remove(paths.log)
+    os.remove(folder)
+    check("the page test folders are cleaned up", not utils.directoryExists(folder)
+        and not utils.directoryExists(exportDir))
+end
+
 local function runSelfTest()
     local failures, checks = 0, 0
     local function check(name, condition, detail)
@@ -5381,10 +5651,10 @@ local function runSelfTest()
         and report.total.away == 600 and report.total.idle == 3600)
 
     local summaryText = summaryCsv(report)
-    check("summary carries the page",
+    check("summary carries the page, written with its capital",
         summaryText:find(SUMMARY_HEADER .. "\n", 1, true) == 1
-        and summaryText:find('2026-03-10,"Acme, Spring",Cut 1,edit,1.500,0.000,0.000,0.000\n', 1, true) ~= nil
-        and summaryText:find('2026-03-10,"Acme, Spring",Cut 1,deliver,0.000,0.250,0.000,0.000\n', 1, true) ~= nil,
+        and summaryText:find('2026-03-10,"Acme, Spring",Cut 1,Edit,1.500,0.000,0.000,0.000\n', 1, true) ~= nil
+        and summaryText:find('2026-03-10,"Acme, Spring",Cut 1,Deliver,0.000,0.250,0.000,0.000\n', 1, true) ~= nil,
         summaryText)
 
     -- Views of the same report
@@ -5426,12 +5696,13 @@ local function runSelfTest()
         and byDay.rows[2].children[1].label == "Acme, Spring", byDay.rows[1].label)
 
     local byPage = reportView(report, "page")
-    check("by page: most worked first, projects underneath", #byPage.rows == 3 and byPage.rows[1].label == "edit"
-        and workSeconds(byPage.rows[1].seconds) == 12600 and byPage.rows[2].label == "color"
-        and byPage.rows[3].label == "deliver" and byPage.rows[1].children[1].label == "Other")
+    check("by page: most worked first, projects underneath", #byPage.rows == 3 and byPage.rows[1].label == "Edit"
+        and byPage.rows[1].key == "edit"
+        and workSeconds(byPage.rows[1].seconds) == 12600 and byPage.rows[2].label == "Color"
+        and byPage.rows[3].label == "Deliver" and byPage.rows[1].children[1].label == "Other")
     check("every view adds up to the report total", addsUp(byProject) and addsUp(byDay) and addsUp(byPage))
     local folded = foldRows(byPage.rows, 1, "More pages")
-    check("a long view folds its tail into one row", #folded == 2 and folded[1].label == "edit"
+    check("a long view folds its tail into one row", #folded == 2 and folded[1].label == "Edit"
         and folded[2].label == "More pages (2)" and folded[2].seconds.active == 5400
         and folded[2].seconds.render == 900 and #folded[2].children == 0
         and foldRows(byPage.rows, 3, "More pages") == byPage.rows, folded[2] and folded[2].label)
@@ -5723,32 +5994,47 @@ local function runSelfTest()
     -- The warning before a delete
     local oneProject = { { label = "Junk", project = "Junk", seconds = { active = 3600, idle = 600 } } }
     check("the warning names one project, its hours and the period",
-        deleteWarningText(oneProject, "This month", nil) == "Junk\nThis month: 1h 10m logged, 1h 00m of it work.\n\n"
-            .. "The rows move to the Deleted folder inside the log folder.",
-        deleteWarningText(oneProject, "This month", nil))
+        deleteWarningText(oneProject, "This month", false) == "Junk\nThis month: 1h 10m logged, 1h 00m of it work.\n\n"
+            .. "Kept in the Deleted folder.",
+        deleteWarningText(oneProject, "This month", false))
+    local longName = { { label = "AB012_260303_SpringOutdoorCampaign_Master", project = "x", seconds = { active = 60 } } }
+    local longText = deleteWarningText(longName, "Today", true)
+    check("one long name is cut to a line of the dialog, and the open project is called out without its name",
+        longText == "AB012_260303_S...ampaign_Master\nToday: 1m logged, all of it work.\n\n"
+            .. "Kept in the Deleted folder.\nIt is open in Resolve and starts logging again from zero."
+        and #longText:match("^[^\n]*") <= 32, longText)
     local several = { oneProject[1] }
     for index = 1, 7 do
         several[#several + 1] = { label = "Job / Cut " .. index, project = "Job", timeline = "Cut " .. index,
             seconds = { away = 60 } }
     end
-    local severalText, severalSeconds = deleteWarningText(several, "All time", "Junk")
-    check("several rows: counted, six named, the rest summed up, the open one called out",
-        severalText:find("1 project and 7 timelines\nJunk\nJob / Cut 1\n", 1, true) == 1
-        and severalText:find("\nJob / Cut 5\nand 2 more\nAll time: 1h 17m logged, 1h 00m of it work.", 1, true) ~= nil
-        and severalText:find("\nJunk is open in Resolve, so it starts logging again from zero.", 1, true) ~= nil
+    local severalText, severalSeconds = deleteWarningText(several, "All time", true)
+    check("several rows: counted and never named, the open one called out",
+        severalText == "1 project and 7 timelines, all time\n1h 17m logged, 1h 00m of it work.\n\n"
+            .. "Kept in the Deleted folder.\nOne of them is open in Resolve and starts logging again from zero."
         and severalSeconds == 4620, severalText)
+    local eight = {}
+    for index = 1, 8 do
+        eight[index] = { label = "AB0" .. index .. "_A_Long_Project_Name_That_Would_Break_In_Two", project = "P" .. index,
+            seconds = { active = 150, away = 495 } }
+    end
+    local eightText = deleteWarningText(eight, "All time", false)
+    local _, eightBreaks = eightText:gsub("\n", "")
+    check("eight projects take the same four lines as two",
+        eightText == "8 projects, all time\n1h 26m logged, 20m of it work.\n\nKept in the Deleted folder."
+        and eightBreaks == 3, eightText)
     check("the warning says when none or all of the time is work",
-        deleteWarningText({ several[2] }, "Today", nil):find("Today: 1m logged, none of it work.", 1, true) ~= nil
-        and deleteWarningText({ { label = "A", seconds = { render = 120 } } }, "Today", nil)
+        deleteWarningText({ several[2] }, "Today", false):find("Today: 1m logged, none of it work.", 1, true) ~= nil
+        and deleteWarningText({ { label = "A", seconds = { render = 120 } } }, "Today", false)
             :find("2m logged, all of it work.", 1, true) ~= nil)
 
     -- What a selection takes
     local rowA = { key = "A", label = "A", seconds = { active = 100 }, children = {
-        { key = "A", label = "A", seconds = { active = 60 } },
-        { key = "", label = "(no timeline)", seconds = { active = 40 } },
+        { key = "A", label = "A", seconds = { active = 60 }, kind = "timeline" },
+        { key = "", label = "(no timeline)", seconds = { active = 40 }, kind = "timeline" },
     } }
     local rowNone = { key = "", label = "(no project)", seconds = { idle = 5 }, children = {
-        { key = "Cut", label = "Cut", seconds = { idle = 5 } },
+        { key = "Cut", label = "Cut", seconds = { idle = 5 }, kind = "timeline" },
     } }
     local restRow = { label = "More projects (3)", seconds = {}, children = {} }
     local mixed = pickDeleteTargets({
@@ -5901,9 +6187,9 @@ local function runSelfTest()
             { oldMar, aTimeRow("2026-03-10", 100, "idle", "New Name", "T2"), newMar }), againErr or again.rows)
     check("names without rows are nothing to merge",
         (mergeLoggedTime(mergeFolder, { "Nobody", "No one" }, "Nobody")).files == 0)
-    check("the merge dialog names the projects and says where their time goes",
-        mergeWarningText({ "A", "B" }) == "2 projects\nA\nB\n\nAll of their logged time, in every period, moves "
-            .. "under one name. The rows as they were are kept in the Merged folder inside the log folder.",
+    check("the merge dialog counts the projects and says where their rows are kept",
+        mergeWarningText({ "A", "B" }) == "2 projects become one, in every period.\n\n"
+            .. "The rows as they were are kept in the Merged folder.",
         mergeWarningText({ "A", "B" }))
 
     -- The whole merge as the window runs it, with logging off
@@ -5928,7 +6214,7 @@ local function runSelfTest()
     end)
     check("the merge dialog opens with the name logged last; cancelled, nothing changes",
         next(cancelledMerge) == nil and mergeDefault == keepName
-        and tostring(mergeText):find("2 projects\nExtra\n" .. keepName .. "\n", 1, true) == 1
+        and tostring(mergeText):find("2 projects become one, in every period.\n", 1, true) == 1
         and (readFile(mergeMar) or ""):find("Final", 1, true) == nil, mergeDefault)
     local unnamedMerge = mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, function() return "   " end)
     check("no name typed, nothing merged", not unnamedMerge.changed
@@ -5988,6 +6274,7 @@ local function runSelfTest()
     os.remove(stopFile)
 
     checkPauseAndColumns(check)
+    checkPagesAndShares(check)
 
     print()
     if failures == 0 then
