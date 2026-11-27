@@ -309,6 +309,8 @@ When adding new utility functions:
 2. Export via the `ResolveKit.lua` facade
 3. Follow conventions: `value, error` return pairs, section comments, inline docs
 
+A module that only one script needs stays off the facade, because everything the facade requires is bundled into every script. The script requires it itself, **below** its `require("ResolveKit")` line (`local XlsxWriter = require("modules.docgen.xlsxwriter")`, see `marker_reports.lua`). luabundler bundles a file's requires last to first, so that order keeps the library at the end of the built script, which is the part the all-in-one installer stores once.
+
 ## Undocumented / Lesser-Known API Notes
 
 ### Marker/Flag vs Clip Color Palettes (different sets!)

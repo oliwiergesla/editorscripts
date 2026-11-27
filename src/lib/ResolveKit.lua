@@ -15,8 +15,13 @@
         - ui: User interface dialogs and progress windows
         - filesystem: File operations, JSON, and settings
         - media: Media pool bins and render calculations
+
+    Not part of this facade:
         - docgen/: self-contained, Resolve-independent document writers
-          (binwriter, jpeginfo, zipwriter, xlsxwriter, pdfwriter)
+          (binwriter, jpeginfo, zipwriter, xlsxwriter, pdfwriter). A script
+          that needs one requires it itself, below its ResolveKit line:
+              local XlsxWriter = require("modules.docgen.xlsxwriter")
+          so scripts that do not write documents are built without them.
 --]]
 
 -- ============================================================================
@@ -28,8 +33,6 @@ local Timeline = require("modules.timeline")
 local UI = require("modules.ui")
 local FileSystem = require("modules.filesystem")
 local Media = require("modules.media")
-local XlsxWriter = require("modules.docgen.xlsxwriter")
-local PdfWriter = require("modules.docgen.pdfwriter")
 
 -- ============================================================================
 -- DEPENDENCY INJECTION
@@ -264,16 +267,6 @@ ResolveKit.writeEmbeddedFile = FileSystem.writeEmbeddedFile
 -- Settings Management
 ResolveKit.loadSettings = FileSystem.loadSettings
 ResolveKit.saveSettings = FileSystem.saveSettings
-
--- ============================================================================
--- REPORT WRITERS (from xlsxwriter.lua, pdfwriter.lua)
--- ============================================================================
-
--- Pure-Lua document writers used by the marker-report feature. Each returns a
--- writer object with :addRow{...} and :build() -> bytes, err. binwriter,
--- zipwriter and jpeginfo are pulled in transitively as internal dependencies.
-ResolveKit.newXlsxWriter = XlsxWriter.new
-ResolveKit.newPdfWriter = PdfWriter.new
 
 -- ============================================================================
 -- MEDIA FUNCTIONS (from media.lua)

@@ -30,6 +30,12 @@ local SCRIPT_INFO = {
 --]]
 
 local utils = require("ResolveKit")
+-- The report writers are library modules the ResolveKit facade does not
+-- export, because only this script uses them. Keep these two lines below the
+-- ResolveKit one, so the library stays at the end of the built file like in
+-- every other script.
+local XlsxWriter = require("modules.docgen.xlsxwriter")
+local PdfWriter = require("modules.docgen.pdfwriter")
 local STYLES = utils.STYLES
 
 local CONFIG = {
@@ -253,10 +259,10 @@ local function writeReports(meta, destDir, rows, formats, withThumbs)
     local writerOpts = { includeImage = withThumbs }
     local writers = {}
     if formats.xlsx then
-        writers[#writers + 1] = { writer = utils.newXlsxWriter(writerOpts), ext = ".xlsx" }
+        writers[#writers + 1] = { writer = XlsxWriter.new(writerOpts), ext = ".xlsx" }
     end
     if formats.pdf then
-        writers[#writers + 1] = { writer = utils.newPdfWriter(writerOpts), ext = ".pdf" }
+        writers[#writers + 1] = { writer = PdfWriter.new(writerOpts), ext = ".pdf" }
     end
 
     for _, w in ipairs(writers) do
