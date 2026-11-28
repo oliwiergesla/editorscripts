@@ -29,7 +29,7 @@ local SCRIPT_INFO = {
           script as its own command-line arguments (for scripts that
           have a headless mode)
         - On Windows, Stream Deck's Open action cannot pass arguments, so
-          Copy Command writes a per-slug .vbs with the slug baked in and
+          Copy Command writes a per-slug shortcut with the slug baked in and
           copies just that file's path
         - CLI mode failures pop a native alert (even with Resolve closed)
           and are logged to .data/script_launcher.log; launched scripts
@@ -41,12 +41,40 @@ local SCRIPT_INFO = {
         1. Run from Workspace > Scripts with Resolve open to launch the
            setup dialog
         2. Pick a script, Copy Command, then paste into a Stream Deck
-           System: Open action (macOS: a full command; Windows: a baked
-           .vbs path)
+           System: Open action (macOS: a full command; Windows: a shortcut
+           path)
         3. Generated launchers invoke the CLI mode, e.g.
            script-launcher.sh markers-to-stills
 
 --]]
+
+-- Shortcuts start fuscript directly through the headless Windows console host.
+-- A shortcut cannot set environment variables, so a shortcut run gives itself
+-- what the .vbs launcher sets: the module search path (development copies need
+-- it) and, on the process, the two variables the launched script inherits.
+-- Only an external fuscript process may change its environment or skip host
+-- teardown, so the executable is confirmed first.
+local shortcutRun = false
+if package.config:sub(1, 1) == "\\" and type(arg) == "table" and arg[1] == "--script-launcher" then
+    table.remove(arg, 1)
+    local programData = os.getenv("PROGRAMDATA")
+    local modulePath = programData
+        and (programData .. "\\Blackmagic Design\\DaVinci Resolve\\Fusion\\Modules\\Lua\\?.lua")
+    if modulePath then
+        package.path = modulePath .. ";" .. package.path
+    end
+    pcall(function()
+        local loaded, ffi = pcall(require, "ffi")  -- not require("ffi"): the bundler would look for a file
+        if not loaded then return end
+        ffi.cdef("void* GetModuleHandleA(const char*); int SetEnvironmentVariableA(const char*, const char*);")
+        if ffi.C.GetModuleHandleA(nil) ~= ffi.C.GetModuleHandleA("fuscript.exe") then return end
+        shortcutRun = true
+        if modulePath then
+            ffi.C.SetEnvironmentVariableA("LUA_PATH", modulePath .. ";;")
+        end
+        ffi.C.SetEnvironmentVariableA("EDITORSCRIPTS_CLI", "1")
+    end)
+end
 
 local utils = require("ResolveKit")
 local STYLES = utils.STYLES
@@ -83,13 +111,15 @@ end
 -- PLATFORM
 -- All OS-specific paths and launcher generation live here, self-contained:
 --   macOS:   one executable .sh (Open needs the extension to run it)
---   Windows: .vbs wrappers - each sets LUA_PATH/EDITORSCRIPTS_CLI in its
---            process env and runs fuscript directly, hidden. The Open
---            action cannot pass arguments (the whole field is treated as
---            one filename), so every button gets a baked .vbs with its
---            slug hard-coded; the generic arg-forwarding .vbs serves
---            cmd/manual use. Never shell-redirect launcher output to the
---            resolver log: cmd's exclusive redirect lock serializes
+--   Windows: Stream Deck opens a single file (the Open action cannot pass
+--            arguments: the whole field is treated as one filename), so
+--            every button gets a .lnk shortcut with its slug baked in,
+--            which starts fuscript via conhost --headless. Hidden .vbs
+--            launchers serve cmd/manual use and stand in for a shortcut
+--            that cannot be built; they set LUA_PATH/EDITORSCRIPTS_CLI in
+--            their process env, which a shortcut run sets for itself (see
+--            the top of this file). Never shell-redirect launcher output
+--            to the resolver log: cmd's exclusive redirect lock serializes
 --            presses - the CLI tees its own log instead. The target log's
 --            exclusive handle is kept ON PURPOSE: it makes launched
 --            scripts single-instance on Windows.
@@ -221,6 +251,32 @@ local function buildMacPlatform(scriptPath)
     }
 end
 
+-- A Shell Link (MS-SHLLINK sections 2.1, 2.4 and 2.5.4). Writing its three
+-- records directly lets Copy Command work without launching another program.
+-- Slugs are lowercase alphanumerics and hyphens only, so the slug is
+-- embedded as it is.
+local function buildWindowsShortcut(fuscriptPath, scriptPath, slug)
+    local bin = require("modules.docgen.binwriter")
+    local command = string.format('--headless "%s" "%s" --script-launcher %s',
+        fuscriptPath, scriptPath, slug)
+    local loaded, ffi = pcall(require, "ffi")
+    if not loaded then return nil end
+    ffi.cdef("int MultiByteToWideChar(unsigned int, unsigned long, const char*, int, wchar_t*, int);")
+    local wide = ffi.new("wchar_t[?]", #command)
+    local count = ffi.C.MultiByteToWideChar(65001, 8, command, #command, wide, #command)
+    if count == 0 or count >= 32767 then return nil end
+
+    local clsid = string.char(1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70)
+    -- HasArguments | IsUnicode | HasExpString | PreferEnvironmentPath.
+    local header = bin.u32le(76) .. clsid .. bin.u32le(0x020002A0)
+        .. string.rep("\0", 36) .. bin.u32le(1) .. string.rep("\0", 12)
+    local target = "%SystemRoot%\\System32\\conhost.exe"
+    local padded = target .. string.rep("\0", 260 - #target)
+    local environmentBlock = bin.u32le(788) .. bin.u32le(0xA0000001)
+        .. padded .. padded:gsub(".", function(byte) return byte .. "\0" end)
+    return header .. bin.u16le(count) .. ffi.string(wide, count * 2) .. environmentBlock .. bin.u32le(0)
+end
+
 local function buildWindowsPlatform(scriptPath, fuscriptPath)
     local scriptDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
     local dataDir = utils.joinPath(scriptDir, ".data")
@@ -236,8 +292,9 @@ local function buildWindowsPlatform(scriptPath, fuscriptPath)
         targetLogPath = targetLogPath,
         makeExecutable = function() end,
         -- start /b: new process, no new window (the resolver already runs
-        -- windowless via the .vbs); LUA_PATH/EDITORSCRIPTS_CLI are
-        -- inherited from the resolver's own environment (set by the .vbs).
+        -- windowless); LUA_PATH/EDITORSCRIPTS_CLI are inherited from the
+        -- resolver's own environment (set by the .vbs, or by a shortcut
+        -- run for itself at the top of this file).
         -- The exclusive redirect handle on targetLogPath doubles as a
         -- deliberate single-instance latch: while a launched script is
         -- still open it holds the log, this spawn's redirect fails, and
@@ -254,10 +311,22 @@ local function buildWindowsPlatform(scriptPath, fuscriptPath)
                 fuscriptPath, targetPath, table.concat(quoted), targetLogPath))
             return execSucceeded(code)
         end,
-        runLauncher = function(launcherPath, slug)
-            os.execute(string.format('start "" "%s" %s', launcherPath, slug))
+        -- Opens a per-button file (it carries its own slug) the way Stream
+        -- Deck's Open action does: through the shell, with no command prompt
+        -- in between - os.execute would flash one over the setup window.
+        -- openfileexternal reports false even when the file ran, so its
+        -- result is not a verdict.
+        runLauncher = function(launcherPath)
+            if bmd and bmd.openfileexternal then
+                bmd.openfileexternal("Open", launcherPath)
+            else
+                os.execute(string.format('start "" "%s"', launcherPath))
+            end
         end,
     }
+    platform.buildShortcut = function(slug)
+        return buildWindowsShortcut(fuscriptPath, scriptPath, slug)
+    end
     -- Shared .vbs tail: set the env in the wscript process (Run children
     -- inherit it) and launch fuscript directly, hidden - no cmd layer, so
     -- each press costs one process spawn and one AV scan less. The
@@ -286,10 +355,10 @@ local function buildWindowsPlatform(scriptPath, fuscriptPath)
             "",
         }, "\r\n")
     end
-    -- Per-button variant with the slug hard-coded (Stream Deck's Open action
-    -- can't pass arguments on Windows - see the PLATFORM banner). Slugs are
-    -- filename- and quoting-safe by construction (lowercase alphanumerics
-    -- and hyphens only), so the slug is embedded verbatim.
+    -- The .vbs stand-in for a button's shortcut, with the slug hard-coded;
+    -- written only when the shortcut cannot be built. Slugs are filename-
+    -- and quoting-safe by construction (lowercase alphanumerics and hyphens
+    -- only), so the slug is embedded verbatim.
     platform.buildBakedLauncherContent = function(slug)
         return table.concat({
             "' Generated by " .. SCRIPT_INFO.NAME .. " v" .. SCRIPT_INFO.VERSION
@@ -476,14 +545,14 @@ end
 -- The Setup UI installs the launcher file(s) in the hidden .bin folder next
 -- to this script. On macOS the copied command is the quoted launcher path
 -- (the install path contains spaces) plus the slug; on Windows it is just
--- the path of a per-slug baked .vbs (see the PLATFORM banner). Stale baked
+-- the path of a per-slug shortcut (see the PLATFORM banner). Stale baked
 -- launchers are harmless tiny files - delete .bin and re-copy the buttons
 -- you still use to clean up.
 -- ============================================================================
 
 -- The generic launcher entry point (.sh on macOS - the Stream Deck target
 -- there; the arg-forwarding .vbs on Windows, for cmd/manual use - Stream
--- Deck buttons point at per-slug baked .vbs files instead).
+-- Deck buttons point at per-slug files instead).
 local function launcherEntryPath()
     return utils.joinPath(PLATFORM.binDir, PLATFORM.launcherName)
 end
@@ -540,16 +609,23 @@ local function ensureLauncher()
     return { ok = true, path = target, message = "Launcher installed: " .. target }
 end
 
--- Write (or refresh) the baked .vbs for this slug; returns its path - the
--- file a Windows Stream Deck "System: Open" action should point at.
+-- Write (or refresh) this slug's shortcut and return its path: the file a
+-- Windows Stream Deck "System: Open" action points at. When the shortcut
+-- cannot be built, the hidden .vbs launcher of the same name takes its place.
 local function ensureBakedLauncher(slug)
-    local path = utils.joinPath(PLATFORM.binDir, "script-launcher-" .. slug .. ".vbs")
+    local basePath = utils.joinPath(PLATFORM.binDir, "script-launcher-" .. slug)
     utils.createDirectory(PLATFORM.binDir)
-    local _, err = writeFileIfChanged(path, PLATFORM.buildBakedLauncherContent(slug))
+    local ok, shortcut = pcall(PLATFORM.buildShortcut, slug)
+    if ok and shortcut then
+        local _, linkErr = writeFileIfChanged(basePath .. ".lnk", shortcut)
+        if not linkErr then return basePath .. ".lnk", nil end
+    end
+    utils.printWarning("Could not create the Windows shortcut. Using the hidden VBScript launcher.")
+    local _, err = writeFileIfChanged(basePath .. ".vbs", PLATFORM.buildBakedLauncherContent(slug))
     if err then
         return nil, err
     end
-    return path, nil
+    return basePath .. ".vbs", nil
 end
 
 -- ============================================================================
@@ -841,7 +917,7 @@ local function runSetupUI(ctx)
         end
         local command
         -- Windows: Stream Deck's Open action can't pass arguments, so the
-        -- "command" is just the path of a .vbs with the slug baked in,
+        -- "command" is just the path of a file with the slug baked in,
         -- quoted - the Open field splits an unquoted path on spaces.
         if PLATFORM.buildBakedLauncherContent then
             local bakedPath, bakedErr = ensureBakedLauncher(entry.slug)
@@ -867,8 +943,9 @@ local function runSetupUI(ctx)
         end
     end
 
-    -- Runs via runWithDialogBusy: executes the installed launcher file, so
-    -- the test exercises exactly what a Stream Deck press will do
+    -- Runs via runWithDialogBusy: opens the file a Stream Deck press opens
+    -- (macOS: the installed launcher plus the slug; Windows: the button's
+    -- own file), so the test exercises exactly what a press will do
     local function doTest()
         local entry = selectedEntry()
         if not entry then
@@ -880,7 +957,16 @@ local function runSetupUI(ctx)
             utils.printError(status.message)
             return
         end
-        PLATFORM.runLauncher(status.path, entry.slug)
+        local launcherPath, slug = status.path, entry.slug
+        if PLATFORM.buildBakedLauncherContent then
+            local bakedPath, bakedErr = ensureBakedLauncher(entry.slug)
+            if not bakedPath then
+                utils.printError(bakedErr)
+                return
+            end
+            launcherPath, slug = bakedPath, nil
+        end
+        PLATFORM.runLauncher(launcherPath, slug)
         print("Test launched: " .. entry.label)
         print("Launcher log: " .. PLATFORM.logPath)
         print("Target output: " .. PLATFORM.targetLogPath)
@@ -923,9 +1009,10 @@ if type(arg) == "table" and type(arg[1]) == "string" and arg[1] ~= "" then
     -- Hard-exit to skip fuscript's ~1.5s connection/host teardown so the
     -- resolver dies right after spawning the target (which runs in its own
     -- detached fuscript process and is unaffected). Gated on the env
-    -- marker that only the generated launchers set - it must never fire
-    -- inside Resolve's script host, where os.exit would kill the host.
-    if os.getenv("EDITORSCRIPTS_CLI") == "1" then
+    -- marker that only the generated launchers set, or on a shortcut run
+    -- confirmed to be an external fuscript - it must never fire inside
+    -- Resolve's script host, where os.exit would kill the host.
+    if os.getenv("EDITORSCRIPTS_CLI") == "1" or shortcutRun then
         os.exit(0)
     end
     return

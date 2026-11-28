@@ -46,7 +46,7 @@ Run **Workspace → Scripts → EditorScripts → Script Launcher** to open the 
 2. Pick a script from the dropdown and click **Copy Command** (use **Test** first; it runs the real launcher exactly the way a button press will).
 3. In the Stream Deck app, add a **System → Open** action to a button and paste into its path field.
    - **macOS:** the clipboard holds the full command; paste it as is.
-   - **Windows:** the clipboard holds the path of a small helper file (a `.vbs`) created for that specific button. Paste it **including the quotes**.
+   - **Windows:** the clipboard holds the path to a Windows shortcut (a `.lnk` file) created for that specific button. Paste it **including the quotes**.
 4. Press the button; the script starts in Resolve.
 
 Repeat steps 2 and 3 for as many buttons as you like.
@@ -55,7 +55,7 @@ Repeat steps 2 and 3 for as many buttons as you like.
 
 - **Commands are per-machine and per-user.** Installs land in your user account's scripts folder. On a new machine or account, open Script Launcher once from the Workspace menu (that alone reinstalls the launcher) and re-copy your buttons.
 
-- **Windows buttons each get their own file.** The Stream Deck app on Windows can't pass extra details along with a button press, so Copy Command saves the script's name into a small per-button file (a `.vbs`). Leftover files from old buttons are harmless (see [Advanced](#advanced) for cleanup).
+- **Windows buttons each get their own file.** The Stream Deck app on Windows can't pass extra details along with a button press, so Copy Command saves the script's name into a small per-button shortcut (a `.lnk` file). Leftover files from old buttons are harmless (see [Advanced](#advanced) for cleanup).
 
 - **On Windows, a script can only be launched once at a time.** Pressing a button for a script whose window is already open shows a "may already be open" alert instead of starting a second copy; close the script's window to relaunch. macOS has no such lock and will happily open a second copy.
 
@@ -78,7 +78,7 @@ Nothing in this section is needed for normal Stream Deck use. It is here if you 
 Opening the setup window once creates a small launcher file in a hidden folder named `.bin`, next to the installed script:
 
 - **macOS:** `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/EditorScripts/.bin/script-launcher.sh` (Finder hides folders that start with a dot; press **Cmd+Shift+.** in the parent folder to reveal it)
-- **Windows:** `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility\EditorScripts\.bin\script-launcher.vbs` (paste the path into File Explorer's address bar; your buttons' per-button `script-launcher-*.vbs` files live in the same folder)
+- **Windows:** `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility\EditorScripts\.bin\script-launcher.vbs` (paste the path into File Explorer's address bar; your buttons' per-button `script-launcher-*.lnk` shortcuts live in the same folder)
 
 Deleting the whole `.bin` folder is a safe way to clean up old button files; re-copying a command recreates whatever is needed.
 
@@ -91,7 +91,7 @@ script-launcher.sh <short-name>
 ```
 
 - The short name is the script's filename in lowercase, with hyphens in place of spaces and punctuation: `script-launcher.sh markers-to-stills` launches `Markers to Stills.lua`.
-- The setup window builds short names for you: on macOS it is the last word of the copied command; on Windows it is the tail of the per-button `script-launcher-<short-name>.vbs` filename.
+- The setup window builds short names for you: on macOS it is the last word of the copied command; on Windows it is the tail of the per-button `script-launcher-<short-name>.lnk` filename.
 - If two installed scripts share a filename, one of the short names includes its parent folder; use **Copy Command** to see the exact one.
 - The short name is looked up fresh on every run, so commands keep working after script updates and reinstalls.
 
