@@ -334,6 +334,19 @@ local function cleanupReportTmp(tmpDir, rows)
     for _, r in ipairs(rows) do
         if r.jpegPath then os.remove(r.jpegPath) end
     end
+    if utils.IS_WINDOWS then
+        -- os.remove cannot remove a folder there, and a dot does not hide
+        -- one. RemoveDirectoryA takes an empty folder only, like os.remove
+        -- does elsewhere.
+        pcall(function()
+            local loaded, ffi = pcall(require, "ffi")  -- not require("ffi"): the bundler would look for a file
+            if loaded then
+                pcall(ffi.cdef, "int RemoveDirectoryA(const char*);")
+                ffi.C.RemoveDirectoryA(tmpDir)
+            end
+        end)
+        return
+    end
     os.remove(tmpDir)  -- succeeds only if now empty; harmless if it lingers
 end
 
