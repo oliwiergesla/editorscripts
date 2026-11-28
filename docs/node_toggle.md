@@ -51,7 +51,7 @@ Run **Workspace → Scripts → EditorScripts → Node Toggle** to open the setu
 2. Pick a location and node, then click **Copy Command** (use **Test** first to confirm it toggles the right node).
 3. In the Stream Deck app, add a **System → Open** action to a button and paste into its path field.
    - **macOS:** the clipboard holds the full command; paste it as is.
-   - **Windows:** the clipboard holds the path of a small helper file (a `.vbs`) created for that specific button. Paste it **including the quotes**.
+   - **Windows:** the clipboard holds the path to a Windows shortcut (a `.lnk` file) created for that specific button. Paste it **including the quotes**.
 4. Press the button. The node toggles; press again to toggle back.
 
 Repeat steps 2 and 3 for as many buttons as you like.
@@ -60,7 +60,7 @@ Repeat steps 2 and 3 for as many buttons as you like.
 
 - **Commands are per-machine and per-user.** The copied command points at the script's install location in your user account. On a new machine or account, rerun the setup window and re-copy your buttons.
 
-- **Windows buttons each get their own file.** The Stream Deck app on Windows can't pass extra details along with a button press, so Copy Command saves them into a small per-button file (a `.vbs`). To change what a button does, re-copy from the setup window; leftover files from old buttons are harmless (see [Advanced](#advanced) for cleanup).
+- **Windows buttons each get their own file.** The Stream Deck app on Windows can't pass extra details along with a button press, so Copy Command saves them into a small per-button shortcut (a `.lnk` file). To change what a button does, re-copy from the setup window; leftover files from old buttons are harmless (see [Advanced](#advanced) for cleanup).
 
 - **Name matching is exact.** The node's label must match what you typed (surrounding whitespace is ignored); if several nodes share the label, the lowest-numbered one wins.
 
@@ -85,7 +85,7 @@ Nothing in this section is needed for normal Stream Deck use. It is here if you 
 Opening the setup window once creates a small launcher file in a hidden folder named `.bin`, next to the installed script:
 
 - **macOS:** `~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/EditorScripts/.bin/node-toggle.sh` (Finder hides folders that start with a dot; press **Cmd+Shift+.** in the parent folder to reveal it)
-- **Windows:** `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility\EditorScripts\.bin\node-toggle.vbs` (paste the path into File Explorer's address bar; your buttons' per-button `node-toggle-*.vbs` files live in the same folder)
+- **Windows:** `%APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Scripts\Utility\EditorScripts\.bin\node-toggle.vbs` (paste the path into File Explorer's address bar; your buttons' per-button `node-toggle-*.lnk` shortcuts live in the same folder)
 
 Deleting the whole `.bin` folder is a safe way to clean up old button files; re-copying a command recreates whatever is needed.
 

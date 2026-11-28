@@ -22,7 +22,7 @@ local SCRIPT_INFO = {
           maps Scripts:/ to the per-user Library folder, so re-copy
           commands when moving to another Mac or user account
         - On Windows, Stream Deck's Open action cannot pass arguments, so
-          Copy Command writes a per-button .vbs with the args baked in and
+          Copy Command writes a per-button shortcut with the args baked in and
           copies just that file's path
         - CLI mode failures pop a native alert (even with Resolve closed)
           and are logged to .data/node_toggle.log
@@ -36,11 +36,27 @@ local SCRIPT_INFO = {
            setup dialog
         2. Pick a location, choose name or index lookup, type the node,
            then Copy Command and paste into a Stream Deck System: Open
-           action (macOS: a full command; Windows: a baked .vbs path)
+           action (macOS: a full command; Windows: a shortcut path)
         3. Generated launchers invoke the CLI mode, e.g.
            node-toggle.sh postclip DCTL 1 (flags documented in the CLI usage text)
 
 --]]
+
+-- Shortcuts start fuscript directly through the headless Windows console host.
+-- Development copies need the same module search path as the manual VBS launcher.
+local shortcutRun = package.config:sub(1, 1) == "\\" and type(arg) == "table" and arg[1] == "--node-toggle"
+if shortcutRun then
+    table.remove(arg, 1)
+    -- The shell expands %ENV% even inside quotes, and some fuscript builds
+    -- read argv in the Windows code page. Restore the original label bytes.
+    if arg[2] then
+        arg[2] = arg[2]:gsub("~(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
+    end
+    local programData = os.getenv("PROGRAMDATA")
+    if programData then
+        package.path = programData .. "\\Blackmagic Design\\DaVinci Resolve\\Fusion\\Modules\\Lua\\?.lua;" .. package.path
+    end
+end
 
 local utils = require("ResolveKit")
 local STYLES, COLORS = utils.STYLES, utils.COLORS
@@ -69,14 +85,9 @@ local CONFIG = {
 -- PLATFORM
 -- All OS-specific paths and launcher generation live here, self-contained:
 --   macOS:   one executable .sh (Open needs the extension to run it)
---   Windows: .vbs wrappers - each sets LUA_PATH/EDITORSCRIPTS_CLI in its
---            process env and runs fuscript directly, hidden. The Open
---            action cannot pass arguments (the whole field is treated as
---            one filename), so every button gets a baked .vbs with its
---            args hard-coded; the generic arg-forwarding .vbs serves
---            cmd/manual use. Never shell-redirect launcher output to the
---            log: cmd's exclusive redirect lock serializes presses - the
---            CLI tees its own log instead.
+--   Windows: Stream Deck opens a single file. Each .lnk carries the button
+--            arguments and starts fuscript via conhost --headless. A hidden
+--            VBS launcher also serves manual use and older Stream Deck setups.
 -- Caveat: installs land in per-user folders on both platforms (macOS maps
 -- Scripts:/ to ~/Library; Windows uses %APPDATA%), so the
 -- alongside-the-script layout is not cross-machine portable.
@@ -178,6 +189,42 @@ local function buildMacPlatform(scriptPath)
     }
 end
 
+-- A Shell Link (MS-SHLLINK sections 2.1, 2.4 and 2.5.4). Writing its three
+-- records directly lets Copy Command work without launching another program.
+local function buildWindowsShortcut(fuscriptPath, scriptPath, argsList)
+    local bin = require("modules.docgen.binwriter")
+    local selector = argsList[2]:gsub("[^a-zA-Z0-9 _%-]", function(byte)
+        return string.format("~%02X", byte:byte())
+    end)
+    local command = string.format('--headless "%s" "%s" --node-toggle %s "%s"',
+        fuscriptPath, scriptPath, argsList[1], selector)
+    local loaded, ffi = pcall(require, "ffi")
+    if not loaded then return nil end
+    ffi.cdef("int MultiByteToWideChar(unsigned int, unsigned long, const char*, int, wchar_t*, int);")
+    local wide = ffi.new("wchar_t[?]", #command)
+    local count = ffi.C.MultiByteToWideChar(65001, 8, command, #command, wide, #command)
+    if count == 0 or count >= 32767 then return nil end
+
+    local clsid = string.char(1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70)
+    -- HasArguments | IsUnicode | HasExpString | PreferEnvironmentPath.
+    local header = bin.u32le(76) .. clsid .. bin.u32le(0x020002A0)
+        .. string.rep("\0", 36) .. bin.u32le(1) .. string.rep("\0", 12)
+    local target = "%SystemRoot%\\System32\\conhost.exe"
+    local padded = target .. string.rep("\0", 260 - #target)
+    local environmentBlock = bin.u32le(788) .. bin.u32le(0xA0000001)
+        .. padded .. padded:gsub(".", function(byte) return byte .. "\0" end)
+    return header .. bin.u16le(count) .. ffi.string(wide, count * 2) .. environmentBlock .. bin.u32le(0)
+end
+
+-- Only an external fuscript process may skip host teardown. A shortcut has
+-- no process environment of its own, so confirm its executable before exit.
+local function inWindowsFuscript()
+    local loaded, ffi = pcall(require, "ffi")
+    if not loaded then return false end
+    ffi.cdef("void* GetModuleHandleA(const char*);")
+    return ffi.C.GetModuleHandleA(nil) == ffi.C.GetModuleHandleA("fuscript.exe")
+end
+
 local function buildWindowsPlatform(scriptPath, fuscriptPath)
     local scriptDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
     local dataDir = utils.joinPath(scriptDir, ".data")
@@ -206,6 +253,9 @@ local function buildWindowsPlatform(scriptPath, fuscriptPath)
         'sdEnv("EDITORSCRIPTS_CLI") = "1"',
         "sdShell.Run sdCmd, 0, False",
     }, "\r\n")
+    platform.buildShortcut = function(argsList)
+        return buildWindowsShortcut(fuscriptPath, scriptPath, argsList)
+    end
     platform.buildLauncherContent = function(targetScriptPath)
         return table.concat({
             "' Generated by " .. SCRIPT_INFO.NAME .. " v" .. SCRIPT_INFO.VERSION
@@ -220,10 +270,10 @@ local function buildWindowsPlatform(scriptPath, fuscriptPath)
             "",
         }, "\r\n")
     end
-    -- Per-button variant with the args hard-coded (Stream Deck's Open action
-    -- can't pass arguments on Windows - see the PLATFORM banner). Each arg
-    -- lands in the command wrapped in its own quotes; literal quotes inside
-    -- a VBS string are escaped by doubling.
+    -- The .vbs stand-in for a button's shortcut, with the args hard-coded;
+    -- written only when the shortcut cannot be built. Each arg lands in the
+    -- command wrapped in its own quotes; literal quotes inside a VBS string
+    -- are escaped by doubling.
     platform.buildBakedLauncherContent = function(argsList)
         local command = 'Chr(34) & "' .. fuscriptPath .. '" & Chr(34) & " " & Chr(34) & "' .. scriptPath .. '" & Chr(34)'
         for _, argument in ipairs(argsList) do
@@ -423,6 +473,13 @@ end
 -- ============================================================================
 
 local function findColorGroupForClip(project, timeline, clipItem)
+    if type(clipItem.GetColorGroup) == "function" then
+        local group = clipItem:GetColorGroup()
+        if group then return group, nil end
+        return nil, "The selected clip is not assigned to any color group."
+    end
+
+    -- Compatibility with hosts that only expose group membership from the project.
     local colorGroups = project:GetColorGroupsList()
     if not colorGroups or #colorGroups == 0 then
         return nil, "No color groups found in this project."
@@ -453,11 +510,9 @@ local function clipScopeId(timeline, clipItem)
 end
 
 -- Resolve a position word to its node graph.
--- Returns {graph, scopeId, clipItem}, nil on success / nil, error on failure.
--- clipItem may be nil for the timeline graph when no clip is selected.
-local function resolveGraph(project, timeline, position)
-    local currentItem = timeline:GetCurrentVideoItem()
-
+-- The context belongs to one press, so both group graphs use the same playhead clip.
+local function resolveGraph(project, timeline, position, context)
+    local currentItem = context.clip
     if position == "clip" then
         if not currentItem then
             return nil, "No clip is currently selected. Place the playhead on a clip."
@@ -466,11 +521,7 @@ local function resolveGraph(project, timeline, position)
         if not ok or not graph then
             return nil, "Could not get the clip's node graph (requires Resolve 19+)."
         end
-        return {
-            graph = graph,
-            scopeId = "clip=" .. clipScopeId(timeline, currentItem),
-            clipItem = currentItem,
-        }, nil
+        return graph, nil
     end
 
     if position == "timeline" then
@@ -478,20 +529,19 @@ local function resolveGraph(project, timeline, position)
         if not ok or not graph then
             return nil, "Could not get the timeline node graph (requires Resolve 19+)."
         end
-        return {
-            graph = graph,
-            scopeId = "timeline=" .. timeline:GetName(),
-            clipItem = currentItem,
-        }, nil
+        return graph, nil
     end
 
     -- preclip / postclip live on the color group of the selected clip
     if not currentItem then
         return nil, "No clip is currently selected. Place the playhead on a clip."
     end
-    local group, err = findColorGroupForClip(project, timeline, currentItem)
+    if not context.group and not context.groupErr then
+        context.group, context.groupErr = findColorGroupForClip(project, timeline, currentItem)
+    end
+    local group = context.group
     if not group then
-        return nil, err
+        return nil, context.groupErr
     end
 
     local graph
@@ -505,11 +555,7 @@ local function resolveGraph(project, timeline, position)
             position == "preclip" and "pre-clip" or "post-clip", group:GetName())
     end
 
-    return {
-        graph = graph,
-        scopeId = "group=" .. group:GetName(),
-        clipItem = currentItem,
-    }, nil
+    return graph, nil
 end
 
 local function findNodeIndex(graph, parsed)
@@ -523,18 +569,18 @@ local function findNodeIndex(graph, parsed)
         return parsed.index, nil
     end
 
-    -- Name lookup: whitespace-normalized exact match, lowest index wins
-    for i = 1, numNodes do
-        local label = graph:GetNodeLabel(i)
-        if label and normalizeWhitespace(label) == parsed.selector then
-            return i, nil
-        end
-    end
-
+    -- Keep the labels from this pass for the missing-node diagnostic.
     local labels = {}
     for i = 1, numNodes do
         local label = graph:GetNodeLabel(i) or ""
-        labels[#labels + 1] = string.format("  %d: %s", i, label ~= "" and label or "(unlabelled)")
+        if normalizeWhitespace(label) == parsed.selector then
+            return i, nil, label
+        end
+        labels[i] = label
+    end
+
+    for i, label in ipairs(labels) do
+        labels[i] = string.format("  %d: %s", i, label ~= "" and label or "(unlabelled)")
     end
     return nil, string.format(
         "No node labelled '%s' in this graph. Available nodes:\n%s",
@@ -588,19 +634,16 @@ end
 -- skipped = {{position, reason}, ...}}, nil on success / nil, err on
 -- failure.
 local function toggleNode(resolve, project, timeline, parsed)
-    local targets, scopeIds, foundPositions, skipped = {}, {}, {}, {}
+    local context = { clip = timeline:GetCurrentVideoItem() }
+    local targets, skipped = {}, {}
     for _, position in ipairs(parsed.positions) do
-        local target, err = resolveGraph(project, timeline, position)
-        local nodeIndex, lookupErr
-        if target then
-            nodeIndex, lookupErr = findNodeIndex(target.graph, parsed)
+        local graph, err = resolveGraph(project, timeline, position, context)
+        local nodeIndex, lookupErr, label
+        if graph then
+            nodeIndex, lookupErr, label = findNodeIndex(graph, parsed)
         end
-        if target and nodeIndex then
-            target.position = position
-            target.nodeIndex = nodeIndex
-            targets[#targets + 1] = target
-            scopeIds[#scopeIds + 1] = target.scopeId
-            foundPositions[#foundPositions + 1] = position
+        if nodeIndex then
+            targets[#targets + 1] = { graph = graph, position = position, nodeIndex = nodeIndex, label = label }
         else
             skipped[#skipped + 1] = { position = position, reason = lookupErr or err }
         end
@@ -635,6 +678,19 @@ local function toggleNode(resolve, project, timeline, parsed)
     else
         -- Key on the positions actually toggled so a single-position command's
         -- state survives the node moving graphs (and matches pre-'all' keys)
+        local foundPositions, scopeIds = {}, {}
+        local groupScope
+        for i, target in ipairs(targets) do
+            foundPositions[i] = target.position
+            if target.position == "clip" then
+                scopeIds[i] = "clip=" .. clipScopeId(timeline, context.clip)
+            elseif target.position == "timeline" then
+                scopeIds[i] = "timeline=" .. timeline:GetName()
+            else
+                groupScope = groupScope or ("group=" .. context.group:GetName())
+                scopeIds[i] = groupScope
+            end
+        end
         key = stateKey(foundPositions, scopeIds, parsed)
         states = readStates()
         currentEnabled = states[key]
@@ -666,8 +722,8 @@ local function toggleNode(resolve, project, timeline, parsed)
     end
 
     local currentPage = resolve:GetCurrentPage()
-    if (currentPage == "edit" or currentPage == "cut") and targets[1].clipItem then
-        nudgeViewerRefresh(targets[1].clipItem)
+    if (currentPage == "edit" or currentPage == "cut") and context.clip then
+        nudgeViewerRefresh(context.clip)
     end
 
     local results = {}
@@ -675,7 +731,7 @@ local function toggleNode(resolve, project, timeline, parsed)
         results[#results + 1] = {
             position = target.position,
             nodeIndex = target.nodeIndex,
-            label = target.graph:GetNodeLabel(target.nodeIndex) or "",
+            label = target.label or target.graph:GetNodeLabel(target.nodeIndex) or "",
         }
     end
     return { newState = newState, targets = results, skipped = skipped }, nil
@@ -703,14 +759,14 @@ end
 -- The Setup UI installs the launcher file(s) in the hidden .bin folder next
 -- to this script. On macOS the copied command is the quoted launcher path
 -- (the install path contains spaces) plus the args; on Windows it is just
--- the path of a per-button baked .vbs (see the PLATFORM banner). Stale
+-- the path of a per-button shortcut (see the PLATFORM banner). Stale
 -- baked launchers are harmless tiny files - delete .bin and re-copy the
 -- buttons you still use to clean up.
 -- ============================================================================
 
 -- The generic launcher entry point (.sh on macOS - the Stream Deck target
 -- there; the arg-forwarding .vbs on Windows, for cmd/manual use - Stream
--- Deck buttons point at per-button baked .vbs files instead).
+-- Deck buttons point at per-button files instead).
 local function launcherEntryPath()
     return utils.joinPath(PLATFORM.binDir, PLATFORM.launcherName)
 end
@@ -727,13 +783,7 @@ local function writeFileIfChanged(path, content)
             return false, nil
         end
     end
-    local out = io.open(path, "wb")
-    if not out then
-        return nil, "Could not write launcher: " .. path
-    end
-    out:write(content)
-    out:close()
-    return true, nil
+    return utils.writeFileAtomic(path, content)
 end
 
 -- Install or refresh the launcher file(s). Returns {ok, path, message} where
@@ -797,11 +847,19 @@ local function bakedLauncherName(argsText)
     return "node-toggle-" .. slug .. "-" .. shortHash(argsText) .. ".vbs"
 end
 
--- Write (or refresh) the baked .vbs for these args; returns its path - the
--- file a Windows Stream Deck "System: Open" action should point at.
+-- Write (or refresh) this button's shortcut and return its path: the file a
+-- Windows Stream Deck "System: Open" action points at. When the shortcut
+-- cannot be built, the hidden .vbs launcher of the same name takes its place.
 local function ensureBakedLauncher(argsList)
     local path = utils.joinPath(PLATFORM.binDir, bakedLauncherName(table.concat(argsList, " ")))
     utils.createDirectory(PLATFORM.binDir)
+    local ok, shortcut = pcall(PLATFORM.buildShortcut, argsList)
+    if ok and shortcut then
+        local shortcutPath = path:gsub("%.vbs$", ".lnk")
+        local _, linkErr = writeFileIfChanged(shortcutPath, shortcut)
+        if not linkErr then return shortcutPath, nil end
+    end
+    utils.printWarning("Could not create the Windows shortcut. Using the hidden VBScript launcher.")
     local _, err = writeFileIfChanged(path, PLATFORM.buildBakedLauncherContent(argsList))
     if err then
         return nil, err
@@ -1113,7 +1171,7 @@ local function runSetupUI(ctx)
             return nil, err
         end
         -- Windows: Stream Deck's Open action can't pass arguments, so the
-        -- "command" is just the path of a .vbs with the args baked in,
+        -- "command" is just the path of a file with the args baked in,
         -- quoted - the Open field splits an unquoted path on spaces.
         if PLATFORM.buildBakedLauncherContent then
             if not launcherStatus.ok then
@@ -1223,10 +1281,10 @@ end
 if type(arg) == "table" and type(arg[1]) == "string" and arg[1] ~= "" then
     runCli(arg)
     -- Hard-exit to skip fuscript's ~1.5s connection/host teardown so the
-    -- process dies right after the toggle. Gated on the env marker that
-    -- only the generated launchers set - it must never fire inside
-    -- Resolve's script host, where os.exit would kill the host.
-    if os.getenv("EDITORSCRIPTS_CLI") == "1" then
+    -- process dies right after the toggle. Never exit the Resolve script host.
+    local checked, external = false, false
+    if shortcutRun then checked, external = pcall(inWindowsFuscript) end
+    if os.getenv("EDITORSCRIPTS_CLI") == "1" or (checked and external) then
         os.exit(0)
     end
     return
