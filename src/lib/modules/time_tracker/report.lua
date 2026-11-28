@@ -1,0 +1,887 @@
+-- SPDX-License-Identifier: GPL-3.0-only
+-- Copyright (C) 2026 Oliwier Gesla
+
+--[[
+    report.lua - Time Tracker: reports, changes to logged time, export
+
+    Part of the Time Tracker script (src/scripts/time_tracker.lua), which
+    bundles it. Not a library module: nothing else requires it.
+
+    Reads the daily files and adds them up for a period, deletes and merges
+    logged time, and writes the export files.
+--]]
+
+local Core = require("modules.time_tracker.core")
+local utils, CONFIG = Core.utils, Core.CONFIG
+
+-- ============================================================================
+-- REPORT & EXPORT
+-- The daily files are the store. A report adds them up for a period: the
+-- Hours page shows it, and an export writes it out as one small summary file
+-- next to one file of every row. Picking the period, adding up and grouping
+-- are pure functions.
+-- ============================================================================
+
+local PERIODS = {
+    { id = "today", label = "Today" },
+    { id = "this_week", label = "This week" },
+    { id = "last_week", label = "Last week" },
+    { id = "this_month", label = "This month" },
+    { id = "last_month", label = "Last month" },
+    { id = "all", label = "All time" },
+}
+local DEFAULT_PERIOD = "this_month"
+
+-- How the Hours page groups a report. Each row has a second level
+-- underneath: a project its timelines, a day or a page its projects.
+-- details, where a grouping has them, are what that second level can show
+-- instead (the Show menu), the first being the usual one. They sit in here
+-- so that runDialog reaches them through the grouping it already has.
+local REPORT_GROUPS = {
+    { id = "project", label = "Project", rest = "More projects", details = {
+        { id = "timeline", label = "Timelines" },
+        { id = "page", label = "Pages" },
+    } },
+    { id = "day", label = "Day", rest = "Earlier days" },
+    { id = "page", label = "Page", rest = "More pages" },
+}
+local DEFAULT_GROUP = "project"
+
+-- How the rows of the Hours page are ordered. Newest and oldest go by the
+-- day a row started: for a project the first day it was worked on, for a
+-- day the day itself.
+local REPORT_SORTS = {
+    { id = "work", label = "Most worked" },
+    { id = "newest", label = "Newest first" },
+    { id = "oldest", label = "Oldest first" },
+    { id = "name", label = "Name" },
+}
+-- The sort each grouping opens with
+local DEFAULT_SORT = { project = "work", day = "newest", page = "work" }
+
+-- Position of an entry in PERIODS or REPORT_GROUPS; nil for an unknown ID
+local function indexOfId(list, id)
+    for i, entry in ipairs(list) do
+        if entry.id == id then
+            return i
+        end
+    end
+    return nil
+end
+
+-- First and last day (YYYY-MM-DD) of a period around now. Weeks run Monday
+-- to Sunday. "all" has no bounds and returns nil, nil.
+local function periodRange(id, now)
+    local d = os.date("*t", now)
+    -- os.time normalizes out-of-range days and months (day 0 is the last
+    -- day of the month before); noon keeps clear of daylight saving shifts
+    local function day(month, dayOfMonth)
+        return os.date("%Y-%m-%d", os.time({ year = d.year, month = month, day = dayOfMonth, hour = 12 }))
+    end
+    if id == "today" then
+        return day(d.month, d.day), day(d.month, d.day)
+    elseif id == "this_week" or id == "last_week" then
+        local monday = d.day - (d.wday + 5) % 7  -- wday: 1 is Sunday
+        if id == "last_week" then
+            monday = monday - 7
+        end
+        return day(d.month, monday), day(d.month, monday + 6)
+    elseif id == "this_month" then
+        return day(d.month, 1), day(d.month + 1, 0)
+    elseif id == "last_month" then
+        return day(d.month - 1, 1), day(d.month, 0)
+    end
+    return nil, nil
+end
+
+-- Daily log files of one kind ("time" or "renders") inside a range of
+-- days, oldest first. Returns { { date, path } } or nil, error.
+local function listLogFiles(outputDir, kind, fromDay, toDay)
+    local entries, err = utils.walkDirectory(outputDir, { recursive = false, extension = "csv" })
+    if not entries then
+        return nil, err
+    end
+    local files = {}
+    for _, entry in ipairs(entries) do
+        local day = entry.name:match("^(%d%d%d%d%-%d%d%-%d%d)_" .. kind .. "%.csv$")
+        if day and (not fromDay or day >= fromDay) and (not toDay or day <= toDay) then
+            files[#files + 1] = { date = day, path = entry.path }
+        end
+    end
+    table.sort(files, function(a, b) return a.date < b.date end)
+    return files, nil
+end
+
+-- Every data line of daily files, oldest file first. Each daily file opens
+-- with its own header line, which is skipped. Returns the number of lines.
+local function eachLogRow(files, onLine)
+    local count = 0
+    for _, file in ipairs(files) do
+        local isFirstLine = true
+        for line in (Core.readFile(file.path) or ""):gmatch("[^\r\n]+") do
+            local isHeader = isFirstLine and line:sub(1, 5) == "date,"
+            isFirstLine = false
+            if not isHeader then
+                count = count + 1
+                onLine(line)
+            end
+        end
+    end
+    return count
+end
+
+-- A report holds seconds per state in one cell per day, project, timeline
+-- and page: the finest grain a view or an export needs, and small enough to
+-- regroup at once.
+local function newReport()
+    return {
+        cells = {}, byKey = {}, total = {},
+        rows = 0,           -- time rows added
+        days = 0,           -- daily files read
+        openSeconds = 0,    -- part of the total that is not in a daily file yet
+    }
+end
+
+local function addSeconds(report, date, project, timeline, page, state, seconds)
+    local key = date .. "\n" .. project .. "\n" .. timeline .. "\n" .. page  -- fields never hold a line break
+    local cell = report.byKey[key]
+    if not cell then
+        cell = { date = date, project = project, timeline = timeline, page = page, seconds = {} }
+        report.byKey[key] = cell
+        report.cells[#report.cells + 1] = cell
+    end
+    cell.seconds[state] = (cell.seconds[state] or 0) + seconds
+    report.total[state] = (report.total[state] or 0) + seconds
+end
+
+-- Add one time row (parsed fields) to a report. Seconds stay whole here and
+-- are only rounded once, when a summary row is written as hours.
+local function addToReport(report, fields)
+    local date, seconds, state = fields[1], tonumber(fields[4]), fields[5]
+    if not date or not seconds or not state or state == "" then
+        return
+    end
+    addSeconds(report, date, fields[6] or "", fields[7] or "", fields[8] or "", state, seconds)
+    report.rows = report.rows + 1
+end
+
+-- Rows without a page: Resolve named none while a render ran, and now and
+-- then for a single sample, and a logger from before namedOr wrote that
+-- down as it came. Such a row belongs to the page of the row before it.
+-- Returns a function for the rows of daily time files, fed oldest first: it
+-- gives the parsed fields of a row back, an empty page (field 8) filled in
+-- with the last one named in the same session (field 9). A row with no page
+-- named before it in its session stays as it is. The files are not changed.
+local function pageCarrier()
+    local last = {}     -- session -> the page last named in it
+    return function(fields)
+        local session = fields[9] or ""
+        if fields[8] and fields[8] ~= "" then
+            last[session] = fields[8]
+        elseif last[session] and #fields >= 7 then
+            fields[8] = last[session]
+        end
+        return fields
+    end
+end
+
+-- The span a running logger still has open, from its journal: time that is
+-- not in a daily file yet. The engine splits spans at midnight, so the span
+-- lies inside one day. Returns nil when there is none.
+local function openSpan(journal)
+    if type(journal) ~= "table" or type(journal.span) ~= "table" then
+        return nil
+    end
+    local span = journal.span
+    local start, lastT = tonumber(span.start), tonumber(journal.lastT)
+    if not start or not lastT or lastT <= start or type(span.state) ~= "string" or span.state == "" then
+        return nil
+    end
+    return {
+        date = Core.dayOf(start), seconds = lastT - start, state = span.state,
+        project = span.project or "", timeline = span.timeline or "", page = span.page or "",
+    }
+end
+
+-- Add up the daily time files of a range of days (nil, nil: all of them),
+-- plus the span still open when it falls inside the range. A log folder
+-- that does not exist yet gives an empty report. Returns the report or
+-- nil, error.
+local function loadReport(outputDir, fromDay, toDay, journal)
+    local report = newReport()
+    if utils.directoryExists(outputDir) then
+        local files, err = listLogFiles(outputDir, "time", fromDay, toDay)
+        if not files then
+            return nil, err
+        end
+        report.days = #files
+        local carryPage = pageCarrier()
+        eachLogRow(files, function(line)
+            addToReport(report, carryPage(Core.parseCsvLine(line)))
+        end)
+    end
+    local open = openSpan(journal)
+    if open and (not fromDay or open.date >= fromDay) and (not toDay or open.date <= toDay) then
+        addSeconds(report, open.date, open.project, open.timeline, open.page, open.state, open.seconds)
+        report.openSeconds = open.seconds
+    end
+    return report, nil
+end
+
+-- The day each project was started: the first day it has working time in
+-- any daily file, or its first day with any time when it never has. One
+-- pass over the whole log folder, whatever period is on screen. Returns
+-- { [project] = "YYYY-MM-DD" }, empty when there are no logs.
+local function projectStartDays(outputDir)
+    local worked, seen = {}, {}
+    if not utils.directoryExists(outputDir) then
+        return worked
+    end
+    -- Files come oldest first, so the first date met is the earliest
+    eachLogRow(listLogFiles(outputDir, "time", nil, nil) or {}, function(line)
+        local fields = Core.parseCsvLine(line)
+        local date, state, project = fields[1], fields[5], fields[6] or ""
+        if date and date ~= "" then
+            seen[project] = seen[project] or date
+            if not worked[project] and (state == "active" or state == "render") then
+                worked[project] = date
+            end
+        end
+    end)
+    for project, date in pairs(seen) do
+        worked[project] = worked[project] or date
+    end
+    return worked
+end
+
+-- Working time: active plus render. Idle and away are never counted.
+local function workSeconds(seconds)
+    return (seconds.active or 0) + (seconds.render or 0)
+end
+
+-- A report without the projects that have less than minSeconds of working
+-- time in it. Returns the report to show and what was left out:
+-- { projects = count, seconds = { state = seconds } }. The report given is
+-- returned as it is when nothing is hidden, and is never changed.
+local function hideSmallProjects(report, minSeconds)
+    local hidden = { projects = 0, seconds = {} }
+    if (minSeconds or 0) <= 0 then
+        return report, hidden
+    end
+
+    local work = {}
+    for _, cell in ipairs(report.cells) do
+        work[cell.project] = (work[cell.project] or 0) + workSeconds(cell.seconds)
+    end
+    local small = {}
+    for project, seconds in pairs(work) do
+        if seconds < minSeconds then
+            small[project] = true
+            hidden.projects = hidden.projects + 1
+        end
+    end
+    if hidden.projects == 0 then
+        return report, hidden
+    end
+
+    local shown = newReport()
+    shown.rows, shown.days, shown.openSeconds = report.rows, report.days, report.openSeconds
+    for _, cell in ipairs(report.cells) do
+        for state, seconds in pairs(cell.seconds) do
+            if small[cell.project] then
+                hidden.seconds[state] = (hidden.seconds[state] or 0) + seconds
+            else
+                addSeconds(shown, cell.date, cell.project, cell.timeline, cell.page, state, seconds)
+            end
+        end
+    end
+    return shown, hidden
+end
+
+-- "2026-11-23" as "Mon 23 Nov 2026"
+local function dayLabel(date)
+    local year, month, day = date:match("^(%d+)-(%d+)-(%d+)$")
+    if not year then
+        return date
+    end
+    return os.date("%a %d %b %Y", os.time({
+        year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 12,
+    }))
+end
+
+-- "2026-11-03" as "03 Nov 2026"
+local function shortDayLabel(date)
+    local year, month, day = date:match("^(%d+)-(%d+)-(%d+)$")
+    if not year then
+        return date
+    end
+    return os.date("%d %b %Y", os.time({
+        year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 12,
+    }))
+end
+
+local EMPTY_NAMES = { project = "(no project)", timeline = "(no timeline)", page = "(no page)" }
+
+-- A page as Resolve writes it on its own buttons: "edit" as "Edit". The
+-- logs keep what the API reports, which is all lower case.
+local function pageLabel(page)
+    if not page or page == "" then
+        return EMPTY_NAMES.page
+    end
+    return page:sub(1, 1):upper() .. page:sub(2)
+end
+
+-- A part of a whole as text, for a line of the Hours table: "62%", "<1%".
+-- Empty when there is no whole to be a part of.
+local function shareText(part, whole)
+    if (whole or 0) <= 0 then
+        return ""
+    end
+    local percent = math.floor((part or 0) / whole * 100 + 0.5)
+    if percent < 1 then
+        return (part or 0) > 0 and "<1%" or "0%"
+    end
+    return percent .. "%"
+end
+
+-- A report regrouped for the Hours page. groupBy is a REPORT_GROUPS ID,
+-- sortId a REPORT_SORTS ID (left out: the grouping's own, DEFAULT_SORT).
+-- startDays, from projectStartDays, gives the projects their real start;
+-- without it a row starts on its first day in the report. detail is one of
+-- the grouping's details (left out: the usual one): "page" puts a project's
+-- pages underneath it in place of its timelines, each with its share of the
+-- project's working time in its label ("Edit  62%").
+-- Returns { rows = { { key, label, seconds, first, last, started,
+-- children = { { key, label, seconds, kind } } } }, total = seconds }. kind
+-- says what a line underneath stands for: "timeline", "page" or "project".
+-- The level underneath always comes most worked first.
+local function reportView(report, groupBy, sortId, startDays, detail)
+    local childKind = "project"
+    if groupBy == "project" then
+        childKind = detail == "page" and "page" or "timeline"
+    end
+    local function keysOf(cell)
+        if groupBy == "day" then
+            return cell.date, cell.project
+        elseif groupBy == "page" then
+            return cell.page, cell.project
+        end
+        return cell.project, childKind == "page" and cell.page or cell.timeline
+    end
+
+    local rows, byKey = {}, {}
+    for _, cell in ipairs(report.cells) do
+        local key, childKey = keysOf(cell)
+        local row = byKey[key]
+        if not row then
+            row = { key = key, seconds = {}, children = {}, childByKey = {} }
+            byKey[key] = row
+            rows[#rows + 1] = row
+        end
+        local child = row.childByKey[childKey]
+        if not child then
+            child = { key = childKey, seconds = {} }
+            row.childByKey[childKey] = child
+            row.children[#row.children + 1] = child
+        end
+        for state, seconds in pairs(cell.seconds) do
+            row.seconds[state] = (row.seconds[state] or 0) + seconds
+            child.seconds[state] = (child.seconds[state] or 0) + seconds
+        end
+        if not row.first or cell.date < row.first then
+            row.first = cell.date
+        end
+        if not row.last or cell.date > row.last then
+            row.last = cell.date
+        end
+    end
+
+    local function mostWorkedFirst(a, b)
+        local workA, workB = workSeconds(a.seconds), workSeconds(b.seconds)
+        if workA ~= workB then
+            return workA > workB
+        end
+        return a.key < b.key
+    end
+    for _, row in ipairs(rows) do
+        row.childByKey = nil
+        table.sort(row.children, mostWorkedFirst)
+        if groupBy == "day" then
+            row.label = dayLabel(row.key)
+        elseif groupBy == "page" then
+            row.label = pageLabel(row.key)
+        else
+            row.label = row.key ~= "" and row.key or EMPTY_NAMES[groupBy]
+        end
+        local rowWork = workSeconds(row.seconds)
+        for _, child in ipairs(row.children) do
+            child.kind = childKind
+            if childKind == "page" then
+                local share = shareText(workSeconds(child.seconds), rowWork)
+                child.label = pageLabel(child.key) .. (share ~= "" and ("  " .. share) or "")
+            else
+                child.label = child.key ~= "" and child.key or EMPTY_NAMES[childKind]
+            end
+        end
+        row.started = groupBy == "project" and startDays and startDays[row.key] or row.first
+        -- Days sort by date, not by the name of their weekday
+        row.sortName = groupBy == "day" and row.key or row.label:lower()
+    end
+
+    -- Equal rows fall back to most worked first, then to their key
+    sortId = sortId or DEFAULT_SORT[groupBy] or "work"
+    if sortId == "newest" or sortId == "oldest" then
+        table.sort(rows, function(a, b)
+            if a.started ~= b.started then
+                if sortId == "newest" then
+                    return a.started > b.started
+                end
+                return a.started < b.started
+            end
+            return mostWorkedFirst(a, b)
+        end)
+    elseif sortId == "name" then
+        table.sort(rows, function(a, b)
+            if a.sortName ~= b.sortName then
+                return a.sortName < b.sortName
+            end
+            return mostWorkedFirst(a, b)
+        end)
+    else
+        table.sort(rows, mostWorkedFirst)
+    end
+    return { rows = rows, total = report.total }
+end
+
+-- The first maxRows rows of a view, with every row after them folded into
+-- one closing row ("Earlier days (163)"), so the length of the history never
+-- decides how long the table takes to fill. Returns the rows to show.
+local function foldRows(rows, maxRows, restLabel)
+    if #rows <= maxRows then
+        return rows
+    end
+    local kept = {}
+    local rest = { label = string.format("%s (%d)", restLabel, #rows - maxRows), seconds = {}, children = {} }
+    for index, row in ipairs(rows) do
+        if index <= maxRows then
+            kept[index] = row
+        else
+            for state, seconds in pairs(row.seconds) do
+                rest.seconds[state] = (rest.seconds[state] or 0) + seconds
+            end
+        end
+    end
+    kept[#kept + 1] = rest
+    return kept
+end
+
+-- Copy the rows of daily files into one file under a single header. onRow,
+-- when given, sees every row as parsed fields. Returns the row count or
+-- nil, error.
+local function mergeLogFiles(files, header, outPath, onRow)
+    local count
+    local ok, err = Core.writeFileAtomic(outPath, function(out)
+        -- A failed write has to stop the merge, and eachLogRow has no early
+        -- exit: raise, and writeFileAtomic catches it, discards the temp
+        -- file and leaves an earlier export in place. Level 0 keeps the
+        -- source position out of the message.
+        local function put(line)
+            local wrote, writeErr = out:write(line, "\n")
+            if not wrote then
+                error(writeErr, 0)
+            end
+        end
+        put(header)
+        count = eachLogRow(files, function(line)
+            put(line)
+            if onRow then
+                onRow(Core.parseCsvLine(line))
+            end
+        end)
+        return true
+    end)
+    if not ok then
+        return nil, "Could not write " .. outPath .. ": " .. tostring(err)
+    end
+    return count, nil
+end
+
+-- Where deleted rows are kept, inside the log folder. Daily files are only
+-- ever looked for in the log folder itself, so nothing reads it.
+local function deletedDir(outputDir)
+    return utils.joinPath(outputDir, CONFIG.DELETED_FOLDER)
+end
+
+-- True when a line of a daily file (kind "time" or "renders") is a row of
+-- one of the targets:
+-- { projects = { [project] = true }, timelines = { [project] = { [timeline] = true } } }.
+-- Both kinds carry the project in field 6 and the timeline in field 7. A
+-- time line is a row exactly when addToReport counts it, so what the Hours
+-- page shows is what can be deleted; anything less (a line torn by a crash)
+-- is never a target and stays where it is.
+local function isDeleteTarget(targets, fields, kind)
+    if kind == "time" then
+        if not fields[1] or not tonumber(fields[4]) or not fields[5] or fields[5] == "" then
+            return false
+        end
+    elseif #fields < 7 then
+        return false
+    end
+    local project, timeline = fields[6] or "", fields[7] or ""
+    if targets.projects[project] then
+        return true
+    end
+    local timelines = targets.timelines[project]
+    return timelines ~= nil and timelines[timeline] == true
+end
+
+-- Where the rows as they were before a merge are kept, inside the log folder
+local function mergedDir(outputDir)
+    return utils.joinPath(outputDir, CONFIG.MERGED_FOLDER)
+end
+
+-- Change the rows of some projects, or of single timelines inside a project
+-- (targets, see isDeleteTarget), in the daily files of a range of days (nil,
+-- nil: all of them): time rows and render rows alike. change says what
+-- happens to a row:
+--   { folder = <name> }                    it leaves the daily file
+--   { folder = <name>, project = <new> }   it takes another project name
+-- folder names a folder inside the log folder. Every row is appended to the
+-- file of the same name in there first, as the text it was, and only then
+-- does the daily file change, so a failure in between leaves a row in both
+-- places and never in neither. Rows that are not targets keep their exact
+-- text and their place. A daily file left without rows is removed: a file
+-- with only its header would still count as a logged day.
+-- Nothing else may write to the daily files meanwhile; the window pauses the
+-- logger around this call.
+-- Returns { rows, renderRows, seconds = { state = seconds }, files, dir },
+-- and an error as second value when it had to stop early: the counts then
+-- say how far it got.
+local function rewriteLoggedTime(outputDir, fromDay, toDay, targets, change)
+    local result = { rows = 0, renderRows = 0, seconds = {}, files = 0,
+        dir = utils.joinPath(outputDir, change.folder) }
+    for _, kind in ipairs({ "time", "renders" }) do
+        local files, listErr = listLogFiles(outputDir, kind, fromDay, toDay)
+        if not files then
+            return result, listErr
+        end
+        for _, file in ipairs(files) do
+            local header = kind == "time" and Core.TIME_HEADER or Core.RENDER_HEADER
+            local lines, taken, takenSeconds = {}, {}, {}
+            local isFirstLine = true
+            for line in (Core.readFile(file.path) or ""):gmatch("[^\r\n]+") do
+                if isFirstLine and line:sub(1, 5) == "date," then
+                    header = line   -- the file's own header goes back as it was
+                else
+                    local fields = Core.parseCsvLine(line)
+                    if isDeleteTarget(targets, fields, kind) then
+                        taken[#taken + 1] = line
+                        takenSeconds[#takenSeconds + 1] = { state = fields[5], seconds = tonumber(fields[4]) or 0 }
+                        if change.project then
+                            fields[6] = change.project
+                            lines[#lines + 1] = Core.csvLine(fields)
+                        end
+                    else
+                        lines[#lines + 1] = line
+                    end
+                end
+                isFirstLine = false
+            end
+
+            if #taken > 0 then
+                utils.createDirectory(result.dir)
+                local keptPath = utils.joinPath(result.dir, file.date .. "_" .. kind .. ".csv")
+                local copied, copyErr = Core.appendCsv(keptPath, header, table.concat(taken, "\n"))
+                if not copied then
+                    return result, copyErr
+                end
+                local rewritten, rewriteErr
+                if #lines == 0 then
+                    rewritten, rewriteErr = os.remove(file.path)
+                else
+                    rewritten, rewriteErr = Core.writeFileAtomic(file.path,
+                        header .. "\n" .. table.concat(lines, "\n") .. "\n")
+                end
+                if not rewritten then
+                    -- Said once: some of these errors name the file themselves
+                    local why = tostring(rewriteErr)
+                    return result, why:find(file.path, 1, true) and why
+                        or ("Could not rewrite " .. file.path .. ": " .. why)
+                end
+
+                result.files = result.files + 1
+                if kind == "time" then
+                    result.rows = result.rows + #taken
+                    for _, row in ipairs(takenSeconds) do
+                        result.seconds[row.state] = (result.seconds[row.state] or 0) + row.seconds
+                    end
+                else
+                    result.renderRows = result.renderRows + #taken
+                end
+            end
+        end
+    end
+    return result, nil
+end
+
+-- Take rows out of the daily files of a range of days. They are kept in the
+-- Deleted folder.
+local function deleteLoggedTime(outputDir, fromDay, toDay, targets)
+    return rewriteLoggedTime(outputDir, fromDay, toDay, targets, { folder = CONFIG.DELETED_FOLDER })
+end
+
+-- Put every row of some projects under one project name, in all daily
+-- files. Rows that already carry the name are left alone; the others are
+-- kept, as they were, in the Merged folder.
+local function mergeLoggedTime(outputDir, projects, name)
+    local targets = { projects = {}, timelines = {} }
+    for _, project in ipairs(projects) do
+        if project ~= name then
+            targets.projects[project] = true
+        end
+    end
+    return rewriteLoggedTime(outputDir, nil, nil, targets, { folder = CONFIG.MERGED_FOLDER, project = name })
+end
+
+-- Of some project names, the one that was logged last: the project the
+-- logger is in right now (journal, from a running logger) when it is one of
+-- them, else the one with the last row in the daily files. One pass over the
+-- whole log folder. Falls back to the first name given.
+local function latestProject(outputDir, projects, journal)
+    local wanted = {}
+    for _, project in ipairs(projects) do
+        wanted[project] = true
+    end
+    local open = openSpan(journal)
+    if open and wanted[open.project] then
+        return open.project
+    end
+    local latest = nil
+    if utils.directoryExists(outputDir) then
+        -- Files come oldest first and rows in the order they were written
+        eachLogRow(listLogFiles(outputDir, "time", nil, nil) or {}, function(line)
+            local fields = Core.parseCsvLine(line)
+            local project = fields[6] or ""
+            if fields[1] and fields[1] ~= "" and wanted[project] then
+                latest = project
+            end
+        end)
+    end
+    return latest or projects[1]
+end
+
+-- Every state of a seconds table added up: all the time that was logged
+local function loggedSeconds(seconds)
+    local total = 0
+    for _, value in pairs(seconds) do
+        total = total + value
+    end
+    return total
+end
+
+local function hoursText(seconds)
+    return string.format("%.3f", (seconds or 0) / 3600)
+end
+
+-- A report as the summary CSV: one row per day, project, timeline and page.
+-- The page is written as the Hours page shows it ("Edit"); none stays empty.
+local function summaryCsv(report)
+    table.sort(report.cells, function(a, b)
+        if a.date ~= b.date then return a.date < b.date end
+        if a.project ~= b.project then return a.project < b.project end
+        if a.timeline ~= b.timeline then return a.timeline < b.timeline end
+        return a.page < b.page
+    end)
+    local lines = { Core.SUMMARY_HEADER }
+    for _, cell in ipairs(report.cells) do
+        local s = cell.seconds
+        lines[#lines + 1] = Core.csvLine({
+            cell.date, cell.project, cell.timeline, cell.page ~= "" and pageLabel(cell.page) or "",
+            hoursText(s.active), hoursText(s.render), hoursText(s.idle), hoursText(s.away),
+        })
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+-- The daily files an export of one period reads. Returns { fromDay, toDay,
+-- time = files, renders = files }, or nil, error when there is nothing to
+-- export. The window asks this before it asks for a folder.
+local function exportSources(outputDir, periodId, now)
+    if not utils.directoryExists(outputDir) then
+        return nil, "No time has been logged yet."
+    end
+    local fromDay, toDay = periodRange(periodId, now)
+    local timeFiles, err = listLogFiles(outputDir, "time", fromDay, toDay)
+    if not timeFiles then
+        return nil, err
+    end
+    if #timeFiles == 0 then
+        return nil, "No time was logged in that period."
+    end
+    return {
+        fromDay = fromDay, toDay = toDay, time = timeFiles,
+        renders = listLogFiles(outputDir, "renders", fromDay, toDay) or {},
+    }, nil
+end
+
+-- What an export of one period would hold, for the Export page: { from,
+-- to, days, projects, total = { state = seconds }, renders = <daily render
+-- files> }, or nil, error when there is nothing to export. Read from the
+-- daily files only, as the export is, so it matches the exported files.
+local function exportPreview(outputDir, periodId, now)
+    local sources, err = exportSources(outputDir, periodId, now)
+    if not sources then
+        return nil, err
+    end
+    local report = newReport()
+    eachLogRow(sources.time, function(line)
+        addToReport(report, Core.parseCsvLine(line))
+    end)
+    local projects, count = {}, 0
+    for _, cell in ipairs(report.cells) do
+        if not projects[cell.project] then
+            projects[cell.project] = true
+            count = count + 1
+        end
+    end
+    return {
+        from = sources.fromDay or sources.time[1].date,
+        to = sources.toDay or sources.time[#sources.time].date,
+        days = #sources.time,
+        projects = count,
+        total = report.total,
+        renders = #sources.renders,
+    }, nil
+end
+
+-- Where the "export" argument writes when it is given no folder
+local function defaultExportDir(outputDir)
+    return utils.joinPath(outputDir, CONFIG.EXPORT_FOLDER)
+end
+
+-- Write the export files for one period into exportDir; a later export of
+-- the same period into the same folder replaces them. Only rows already in
+-- the daily files are exported, so the summary always adds up to the rows
+-- file. Returns { dir, from, to, days, files, summary, timeRows,
+-- renderRows } or nil, error.
+local function runExport(outputDir, exportDir, periodId, now)
+    local sources, err = exportSources(outputDir, periodId, now)
+    if not sources then
+        return nil, err
+    end
+    local fromDay, toDay = sources.fromDay, sources.toDay
+    local timeFiles, renderFiles = sources.time, sources.renders
+
+    utils.createDirectory(exportDir)
+    if not utils.directoryExists(exportDir) then
+        return nil, "Could not create " .. exportDir
+    end
+
+    local suffix = fromDay and (fromDay == toDay and fromDay or (fromDay .. "_to_" .. toDay)) or "all"
+    local names = {
+        summary = "time_summary_" .. suffix .. ".csv",
+        timeRows = "time_rows_" .. suffix .. ".csv",
+        renderRows = "render_rows_" .. suffix .. ".csv",
+    }
+    local result = {
+        dir = exportDir,
+        from = fromDay or timeFiles[1].date,
+        to = toDay or timeFiles[#timeFiles].date,
+        days = #timeFiles,
+        files = { names.summary, names.timeRows },
+        summary = newReport(),
+        renderRows = 0,
+    }
+
+    -- The rows file holds the rows as they were logged; the summary counts
+    -- a row without a page on the page before it, as the Hours page does
+    local carryPage = pageCarrier()
+    local rows, writeErr = mergeLogFiles(timeFiles, Core.TIME_HEADER, utils.joinPath(exportDir, names.timeRows),
+        function(fields) addToReport(result.summary, carryPage(fields)) end)
+    if not rows then
+        return nil, writeErr
+    end
+    result.timeRows = rows
+
+    local ok
+    ok, writeErr = Core.writeFileAtomic(utils.joinPath(exportDir, names.summary), summaryCsv(result.summary))
+    if not ok then
+        return nil, writeErr
+    end
+
+    if #renderFiles > 0 then
+        rows, writeErr = mergeLogFiles(renderFiles, Core.RENDER_HEADER, utils.joinPath(exportDir, names.renderRows))
+        if not rows then
+            return nil, writeErr
+        end
+        result.renderRows = rows
+        result.files[#result.files + 1] = names.renderRows
+    end
+    return result, nil
+end
+
+-- Hours per project for the console, the most worked-on project first
+local function printExportResult(period, result)
+    local function duration(seconds)
+        return (seconds or 0) > 0 and Core.formatDuration(seconds) or "-"
+    end
+    local view = reportView(result.summary, "project")
+
+    print(string.format("%s: %s to %s, %d day(s) with logged time",
+        period.label, result.from, result.to, result.days))
+    local rowFormat = "  %-36s %10s active %10s render"
+    for _, row in ipairs(view.rows) do
+        print(string.format(rowFormat, Core.shortenMiddle(row.label, 36),
+            duration(row.seconds.active), duration(row.seconds.render)))
+    end
+    print(string.format(rowFormat, "Total", duration(view.total.active), duration(view.total.render)))
+    utils.printSuccess(#result.files .. " files written to " .. result.dir)
+    for _, name in ipairs(result.files) do
+        print("  " .. name)
+    end
+end
+
+-- ============================================================================
+-- EXPORTS
+-- ============================================================================
+
+return {
+    PERIODS = PERIODS,
+    DEFAULT_PERIOD = DEFAULT_PERIOD,
+    REPORT_GROUPS = REPORT_GROUPS,
+    DEFAULT_GROUP = DEFAULT_GROUP,
+    REPORT_SORTS = REPORT_SORTS,
+    DEFAULT_SORT = DEFAULT_SORT,
+    indexOfId = indexOfId,
+    periodRange = periodRange,
+    newReport = newReport,
+    openSpan = openSpan,
+    loadReport = loadReport,
+    projectStartDays = projectStartDays,
+    workSeconds = workSeconds,
+    hideSmallProjects = hideSmallProjects,
+    dayLabel = dayLabel,
+    shortDayLabel = shortDayLabel,
+    reportView = reportView,
+    foldRows = foldRows,
+    deleteLoggedTime = deleteLoggedTime,
+    mergeLoggedTime = mergeLoggedTime,
+    latestProject = latestProject,
+    loggedSeconds = loggedSeconds,
+    exportSources = exportSources,
+    exportPreview = exportPreview,
+    defaultExportDir = defaultExportDir,
+    runExport = runExport,
+    printExportResult = printExportResult,
+
+    -- For the self-test only
+    addSeconds = addSeconds,
+    addToReport = addToReport,
+    pageCarrier = pageCarrier,
+    pageLabel = pageLabel,
+    shareText = shareText,
+    deletedDir = deletedDir,
+    isDeleteTarget = isDeleteTarget,
+    mergedDir = mergedDir,
+    summaryCsv = summaryCsv,
+}

@@ -1,0 +1,1612 @@
+-- SPDX-License-Identifier: GPL-3.0-only
+-- Copyright (C) 2026 Oliwier Gesla
+
+--[[
+    selftest.lua - Time Tracker: the checks
+
+    Run with the "selftest" argument of the Time Tracker script
+    (src/scripts/time_tracker.lua). Needs no Resolve.
+
+    This file is NOT part of the built script. A copy run from the source
+    finds it beside the other modules; a built script finds it when the
+    repository's src/lib folder is on the Lua path:
+
+        LUA_PATH="<repo>/src/lib/?.lua;;" fuscript <built script> selftest
+
+    It requires nothing. The entry script hands over the modules it loaded
+    (see adopt), so the checks run against that code: the source's when
+    started from the source, the built script's when started from a build.
+    A require here would load the source files next to this one instead,
+    and a check of a built script would pass without having looked at it.
+--]]
+
+local SelfTest = {}
+
+local utils, Core, Report, Logger, Dialog, CONFIG, WIN
+
+-- parts: { utils, Core, Report, Logger, Dialog }, as the entry script loaded them
+local function adopt(parts)
+    utils, Core, Report, Logger, Dialog = parts.utils, parts.Core, parts.Report, parts.Logger, parts.Dialog
+    CONFIG, WIN = Core.CONFIG, Core.WIN
+end
+
+-- ============================================================================
+-- SELF TEST (span engine, CSV helpers and reports; needs no Resolve)
+-- ============================================================================
+
+-- (Added to WIN from run: WIN is only known once the modules are handed over.)
+local function addHoldHelpers()
+    -- Self-test: start the "holdlock" mode of this script as a process of its
+    -- own for a data folder. It owns that folder's mutex, as a logger does,
+    -- and keeps keepFile open when one is given. True once it is in place.
+    function WIN.testHold(dataDir, keepFile)
+        local own = Core.buildPaths()
+        local fuscriptPath = WIN.fuscript()
+        if not own or not fuscriptPath then
+            return false
+        end
+        os.remove(dataDir .. "/time_tracker_release")
+        WIN.setEnv("TIME_TRACKER_DATA_DIR", dataDir)
+        local started = WIN.start('"' .. fuscriptPath .. '" "' .. (own.scriptPath:gsub("/", "\\")) .. '" holdlock'
+            .. (keepFile and (' "' .. keepFile .. '"') or ""))
+        WIN.setEnv("TIME_TRACKER_DATA_DIR", nil)
+        if not started then
+            return false
+        end
+        for _ = 1, 100 do
+            if utils.fileExists(dataDir .. "/time_tracker_holding") then
+                return true
+            end
+            utils.sleep(0.1)
+        end
+        return false
+    end
+
+    -- Self-test: end that process and wait until it has let go
+    function WIN.testRelease(dataDir)
+        local release = io.open(dataDir .. "/time_tracker_release", "wb")
+        if release then
+            release:close()
+        end
+        for _ = 1, 100 do
+            if not utils.fileExists(dataDir .. "/time_tracker_holding")
+                and not WIN.taken({ dataDir = dataDir }) then
+                break
+            end
+            utils.sleep(0.1)
+        end
+        os.remove(dataDir .. "/time_tracker_release")
+    end
+end
+
+-- The checks for pausing the logger in place, for the Hours table's column
+-- widths and for the window's alert
+local function checkPauseAndColumns(check)
+    local scratch = os.tmpname()
+    os.remove(scratch)
+    utils.createDirectory(scratch)
+    local logs = utils.joinPath(scratch, "logs")
+    local paths = {
+        dataDir = scratch, scriptPath = utils.joinPath(scratch, "no_such_script.lua"),
+        settings = utils.joinPath(scratch, "user_preferences.json"),
+        journal = utils.joinPath(scratch, "time_tracker_state.json"),
+        heartbeat = utils.joinPath(scratch, "time_tracker_heartbeat"),
+        stop = utils.joinPath(scratch, "time_tracker_stop"),
+        log = utils.joinPath(scratch, "time_tracker.log"),
+    }
+    -- Rows written by a mistake in here would land in the scratch folder,
+    -- never in the real logs
+    Core.writeFileAtomic(paths.settings, utils.encodeJSON({ [Core.SETTINGS_KEY] = { outputDir = logs } }))
+
+    -- The logger's side of a pause
+    Core.writeFileAtomic(paths.stop, (os.time() - CONFIG.PAUSE_EXPIRES_S - 5) .. " pause\n")
+    local satOut = Logger.sitOutPause(paths, "S1")
+    local beat = Logger.readHeartbeat(paths)
+    check("a paused logger says so in its heartbeat, stays alive and goes on once the pause is over",
+        satOut == nil and beat ~= nil and beat.marker == "paused" and beat.extra == "S1"
+        and Logger.loggerState(paths) == "paused" and not utils.fileExists(paths.stop), satOut)
+    Core.writeFileAtomic(paths.stop, "100\n")
+    check("a pause that becomes a stop ends as a stop", Logger.sitOutPause(paths, "S1") == "stop")
+    os.remove(paths.stop)
+
+    -- The window's side
+    os.remove(paths.heartbeat)
+    check("no logger running: the pause is asked for and nothing is waited for",
+        Logger.pauseLogger(paths) == "gone" and Logger.stopRequest(paths) == "pause")
+    if WIN then
+        -- "gone" left the mutex with this process. From here a logger has to
+        -- be alive for the checks below, and on Windows that is a process
+        -- that owns the mutex, whatever the heartbeat file says.
+        WIN.letGo(paths)
+        check("Windows: a process stands in for the logger", WIN.testHold(scratch))
+    end
+    Logger.writeHeartbeat(paths, "paused", "S1")
+    check("a logger that stepped aside counts as paused", Logger.pauseLogger(paths) == "paused")
+    Logger.writeHeartbeat(paths, "run", "S1")
+    check("ending the pause takes the stop file away and finds the logger back",
+        Logger.resumeLogger(paths) == true and not utils.fileExists(paths.stop))
+
+    -- A change made while the logger waits. Its journal is its own: read
+    -- back, the render job in it would be written out as interrupted.
+    local now = os.time()
+    local journalText = utils.encodeJSON({ version = 1, session = "S1", resolvePid = "1", lastT = now, pending = {},
+        render = { start = now - 60, project = "Keep", jobs = { { start = now - 60, finish = now - 60,
+            status = "Interrupted", project = "Keep", timeline = "T1", jobName = "Job 1", outputPath = "/tmp/x.mov",
+            preset = "", format = "", codec = "", resolution = "", frameRate = "" } } } })
+    Core.writeFileAtomic(paths.journal, journalText)
+    Logger.writeHeartbeat(paths, "paused", "S1")
+    local seenPause = nil
+    local result, changeErr, startErr, timing = Dialog.withLoggerPaused(paths, true, function(value)
+        seenPause = Logger.stopRequest(paths)
+        Logger.writeHeartbeat(paths, "run", "S1")  -- stands for the logger going on once the pause ends
+        return { rows = value, renderRows = 0, seconds = {}, files = 1 }, nil
+    end, 7)
+    check("a change runs while the logger waits, and the logger is left running",
+        seenPause == "pause" and result.rows == 7 and changeErr == nil and startErr == nil
+        and timing.held == "paused" and not utils.fileExists(paths.stop), startErr)
+    check("the waiting logger's journal is left alone",
+        Core.readFile(paths.journal) == journalText and not utils.directoryExists(logs))
+    if WIN then
+        WIN.testRelease(scratch)
+        os.remove(paths.journal)    -- the stand-in's: with no logger left, an edit would replay it
+    end
+    os.remove(paths.heartbeat)
+    local _, _, _, quiet = Dialog.withLoggerPaused(paths, false, function()
+        return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
+    end)
+    check("without a logger nothing is asked of one", quiet.held == nil and not utils.fileExists(paths.stop))
+    local failed, failedErr = Dialog.withLoggerPaused(paths, false, function() error("boom", 0) end)
+    check("a change that raises is reported and not passed on", failed.rows == 0 and failedErr == "boom", failedErr)
+    check("the log line says where the time went",
+        Dialog.timingLine({ held = "paused", pause = 0.124, change = 0.02, back = 0.05 })
+            == "took 0.19 s: logger paused in place 0.12 s, files 0.02 s, logger back 0.05 s"
+        and Dialog.timingLine({ held = "gone", pause = 1.2, change = 0.02, back = 1.68 })
+            == "took 2.90 s: logger out of the way 1.20 s, files 0.02 s, a new logger started 1.68 s"
+        and Dialog.timingLine({ pause = 0, change = 0.021, back = 0 }) == "took 0.02 s: no logger to pause, files 0.02 s",
+        Dialog.timingLine({ held = "paused", pause = 0.124, change = 0.02, back = 0.05 }))
+
+    -- The Hours table's columns, against a stand-in for the table
+    local function fakeTree(width)
+        local tree = { ColumnWidth = {}, width = width }
+        function tree:Size()
+            return { self.width, 300 }
+        end
+        return tree
+    end
+    local edge, hours, startedWidth = CONFIG.REPORT_EDGE_WIDTH, CONFIG.REPORT_VALUE_WIDTH, CONFIG.REPORT_STARTED_WIDTH
+    local tree = fakeTree(700)
+    local w = tree.ColumnWidth
+    local columns = Dialog.reportLayout(tree, nil, paths)
+    columns.capture()   -- nothing is set yet: nothing to read, nothing to resize
+    columns.resized()
+    columns.apply(false)
+    check("columns open at their normal widths, the names taking what the others leave",
+        w[0] == 700 - edge - 5 * hours and w[1] == hours and w[4] == hours and w[5] == nil, w[0])
+    columns.capture()
+    columns.apply(true)
+    check("the Started column takes its width from the names",
+        w[0] == 700 - edge - 5 * hours - startedWidth and w[1] == startedWidth and w[2] == hours and w[5] == hours,
+        w[0])
+
+    w[0], w[2] = 300, 100   -- the name column and Work, dragged wider
+    columns.capture()
+    columns.apply(true)
+    check("columns dragged by hand keep their widths when the table is filled again",
+        w[0] == 300 and w[1] == startedWidth and w[2] == 100 and w[3] == hours, w[0])
+    columns.capture()
+    columns.apply(false)
+    check("when the Started column goes the names take its room back, and Work stays as dragged",
+        w[0] == 300 + startedWidth and w[1] == 100 and w[2] == hours, w[0])
+
+    tree.width = 820
+    columns.resized()
+    check("a wider window gives its room to the names", w[0] == 300 + startedWidth + 120 and w[1] == 100, w[0])
+    w[0], tree.width = 400, 800     -- the names dragged narrower, then the window
+    columns.resized()
+    check("a name column dragged before a resize goes on from where it was dragged to", w[0] == 380, w[0])
+
+    columns.capture()
+    local kept = columns.saved()
+    check("the widths to remember: what was dragged, and 0 for a column left at its normal width",
+        kept.work == 100 and kept.afterName == 420 and kept.active == 0 and kept.render == 0
+        and kept.idle == 0 and kept.started == 0, kept.afterName)
+    local reopened = fakeTree(800)
+    Dialog.reportLayout(reopened, Core.normalizeSettings({ columnWidths = kept }).columnWidths, paths).apply(false)
+    check("the next window opens with the columns as they were left",
+        reopened.ColumnWidth[0] == 380 and reopened.ColumnWidth[1] == 100 and reopened.ColumnWidth[2] == hours,
+        reopened.ColumnWidth[0])
+    local narrow = fakeTree(400)
+    Dialog.reportLayout(narrow, { afterName = 2000 }, paths).apply(true)
+    check("the name column never gets less than its minimum",
+        narrow.ColumnWidth[0] == CONFIG.REPORT_NAME_MIN_WIDTH, narrow.ColumnWidth[0])
+
+    -- A table that takes widths but does not give them back
+    local written = {}
+    local mute = { ColumnWidth = setmetatable({}, {
+        __index = function() return "?" end,
+        __newindex = function(_, column, width) written[column] = width end,
+    }) }
+    function mute:Size()
+        return { 700, 300 }
+    end
+    os.remove(paths.log)
+    local muted = Dialog.reportLayout(mute, nil, paths)
+    muted.apply(false)
+    muted.capture()
+    muted.resized()
+    muted.apply(false)
+    local muteLog = Core.readFile(paths.log) or ""
+    local _, notes = muteLog:gsub("does not give its column widths", "")
+    check("a table that does not give its widths back keeps the normal ones, and the log says so once",
+        written[0] == 700 - edge - 5 * hours and written[1] == hours and muted.saved().afterName == 0
+        and muted.saved().work == 0 and notes == 1, muteLog)
+
+    -- The empty rows under the list, against a stand-in that keeps its rows
+    local function rowTree(height, refusesHiding)
+        local fake = { ColumnWidth = {}, height = height, rows = {} }
+        function fake:Size()
+            return { 700, self.height }
+        end
+        function fake:NewItem()
+            if refusesHiding then
+                return setmetatable({}, { __newindex = function() error("no such property", 0) end })
+            end
+            return {}
+        end
+        function fake:AddTopLevelItem(item)
+            self.rows[#self.rows + 1] = item
+        end
+        function fake:shown()
+            local count = 0
+            for _, item in ipairs(self.rows) do
+                if not item.Hidden then
+                    count = count + 1
+                end
+            end
+            return count
+        end
+        return fake
+    end
+    local rowHeight = CONFIG.REPORT_ROW_HEIGHT
+    local room = math.floor((300 - CONFIG.REPORT_FRAME_HEIGHT - CONFIG.REPORT_HEADER_HEIGHT) / rowHeight)
+    local short = rowTree(300)
+    local shortLayout = Dialog.reportLayout(short, nil, paths)
+    shortLayout.lines(4)    -- before the columns are set the table's size is not known: nothing yet
+    local early = #short.rows
+    shortLayout.apply(false)
+    shortLayout.lines(4)
+    check("a short list is filled up with empty rows, as many as the table has room for",
+        early == 0 and room > 8 and #short.rows == room - 4 and short:shown() == room - 4, #short.rows)
+    shortLayout.lines(4 + 3)    -- a row with three lines under it is opened
+    check("an opened row takes its room from the empty rows, which are hidden and not removed",
+        #short.rows == room - 4 and short:shown() == room - 7, short:shown())
+    shortLayout.lines(4)
+    check("the empty rows are shown again once the row is closed", short:shown() == room - 4, short:shown())
+    short.height = 300 + 3 * rowHeight
+    shortLayout.resized()
+    check("a taller table gets more empty rows",
+        #short.rows == room - 4 + 3 and short:shown() == room - 4 + 3, #short.rows)
+    short.height = 300
+    shortLayout.resized()
+    check("a lower table hides the ones it has no room for", short:shown() == room - 4, short:shown())
+    shortLayout.lines(room + 20)
+    check("a list that fills the table keeps one empty row at its end", short:shown() == 1, short:shown())
+    shortLayout.cleared()
+    short.rows = {}
+    shortLayout.lines(2)
+    check("an emptied table starts over", #short.rows == room - 2 and short:shown() == room - 2, #short.rows)
+
+    local stubborn = rowTree(300, true)
+    os.remove(paths.log)
+    local stubbornLayout = Dialog.reportLayout(stubborn, nil, paths)
+    stubbornLayout.apply(false)
+    stubbornLayout.lines(4)
+    stubbornLayout.lines(7)
+    stubbornLayout.lines(4)
+    local _, hideNotes = (Core.readFile(paths.log) or ""):gsub("does not hide a row", "")
+    check("a table that will not hide a row keeps its empty rows, and the log says so once",
+        #stubborn.rows == room - 4 and hideNotes == 1, hideNotes)
+
+    local tidied = Core.normalizeSettings({ columnWidths = { work = "100.7", idle = 5, active = 99999, started = -3,
+        afterName = "x" } }).columnWidths
+    check("remembered column widths: none by default, whole pixels, within their limits",
+        Core.normalizeSettings(nil).columnWidths.work == 0 and Core.normalizeSettings({ columnWidths = 7 }).columnWidths.idle == 0
+        and tidied.work == 100 and tidied.idle == CONFIG.REPORT_COLUMN_MIN_WIDTH
+        and tidied.active == CONFIG.REPORT_COLUMN_MAX_WIDTH and tidied.started == 0 and tidied.afterName == 0
+        and tidied.render == 0, tidied.work)
+
+    -- What the window raises an alert about
+    check("the alert: logging that is off, a logger that is not responding, and nothing else",
+        Dialog.statusAlert({}) == "off" and Dialog.statusAlert({ stuck = true }) == "off"
+        and Dialog.statusAlert({ otherCopy = true, stuck = true }) == nil
+        and Dialog.statusAlert({ installed = true, running = true }) == nil
+        and Dialog.statusAlert({ installed = true, stuck = true }) == "stuck")
+    local stuckCard = Dialog.statusCardHtml({ installed = true, stuck = true, loggerPid = 4242, totals = "Today: 1h active" })
+    local runningCard = Dialog.statusCardHtml({ installed = true, running = true, since = "09:00", totals = "Today: 1h active" })
+    check("a logger that is not responding: the card says so, names its process and drops the totals",
+        stuckCard:find("The logger is not responding", 1, true) ~= nil
+        and stuckCard:find("fuscript.exe (process 4242) in Task Manager", 1, true) ~= nil
+        and stuckCard:find("Today:", 1, true) == nil
+        and runningCard:find("not responding", 1, true) == nil
+        and runningCard:find("Today: 1h active", 1, true) ~= nil)
+
+    for _, path in ipairs({ paths.settings, paths.journal, paths.heartbeat, paths.stop, paths.log }) do
+        os.remove(path)
+    end
+    os.remove(scratch)
+    check("the pause test folder is cleaned up", not utils.directoryExists(scratch))
+end
+
+-- The checks for page names, for time that was logged without a page and
+-- for the pages under a project. A function of their own for the same
+-- reason.
+local function checkPagesAndShares(check)
+    check("a page reads as Resolve writes it, and a missing one is named",
+        Report.pageLabel("edit") == "Edit" and Report.pageLabel("fairlight") == "Fairlight"
+        and Report.pageLabel("") == "(no page)" and Report.pageLabel(nil) == "(no page)")
+    check("a sample without a page keeps the page before it",
+        Logger.namedOr("color", "edit") == "color" and Logger.namedOr(nil, "edit") == "edit"
+        and Logger.namedOr("", "edit") == "edit" and Logger.namedOr(nil, "") == "")
+    check("a share reads as a whole percent", Report.shareText(62, 100) == "62%" and Report.shareText(1, 1000) == "<1%"
+        and Report.shareText(0, 100) == "0%" and Report.shareText(100, 100) == "100%" and Report.shareText(5, 0) == "")
+
+    -- Rows as a logger from before namedOr wrote them: no page while a
+    -- render ran, and none for the odd sample
+    local function row(seconds, state, timeline, page, session)
+        return Core.csvLine({ "2026-03-10", "s", "e", seconds, state, "Job", timeline, page, session, "change" })
+    end
+    local lines = {
+        row(40, "active", "Cut", "", "one"),        -- no page named before it
+        row(600, "active", "Cut", "edit", "one"),
+        row(5, "active", "Cut", "", "one"),
+        row(300, "active", "Cut", "deliver", "one"),
+        row(900, "render", "Cut", "", "one"),
+        row(60, "away", "Cut", "", "one"),
+        row(30, "active", "Grade", "", "two"),      -- another session: nothing is carried over
+        row(120, "active", "Grade", "color", "two"),
+    }
+    local carry, pages = Report.pageCarrier(), {}
+    for index, line in ipairs(lines) do
+        pages[index] = carry(Core.parseCsvLine(line))[8]
+    end
+    check("a row without a page takes the page before it, inside its own session only",
+        table.concat(pages, ",") == ",edit,edit,deliver,deliver,deliver,,color", table.concat(pages, ","))
+
+    local folder = os.tmpname()
+    os.remove(folder)
+    utils.createDirectory(folder)
+    local dayFile = utils.joinPath(folder, "2026-03-10_time.csv")
+    local asLogged = Core.TIME_HEADER .. "\n" .. table.concat(lines, "\n") .. "\n"
+    Core.writeFileAtomic(dayFile, asLogged)
+    local report = Report.loadReport(folder, nil, nil, nil)
+    local byLabel = {}
+    for _, pageRow in ipairs(Report.reportView(report, "page").rows) do
+        byLabel[pageRow.label] = pageRow.seconds
+    end
+    check("the Hours page counts a render on the page it was started from, and the file stays as logged",
+        byLabel.Deliver ~= nil and byLabel.Deliver.render == 900 and byLabel.Deliver.away == 60
+        and byLabel.Deliver.active == 300 and byLabel.Edit.active == 605 and byLabel.Color.active == 120
+        and byLabel["(no page)"].active == 70 and Core.readFile(dayFile) == asLogged)
+
+    local exportDir = folder .. "_export"
+    local exported = Report.runExport(folder, exportDir, "all", os.time())
+    local summary = exported and Core.readFile(utils.joinPath(exportDir, exported.files[1])) or ""
+    local rowsText = exported and Core.readFile(utils.joinPath(exportDir, exported.files[2])) or ""
+    check("the summary export counts the same way, and the rows export holds the rows as logged",
+        summary:find("2026-03-10,Job,Cut,Deliver,0.083,0.250,0.000,0.017\n", 1, true) ~= nil
+        and summary:find("2026-03-10,Job,Cut,,0.011,0.000,0.000,0.000\n", 1, true) ~= nil
+        and rowsText == asLogged, summary)
+
+    -- Under a project: working time is 1095 s active and 900 s render
+    local job = Report.reportView(report, "project", nil, nil, "page").rows[1]
+    local pageSum = 0
+    for _, child in ipairs(job.children) do
+        pageSum = pageSum + Report.loggedSeconds(child.seconds)
+    end
+    check("a project's pages: most worked first, each with its share of the project's working time",
+        #job.children == 4 and job.children[1].label == "Deliver  60%" and job.children[2].label == "Edit  30%"
+        and job.children[3].label == "Color  6%" and job.children[4].label == "(no page)  4%"
+        and job.children[1].key == "deliver" and job.children[1].kind == "page"
+        and job.children[1].seconds.render == 900 and pageSum == Report.loggedSeconds(job.seconds),
+        job.children[1].label)
+    check("left to itself a project lists its timelines, and each line says what it is",
+        Report.reportView(report, "project").rows[1].children[1].label == "Cut"
+        and Report.reportView(report, "project").rows[1].children[1].kind == "timeline"
+        and Report.reportView(report, "project", nil, nil, "timeline").rows[1].children[2].label == "Grade"
+        and Report.reportView(report, "day", nil, nil, "page").rows[1].children[1].kind == "project"
+        and Report.reportView(report, "page", nil, nil, "page").rows[1].children[1].label == "Job")
+    local awayOnly = Report.newReport()
+    Report.addSeconds(awayOnly, "2026-03-10", "Parked", "T", "edit", "away", 600)
+    check("a project without working time lists its pages without a share",
+        Report.reportView(awayOnly, "project", nil, nil, "page").rows[1].children[1].label == "Edit")
+
+    -- A page line is never a timeline of that name
+    local pageLine = { row = job, rowIndex = 1, child = job.children[2], childIndex = 2 }
+    local picked = Dialog.pickDeleteTargets({ pageLine })
+    check("a page under a project is not taken for a timeline",
+        picked.pages == 1 and #picked.list == 0 and next(picked.targets.projects) == nil
+        and next(picked.targets.timelines) == nil)
+    local paths = { log = folder .. "_window.log" }
+    local refused = Dialog.deletePlaced(paths, folder .. "_hook", folder, nil, nil, "All time",
+        { { row = job, rowIndex = 1 }, pageLine }, function() error("the warning was shown") end)
+    check("a selection holding a page deletes nothing, the project selected with it included",
+        refused.note == "Set Show to Timelines to delete a single timeline." and not refused.changed
+        and Core.readFile(dayFile) == asLogged
+        and (Core.readFile(paths.log) or ""):find("delete refused, 1 of the selected line(s) are pages", 1, true) ~= nil,
+        refused.note)
+
+    check("the Show menu's choice is remembered, and only the Project grouping has one",
+        Core.normalizeSettings({ reportDetail = "page" }).reportDetail == "page"
+        and Core.normalizeSettings(nil).reportDetail == "" and Core.normalizeSettings({ reportDetail = 3 }).reportDetail == ""
+        and Report.REPORT_GROUPS[1].id == "project" and Report.REPORT_GROUPS[1].details[1].id == "timeline"
+        and Report.REPORT_GROUPS[1].details[2].id == "page" and Report.REPORT_GROUPS[2].details == nil
+        and Report.REPORT_GROUPS[3].details == nil)
+    check("the window is wide enough for four menus and no wider at most than before",
+        CONFIG.DIALOG_WIDTH == 920 and CONFIG.DIALOG_WIDTH + CONFIG.DIALOG_MAX_EXTRA_WIDTH == 1200)
+
+    for _, name in ipairs(exported and exported.files or {}) do
+        os.remove(utils.joinPath(exportDir, name))
+    end
+    os.remove(exportDir)
+    os.remove(dayFile)
+    os.remove(paths.log)
+    os.remove(folder)
+    check("the page test folders are cleaned up", not utils.directoryExists(folder)
+        and not utils.directoryExists(exportDir))
+end
+
+local function addWindowsChecks()
+    -- The checks for what only Windows has: the mutex, the one-step file
+    -- replacement, an edit that is refused or stops at a file it cannot
+    -- have, the sampler's arithmetic and the startup hook. A stand-in
+    -- process (WIN.testHold) plays the logger that is alive and silent.
+    function WIN.selfTest(check)
+        local scratch = os.tmpname()
+        os.remove(scratch)
+        scratch = scratch:gsub("\\", "/")
+        utils.createDirectory(scratch)
+        local logs = scratch .. "/logs"
+        utils.createDirectory(logs)
+        local paths = {
+            dataDir = scratch, scriptPath = scratch .. "/no_such_script.lua",
+            settings = scratch .. "/user_preferences.json", journal = scratch .. "/time_tracker_state.json",
+            heartbeat = scratch .. "/time_tracker_heartbeat", stop = scratch .. "/time_tracker_stop",
+            log = scratch .. "/time_tracker.log", bootLog = scratch .. "/time_tracker_boot.log",
+        }
+        Core.writeFileAtomic(paths.settings, utils.encodeJSON({ [Core.SETTINGS_KEY] = { outputDir = logs } }))
+        local function untouched()
+            return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
+        end
+
+        -- The sampler's arithmetic
+        check("Windows: idle time survives the 32-bit tick starting again from zero",
+            WIN.idleSeconds(5000, 2000) == 3 and WIN.idleSeconds(1000, 4294967296 - 2000) == 3)
+        local clocks = {}
+        local awake = WIN.wakeTime(clocks, 1000, 100, 100) == nil and WIN.wakeTime(clocks, 1005, 105, 105) == nil
+            and WIN.wakeTime(clocks, 1010, 110.9, 110) == nil    -- the two clocks drift a little while awake
+        local woke = WIN.wakeTime(clocks, 1075, 175.9, 115)     -- 65 s later, of which the computer was awake for 5
+        check("Windows: a sleep between two samples gives the time it woke, and nothing else does",
+            awake and woke == 1070 and WIN.wakeTime(clocks, 1080, 180.9, 120) == 1070, woke)
+
+        -- The mutex
+        check("Windows: with no logger the mutex is there to take, and taking it twice is one taking",
+            not WIN.taken(paths) and WIN.claim(paths) and WIN.claim(paths))
+        WIN.letGo(paths)
+        local standIn = WIN.testHold(scratch)
+        check("Windows: while another process owns the mutex it cannot be taken", standIn
+            and WIN.taken(paths) and not WIN.claim(paths))
+
+        -- A logger that is alive and silent: nothing is changed, nothing is ended
+        Core.writeFileAtomic(paths.journal, "{}")
+        local poll, called = CONFIG.POLL_S, false
+        local _, _, _, timing = Dialog.withLoggerPaused(paths, true, function()
+            called = true
+            return untouched()
+        end)
+        check("Windows: a logger that does not step aside stops the edit before it starts",
+            timing.refused ~= nil and not called and not utils.fileExists(paths.stop)
+            and Core.readFile(paths.journal) == "{}" and WIN.taken(paths), timing.refused)
+        check("Windows: a logger that was silent already is not waited for at length",
+            timing.pause >= CONFIG.SILENT_WAIT_S and timing.pause < CONFIG.SILENT_WAIT_S + 2, timing.pause)
+        Logger.writeHeartbeat(paths, "run", "S1")
+        CONFIG.POLL_S = -1     -- pauseLogger waits POLL_S + 5 s for an answer: four seconds here
+        local _, _, _, patient = Dialog.withLoggerPaused(paths, true, function()
+            called = true
+            return untouched()
+        end)
+        CONFIG.POLL_S = poll
+        os.remove(paths.heartbeat)
+        check("Windows: one that was heard from a moment ago gets the whole wait, and the same refusal",
+            patient.refused ~= nil and not called and not utils.fileExists(paths.stop)
+            and patient.pause > CONFIG.SILENT_WAIT_S + 1, patient.pause)
+        local _, _, _, noHook = Dialog.withLoggerPaused(paths, false, function()
+            called = true
+            return untouched()
+        end)
+        check("Windows: the same without a hook, for a logger that outlived a Disable",
+            noHook.refused ~= nil and not called)
+        os.remove(paths.journal)
+        WIN.testRelease(scratch)
+        check("Windows: once that process has ended the mutex is free again",
+            not WIN.taken(paths) and WIN.claim(paths))
+        WIN.letGo(paths)
+
+        -- An edit with no logger alive keeps the mutex to its end
+        local own = Core.buildPaths()
+        local loggerStart = own and WIN.fuscript()
+            and (WIN.loggerCommand({ scriptPath = own.scriptPath }, WIN.fuscript()) .. "0") or nil
+        local function startRealLogger()
+            WIN.setEnv("TIME_TRACKER_DATA_DIR", scratch)
+            local started = loggerStart ~= nil and WIN.start(loggerStart)
+            WIN.setEnv("TIME_TRACKER_DATA_DIR", nil)
+            return started
+        end
+        local startedInside, wroteInside = false, true
+        Dialog.withLoggerPaused(paths, false, function()
+            startedInside = startRealLogger()
+            utils.sleep(1.5)
+            wroteInside = utils.fileExists(paths.log)
+            return untouched()
+        end)
+        check("Windows: a logger started in the middle of an edit does not get to run",
+            startedInside and not wroteInside)
+        -- The same start once the edit is over. The stop request makes it
+        -- say one line and end, whether or not Resolve is running.
+        Core.writeFileAtomic(paths.stop, tostring(os.time()) .. "\n")
+        local ranAfter = startRealLogger() and Logger.waitFor(8, function()
+            return (Core.readFile(paths.log) or ""):find("logger not started", 1, true) ~= nil
+        end)
+        Logger.waitFor(5, function() return not WIN.taken(paths) end)
+        check("Windows: the same logger runs once the edit is over", ranAfter, Core.readFile(paths.log))
+        for _, path in ipairs({ paths.stop, paths.log, paths.bootLog, paths.heartbeat, paths.journal }) do
+            os.remove(path)
+        end
+
+        -- One-step replacement, and an edit that stops at a file it cannot have
+        local function day(date, project)
+            return table.concat({ Core.TIME_HEADER, Core.csvLine({ date, date .. "T09:00:00+10:00", date .. "T09:10:00+10:00",
+                "600", "active", project, "T1", "edit", "S1", "change" }) }, "\n") .. "\n"
+        end
+        local dayOne, dayTwo = logs .. "/2026-03-10_time.csv", logs .. "/2026-03-11_time.csv"
+        Core.writeFileAtomic(dayOne, day("2026-03-10", "Beta"))
+        Core.writeFileAtomic(dayTwo, day("2026-03-11", "Beta"))
+        local dayTwoText = Core.readFile(dayTwo)
+        standIn = WIN.testHold(scratch, dayTwo)    -- "Excel" has the second day open
+        local replaced, replaceErr = Core.writeFileAtomic(dayTwo, "NEW")
+        check("Windows: a file open elsewhere is not replaced, stays as it was, and no temporary file is left",
+            standIn and not replaced and replaceErr ~= nil and Core.readFile(dayTwo) == dayTwoText
+            and not utils.fileExists(dayTwo .. ".editorscripts-tmp"), replaceErr)
+        local stopped, stoppedErr = Report.mergeLoggedTime(logs, { "Alpha", "Beta" }, "Alpha")
+        check("Windows: a merge stops at the day it cannot have, says how far it got, and leaves that day alone",
+            stopped.files == 1 and stopped.rows == 1 and stoppedErr ~= nil and Core.readFile(dayTwo) == dayTwoText
+            and (Core.readFile(dayOne) or ""):find(",Alpha,", 1, true) ~= nil, stoppedErr)
+        WIN.testRelease(scratch)
+        local finished, finishedErr = Report.mergeLoggedTime(logs, { "Alpha", "Beta" }, "Alpha")
+        check("Windows: asked again with that file closed, the merge finishes",
+            finished.files == 1 and finishedErr == nil and (Core.readFile(dayTwo) or ""):find(",Alpha,", 1, true) ~= nil
+            and not (Core.readFile(dayTwo) or ""):find(",Beta,", 1, true), finishedErr)
+
+        -- The heartbeat's second line, and the startup hook for a path with
+        -- spaces and brackets
+        local beatFile = io.open(paths.heartbeat, "wb")
+        if beatFile then
+            beatFile:write(tostring(os.time()), " run S1\npid=4242 journal=disk full\n")
+            beatFile:close()
+        end
+        local beat = Logger.readHeartbeat(paths) or {}
+        check("Windows: the heartbeat's second line is read, and its first line as before",
+            beat.marker == "run" and beat.extra == "S1" and beat.pid == "4242" and beat.journalError == "disk full"
+            and Logger.loggerState(paths) == "run", beat.pid)
+        local copy = {
+            scriptPath = "C:\\Users\\x\\Scripts\\Edit (v2)\\Time Tracker.lua",
+            dataDir = "C:/Users/x/Scripts/Edit (v2)/.data",
+            heartbeat = "C:/Users/x/Scripts/Edit (v2)/.data/time_tracker_heartbeat",
+        }
+        local hook = Logger.buildHookContent(copy, "C:\\Users\\x\\Scripts\\time_tracker.scriptlib")
+        local command = WIN.loggerCommand(copy, "C:\\Program Files\\Resolve\\fuscript.exe")
+        check("Windows: the hook is valid Lua, names its copy, and starts nothing through a console",
+            loadstring(hook) ~= nil and Logger.hookDataDir(hook) == copy.dataDir and Logger.hookOwnerOf(hook, copy) == "this"
+            and not hook:find("os.execute", 1, true) and not hook:find("io.popen", 1, true))
+        check("Windows: the logger's command line quotes both paths",
+            command == '"C:\\Program Files\\Resolve\\fuscript.exe" "C:\\Users\\x\\Scripts\\Edit (v2)\\Time Tracker.lua" run child ',
+            command)
+
+        for _, path in ipairs({ paths.heartbeat, paths.settings, dayOne, dayTwo,
+                logs .. "/" .. CONFIG.MERGED_FOLDER .. "/2026-03-10_time.csv",
+                logs .. "/" .. CONFIG.MERGED_FOLDER .. "/2026-03-11_time.csv",
+                logs .. "/" .. CONFIG.MERGED_FOLDER, logs, scratch }) do
+            os.remove(path)
+        end
+        check("Windows: the test folder is cleaned up", not utils.directoryExists(scratch))
+    end
+end
+
+local function runSelfTest()
+    local failures, checks = 0, 0
+    -- The checks tidy up with os.remove, which takes an empty folder away on
+    -- the Mac and not on Windows. For the length of the self-test it does
+    -- there too.
+    local plainRemove = os.remove
+    if WIN then
+        os.remove = function(path)
+            local removed, err = plainRemove(path)
+            if not removed and utils.directoryExists(path) then
+                return WIN.removeDir(path)
+            end
+            return removed, err
+        end
+    end
+    local function check(name, condition, detail)
+        checks = checks + 1
+        if condition then
+            utils.printStatus("OK", name)
+        else
+            failures = failures + 1
+            utils.printStatus("ERROR", name .. (detail and (" - " .. tostring(detail)) or ""))
+        end
+    end
+
+    local cfg = { idleSeconds = 300, trackFocus = true, checkpointSeconds = 900, gapSeconds = 120 }
+    -- Noon on a fixed local date keeps most cases clear of midnight
+    local base = os.time({ year = 2026, month = 3, day = 10, hour = 12, min = 0, sec = 0 })
+
+    -- Drive an engine with samples every 5 s; shape(i, t) returns overrides
+    local function drive(fromT, toT, shape, engine, config)
+        local E, rows = engine or Core.newEngine(), {}
+        for t = fromT, toT, 5 do
+            local s = { t = t, front = true, idle = 0, rendering = false, project = "P", timeline = "T1", page = "edit" }
+            for k, v in pairs(shape(t) or {}) do
+                if v == "NIL" then s[k] = nil else s[k] = v end
+            end
+            for _, row in ipairs(Core.engineStep(E, s, config or cfg)) do
+                rows[#rows + 1] = row
+            end
+        end
+        return E, rows
+    end
+
+    -- Page change
+    local E, rows = drive(base, base + 200, function(t) return { page = t < base + 100 and "edit" or "color" } end)
+    check("page change closes one row", #rows == 1 and rows[1].finish - rows[1].start == 100
+        and rows[1].page == "edit" and rows[1].reason == "change", #rows)
+    check("new span continues on the new page", E.span.page == "color" and E.span.start == base + 100)
+
+    -- Idle backdating: last input at base+50
+    E, rows = drive(base, base + 400, function(t) return { idle = math.max(0, t - (base + 50)) } end)
+    check("idle is backdated to the last input", #rows == 1 and rows[1].state == "active"
+        and rows[1].finish == base + 50, rows[1] and (rows[1].finish - base))
+    check("idle span starts at the last input", E.span.state == "idle" and E.span.start == base + 50)
+
+    -- Hands-off playback: no input, but the playhead keeps moving
+    E, rows = drive(base, base + 600, function(t) return { idle = t - base, tc = tostring(t) } end)
+    check("playback keeps the span active", #rows == 0 and E.span.state == "active")
+
+    -- Priority: render beats away beats idle
+    E, rows = drive(base, base + 10, function() return { rendering = true, front = false, idle = 999 } end)
+    check("render outranks away and idle", E.span.state == "render")
+    E, rows = drive(base, base + 10, function() return { front = false, idle = 999 } end)
+    check("away outranks idle", E.span.state == "away")
+    E, rows = drive(base, base + 10, function() return { front = false } end, nil,
+        { idleSeconds = 300, trackFocus = false, checkpointSeconds = 900, gapSeconds = 120 })
+    check("focus tracking off: other apps count as active", E.span.state == "active")
+
+    -- A timeline change always splits the span
+    E, rows = drive(base, base + 100, function(t) return { timeline = t < base + 50 and "T1" or "T2" } end)
+    check("timeline change closes one row", #rows == 1 and rows[1].timeline == "T1" and E.span.timeline == "T2")
+
+    -- Checkpoint
+    E, rows = drive(base, base + 1000, function() return {} end)
+    check("checkpoint flushes a long span", #rows == 1 and rows[1].reason == "checkpoint"
+        and rows[1].start == base and rows[1].finish == base + 900)
+
+    -- Checkpoint never commits past the last input
+    E, rows = drive(base, base + 1000, function(t) return { idle = math.max(0, t - (base + 700)) } end)
+    check("checkpoint stops at the last input", rows[1] and rows[1].reason == "checkpoint"
+        and rows[1].finish == base + 700, rows[1] and (rows[1].finish - base))
+    local overlap = false
+    for i = 2, #rows do
+        if rows[i].start < rows[i - 1].finish then overlap = true end
+    end
+    check("later idle backdate does not overlap the checkpoint", not overlap and E.span.start >= rows[#rows].finish)
+
+    -- Midnight split
+    local late = os.time({ year = 2026, month = 3, day = 10, hour = 23, min = 59, sec = 0 })
+    local midnight = Core.nextMidnight(late)
+    E, rows = drive(late, late + 120, function() return {} end)
+    check("midnight splits the span", #rows == 1 and rows[1].reason == "midnight"
+        and rows[1].finish == midnight and E.span.start == midnight)
+    check("midnight is 00:00:00 the next day", os.date("%H:%M:%S", midnight) == "00:00:00"
+        and Core.dayOf(midnight) == "2026-03-11")
+
+    -- Sleep: wake time lands between two polls
+    E = Core.newEngine()
+    Core.engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    Core.engineStep(E, { t = base + 5, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = Core.engineStep(E, { t = base + 3600, front = true, idle = 0, wake = base + 3590, project = "P", page = "edit" }, cfg)
+    check("sleep closes at the last sample", #rows == 1 and rows[1].reason == "sleep" and rows[1].finish == base + 5)
+    check("nothing is credited across sleep", E.span.start == base + 3600)
+
+    -- Background wakes: the computer wakes three times with nobody there
+    -- (the last input stays at base + 5), then someone comes back
+    E = Core.newEngine()
+    Core.engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    Core.engineStep(E, { t = base + 5, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = {}
+    for wakeNumber = 1, 3 do
+        local wake = base + wakeNumber * 1000
+        for _, t in ipairs({ wake + 2, wake + 7, wake + 12 }) do
+            local sample = { t = t, front = false, idle = t - (base + 5), wake = wake, project = "P", page = "edit" }
+            for _, row in ipairs(Core.engineStep(E, sample, cfg)) do
+                rows[#rows + 1] = row
+            end
+        end
+    end
+    check("wakes without input log nothing", #rows == 1 and rows[1].reason == "sleep"
+        and rows[1].finish == base + 5 and E.span == nil, #rows)
+    rows = Core.engineStep(E, { t = base + 5000, front = true, idle = 1, wake = base + 4990, project = "P", page = "edit" }, cfg)
+    check("input after a wake resumes logging", #rows == 0 and E.span ~= nil and E.span.start == base + 5000
+        and E.span.state == "active" and E.wokeAfter == 4)
+
+    -- A render counts as someone being there
+    E = Core.newEngine()
+    Core.engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    Core.engineStep(E, { t = base + 2000, front = false, idle = 2000, wake = base + 1990, rendering = true,
+        project = "P", page = "deliver" }, cfg)
+    check("a render after a wake is logged", E.span ~= nil and E.span.state == "render")
+
+    -- No idle reading: there is no way to tell, so nothing is held back
+    E = Core.newEngine()
+    Core.engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    Core.engineStep(E, { t = base + 2000, front = false, wake = base + 1990, project = "P", page = "edit" }, cfg)
+    check("no idle reading: logging resumes at once", E.span ~= nil and E.span.start == base + 2000)
+
+    -- Unexplained gap
+    E = Core.newEngine()
+    Core.engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    Core.engineStep(E, { t = base + 5, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = Core.engineStep(E, { t = base + 500, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    check("long unexplained hole is a gap", #rows == 1 and rows[1].reason == "gap"
+        and rows[1].finish == base + 5 and E.span.start == base + 500)
+
+    -- Short stall (blocked API call) is bridged
+    E = Core.newEngine()
+    Core.engineStep(E, { t = base, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = Core.engineStep(E, { t = base + 60, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    check("short stall is bridged", #rows == 0 and E.span.start == base)
+
+    -- engineClose across midnight
+    E = Core.newEngine()
+    Core.engineStep(E, { t = late, front = true, idle = 0, project = "P", page = "edit" }, cfg)
+    rows = Core.engineClose(E, late + 120, "recovered")
+    check("close splits at midnight", #rows == 2 and rows[1].reason == "midnight" and rows[2].reason == "recovered"
+        and rows[2].start == midnight)
+
+    -- Invariant: no overlap, and seconds add up to elapsed time
+    E, rows = drive(base, base + 7200, function(t)
+        local phase = math.floor((t - base) / 400) % 4
+        return {
+            page = (phase % 2 == 0) and "edit" or "color",
+            front = phase ~= 3,
+            idle = (phase == 2) and ((t - base) % 400) or 0,
+            rendering = (t - base) > 6800,
+        }
+    end)
+    for _, row in ipairs(Core.engineClose(E, base + 7200, "stopped")) do rows[#rows + 1] = row end
+    local total, clean = 0, true
+    for i, row in ipairs(rows) do
+        total = total + (row.finish - row.start)
+        if i > 1 and row.start ~= rows[i - 1].finish then clean = false end
+    end
+    check("rows are contiguous and never overlap", clean)
+    check("seconds sum to the elapsed time", total == 7200, total)
+
+    -- CSV round trip
+    local tricky = { 'Acme, "Spring" Campaign', "line\nbreak", " padded ", "plain", "" }
+    local parsed = Core.parseCsvLine(Core.csvLine(tricky))
+    check("CSV quoting round trip", #parsed == 5 and parsed[1] == tricky[1] and parsed[2] == "line break"
+        and parsed[3] == " padded " and parsed[4] == "plain" and parsed[5] == "")
+    check("CSV record is one physical line", not Core.csvLine(tricky):find("\n"))
+
+    -- Timestamps
+    local iso = Core.isoTime(base)
+    check("ISO timestamp carries the UTC offset", iso:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d[+-]%d%d:%d%d$") ~= nil, iso)
+    -- The offset itself, against local time minus UTC, for a date in
+    -- January and one in July: where the clocks change, the two differ
+    local offsetsMatch = true
+    for _, month in ipairs({ 1, 7 }) do
+        local t = os.time({ year = 2026, month = month, day = 15, hour = 12 })
+        local sign, hh, mm = Core.isoTime(t):match("([+-])(%d%d):(%d%d)$")
+        local here, utc = os.date("*t", t), os.date("!*t", t)
+        utc.isdst = here.isdst
+        if not sign or (tonumber(hh) * 3600 + tonumber(mm) * 60) * (sign == "-" and -1 or 1)
+                ~= os.difftime(os.time(here), os.time(utc)) then
+            offsetsMatch = false
+        end
+    end
+    check("the UTC offset written is the real one, in January and in July", offsetsMatch,
+        Core.isoTime(os.time({ year = 2026, month = 1, day = 15, hour = 12 })))
+
+    -- Journal round trip through the JSON helpers
+    local journal = utils.decodeJSON(utils.encodeJSON({
+        version = 1, lastT = base + 10, span = { start = base, state = "active", project = "P", timeline = "", page = "edit" },
+        pending = { { kind = "time", date = "2026-03-10", line = 'a,"b,c",d' } },
+    }))
+    check("journal survives a JSON round trip", type(journal) == "table" and journal.span.start == base
+        and journal.pending[1].line == 'a,"b,c",d' and journal.lastT == base + 10)
+
+    -- Formatting
+    check("durations format", Core.formatDuration(59) == "under 1m" and Core.formatDuration(2700) == "45m"
+        and Core.formatDuration(11520) == "3h 12m")
+
+    -- Startup hook: an installed copy has spaces and brackets in its path
+    local copy = {
+        scriptPath = "/Scripts/Edit (v2)/Time Tracker.lua",
+        dataDir = "/Scripts/Edit (v2)/.data",
+        heartbeat = "/Scripts/Edit (v2)/.data/time_tracker_heartbeat",
+        lock = "/Scripts/Edit (v2)/.data/time_tracker.lock",
+        bootLog = "/Scripts/Edit (v2)/.data/time_tracker_boot.log",
+    }
+    local hook = Logger.buildHookContent(copy, "/Scripts/time_tracker.scriptlib")
+    check("generated hook is valid Lua", loadstring(hook) ~= nil)
+    check("a hook names the copy it belongs to", Logger.hookOwnerOf(hook, copy) == "this")
+    local owner, ownerDataDir = Logger.hookOwnerOf(hook, { dataDir = "/Elsewhere/.data" })
+    check("another copy's hook is recognised", owner == "other" and ownerDataDir == copy.dataDir, ownerDataDir)
+    check("no hook has no owner", Logger.hookOwnerOf(nil, copy) == "none")
+    check("kill pattern is this copy's full path, escaped",
+        Logger.killCommand(copy) == [[/usr/bin/pkill -9 -f '/Scripts/Edit \(v2\)/Time Tracker\.lua run$']], Logger.killCommand(copy))
+
+    -- A hook whose script is gone removes itself and starts nothing
+    local hookFile = os.tmpname()
+    local orphan = {
+        scriptPath = hookFile .. "_missing.lua", dataDir = hookFile .. "_data",
+        heartbeat = hookFile .. "_data/time_tracker_heartbeat", lock = hookFile .. "_data/time_tracker.lock",
+        bootLog = hookFile .. "_data/time_tracker_boot.log",
+    }
+    local orphanHook = Logger.buildHookContent(orphan, hookFile)
+    Core.writeFileAtomic(hookFile, orphanHook)
+    local runHook = loadstring(orphanHook)
+    if runHook then
+        runHook()
+    end
+    check("a hook removes itself when its script is gone",
+        Core.readFile(hookFile) == nil and not utils.directoryExists(orphan.dataDir))
+    os.remove(hookFile)
+
+    -- Periods (21 November 2026 is a Saturday)
+    local function range(id, year, month, dayOfMonth)
+        local from, to = Report.periodRange(id, os.time({ year = year, month = month, day = dayOfMonth, hour = 9 }))
+        return tostring(from) .. ".." .. tostring(to)
+    end
+    check("this week runs Monday to Sunday", range("this_week", 2026, 11, 21) == "2026-11-16..2026-11-22",
+        range("this_week", 2026, 11, 21))
+    check("a Sunday closes its own week", range("this_week", 2026, 11, 22) == "2026-11-16..2026-11-22")
+    check("last week, asked on a Monday", range("last_week", 2026, 11, 16) == "2026-11-09..2026-11-15")
+    check("a week can cross the year", range("this_week", 2027, 1, 1) == "2026-12-28..2027-01-03",
+        range("this_week", 2027, 1, 1))
+    check("this month ends on its last day", range("this_month", 2028, 2, 10) == "2028-02-01..2028-02-29")
+    check("last month can cross the year", range("last_month", 2027, 1, 1) == "2026-12-01..2026-12-31",
+        range("last_month", 2027, 1, 1))
+    check("all time has no bounds", range("all", 2026, 11, 21) == "nil..nil")
+    check("today is a single day", range("today", 2026, 11, 21) == "2026-11-21..2026-11-21")
+
+    -- Log folder: the default until another one is chosen
+    check("no folder chosen means the default folder", Core.logDir(Core.normalizeSettings(nil)) == Core.defaultLogDir()
+        and Core.defaultLogDir("/Users/x") == "/Users/x/Documents/Resolve Time Tracker", Core.defaultLogDir("/Users/x"))
+    check("a chosen folder is used as it is",
+        Core.logDir(Core.normalizeSettings({ outputDir = "/Volumes/Work/Logs" })) == "/Volumes/Work/Logs")
+    local tidy = Core.normalizeSettings({ hideUnderMinutes = "7.9", exportDir = 5 })
+    check("hide setting: off by default, whole minutes, within its limits",
+        Core.normalizeSettings(nil).hideUnderMinutes == 0 and tidy.hideUnderMinutes == 7
+        and Core.normalizeSettings({ hideUnderMinutes = -3 }).hideUnderMinutes == 0
+        and Core.normalizeSettings({ hideUnderMinutes = 99999 }).hideUnderMinutes == CONFIG.MAX_HIDE_MINUTES,
+        tidy.hideUnderMinutes)
+    check("the last export folder is kept as text", tidy.exportDir == ""
+        and Core.normalizeSettings({ exportDir = "/Volumes/Out" }).exportDir == "/Volumes/Out")
+    local sized = Core.normalizeSettings({ windowWidth = "912.6", windowHeight = -4, reportSort = { day = "work", page = 7 },
+        exportPeriod = "last_month" })
+    check("window size: none by default, whole pixels, never negative",
+        Core.normalizeSettings(nil).windowWidth == 0 and Core.normalizeSettings(nil).windowHeight == 0
+        and sized.windowWidth == 912 and sized.windowHeight == 0, sized.windowWidth)
+    check("a sort is kept per grouping, and the export period on its own", sized.reportSort.day == "work"
+        and sized.reportSort.page == "" and sized.reportSort.project == ""
+        and Core.normalizeSettings({ reportSort = "work" }).reportSort.project == ""
+        and sized.exportPeriod == "last_month" and sized.reportPeriod == "")
+
+    -- Report: one cell per day, project, timeline and page
+    local timeLines = {
+        Core.csvLine({ "2026-03-10", "s", "e", 1800, "active", "Acme, Spring", "Cut 1", "edit", "id", "change" }),
+        Core.csvLine({ "2026-03-10", "s", "e", 5400, "active", "Acme, Spring", "Cut 1", "color", "id", "change" }),
+        Core.csvLine({ "2026-03-10", "s", "e", 3600, "active", "Acme, Spring", "Cut 1", "edit", "id", "checkpoint" }),
+        Core.csvLine({ "2026-03-10", "s", "e", 900, "render", "Acme, Spring", "Cut 1", "deliver", "id", "change" }),
+        Core.csvLine({ "2026-03-10", "s", "e", 600, "away", "Acme, Spring", "Cut 2", "edit", "id", "change" }),
+        Core.csvLine({ "2026-03-11", "s", "e", 3600, "idle", "Other", "", "edit", "id", "stopped" }),
+        Core.csvLine({ "2026-03-11", "s", "e", 7200, "active", "Other", "", "edit", "id", "stopped" }),
+    }
+    local report = Report.newReport()
+    for _, line in ipairs(timeLines) do
+        Report.addToReport(report, Core.parseCsvLine(line))
+    end
+    check("report keeps one cell per day, project, timeline and page", #report.cells == 5 and report.rows == 7,
+        #report.cells)
+    check("report totals hold every second", report.total.active == 18000 and report.total.render == 900
+        and report.total.away == 600 and report.total.idle == 3600)
+
+    local summaryText = Report.summaryCsv(report)
+    check("summary carries the page, written with its capital",
+        summaryText:find(Core.SUMMARY_HEADER .. "\n", 1, true) == 1
+        and summaryText:find('2026-03-10,"Acme, Spring",Cut 1,Edit,1.500,0.000,0.000,0.000\n', 1, true) ~= nil
+        and summaryText:find('2026-03-10,"Acme, Spring",Cut 1,Deliver,0.000,0.250,0.000,0.000\n', 1, true) ~= nil,
+        summaryText)
+
+    -- Views of the same report
+    local function addsUp(view)
+        local sums = {}
+        for _, row in ipairs(view.rows) do
+            local childSums = {}
+            for _, child in ipairs(row.children) do
+                for state, seconds in pairs(child.seconds) do
+                    childSums[state] = (childSums[state] or 0) + seconds
+                end
+            end
+            for state, seconds in pairs(row.seconds) do
+                sums[state] = (sums[state] or 0) + seconds
+                if childSums[state] ~= seconds then
+                    return false
+                end
+            end
+        end
+        for _, state in ipairs(Core.STATE_ORDER) do
+            if (sums[state] or 0) ~= (report.total[state] or 0) then
+                return false
+            end
+        end
+        return true
+    end
+
+    local byProject = Report.reportView(report, "project")
+    check("by project: most worked first, timelines underneath", #byProject.rows == 2
+        and byProject.rows[1].label == "Acme, Spring" and Report.workSeconds(byProject.rows[1].seconds) == 11700
+        and #byProject.rows[1].children == 2 and byProject.rows[1].children[1].label == "Cut 1"
+        and byProject.rows[1].children[2].seconds.away == 600)
+    check("a row without a timeline is named", byProject.rows[2].children[1].label == "(no timeline)",
+        byProject.rows[2].children[1].label)
+
+    local byDay = Report.reportView(report, "day")
+    check("by day: newest first, projects underneath", #byDay.rows == 2 and byDay.rows[1].key == "2026-03-11"
+        and byDay.rows[1].label:match("^%a+ 11 %a+ 2026$") ~= nil and #byDay.rows[2].children == 1
+        and byDay.rows[2].children[1].label == "Acme, Spring", byDay.rows[1].label)
+
+    local byPage = Report.reportView(report, "page")
+    check("by page: most worked first, projects underneath", #byPage.rows == 3 and byPage.rows[1].label == "Edit"
+        and byPage.rows[1].key == "edit"
+        and Report.workSeconds(byPage.rows[1].seconds) == 12600 and byPage.rows[2].label == "Color"
+        and byPage.rows[3].label == "Deliver" and byPage.rows[1].children[1].label == "Other")
+    check("every view adds up to the report total", addsUp(byProject) and addsUp(byDay) and addsUp(byPage))
+    local folded = Report.foldRows(byPage.rows, 1, "More pages")
+    check("a long view folds its tail into one row", #folded == 2 and folded[1].label == "Edit"
+        and folded[2].label == "More pages (2)" and folded[2].seconds.active == 5400
+        and folded[2].seconds.render == 900 and #folded[2].children == 0
+        and Report.foldRows(byPage.rows, 3, "More pages") == byPage.rows, folded[2] and folded[2].label)
+
+    -- Sorting. "Acme, Spring" was worked on 10 March, "Other" on 11 March.
+    local function order(view)
+        local keys = {}
+        for _, row in ipairs(view.rows) do
+            keys[#keys + 1] = row.key
+        end
+        return table.concat(keys, " > ")
+    end
+    check("a view left to itself keeps each grouping's own order",
+        order(Report.reportView(report, "project", "work")) == order(byProject)
+        and order(Report.reportView(report, "day", "newest")) == order(byDay)
+        and order(Report.reportView(report, "page", "work")) == order(byPage))
+    check("a row knows its first and last day", byProject.rows[1].first == "2026-03-10"
+        and byProject.rows[1].last == "2026-03-10" and byProject.rows[2].first == "2026-03-11"
+        and byPage.rows[1].first == "2026-03-10" and byPage.rows[1].last == "2026-03-11")
+    check("projects, newest first: by the day they started",
+        order(Report.reportView(report, "project", "newest")) == "Other > Acme, Spring"
+        and order(Report.reportView(report, "project", "oldest")) == "Acme, Spring > Other",
+        order(Report.reportView(report, "project", "newest")))
+    local earlier = Report.reportView(report, "project", "newest", { Other = "2026-01-05" })
+    check("a start day from the whole log beats the first day in the period",
+        order(earlier) == "Acme, Spring > Other" and earlier.rows[2].started == "2026-01-05"
+        and earlier.rows[1].started == "2026-03-10", order(earlier))
+    check("by name ignores how much was worked",
+        order(Report.reportView(report, "page", "name")) == "color > deliver > edit"
+        and order(Report.reportView(report, "project", "name")) == "Acme, Spring > Other",
+        order(Report.reportView(report, "page", "name")))
+    check("days: oldest first, most worked first, and by name means by date",
+        order(Report.reportView(report, "day", "oldest")) == "2026-03-10 > 2026-03-11"
+        and order(Report.reportView(report, "day", "work")) == "2026-03-10 > 2026-03-11"
+        and order(Report.reportView(report, "day", "name")) == "2026-03-10 > 2026-03-11"
+        and order(Report.reportView(report, "day", "newest")) == "2026-03-11 > 2026-03-10")
+    check("the short day label", Report.shortDayLabel("2026-03-05"):match("^05 %a+ 2026$") ~= nil
+        and Report.shortDayLabel("soon") == "soon", Report.shortDayLabel("2026-03-05"))
+
+    -- Hiding projects with little working time: "Acme, Spring" has 3h 15m
+    -- of it here, "Other" exactly 2h
+    local everything, nothingHidden = Report.hideSmallProjects(report, 0)
+    check("a hide setting of 0 shows every project", everything == report and nothingHidden.projects == 0)
+    local atLimit, noneSmall = Report.hideSmallProjects(report, 120 * 60)
+    check("a project at the limit stays", atLimit == report and noneSmall.projects == 0)
+    local kept, hidden = Report.hideSmallProjects(report, 121 * 60)
+    check("a project under the limit leaves the report", hidden.projects == 1 and #kept.cells == 4
+        and kept.total.active == 10800 and kept.total.render == 900 and kept.total.idle == nil
+        and hidden.seconds.active == 7200 and hidden.seconds.idle == 3600, hidden.projects)
+    local function shownPlusHidden(groupBy)
+        local sums = {}
+        for _, row in ipairs(Report.reportView(kept, groupBy).rows) do
+            for state, seconds in pairs(row.seconds) do
+                sums[state] = (sums[state] or 0) + seconds
+            end
+        end
+        for _, state in ipairs(Core.STATE_ORDER) do
+            if (sums[state] or 0) + (hidden.seconds[state] or 0) ~= (report.total[state] or 0) then
+                return false
+            end
+        end
+        return true
+    end
+    check("shown plus hidden is the whole period in every view",
+        shownPlusHidden("project") and shownPlusHidden("day") and shownPlusHidden("page"))
+    check("a day with only hidden projects leaves the day view", #Report.reportView(kept, "day").rows == 1
+        and #Report.reportView(kept, "project").rows == 1)
+    check("hiding leaves the full report as it was", #report.cells == 5 and report.total.active == 18000
+        and report.total.idle == 3600)
+    local nothingLeft, allHidden = Report.hideSmallProjects(report, 24 * 3600)
+    check("every project can be hidden", #nothingLeft.cells == 0 and allHidden.projects == 2
+        and Report.workSeconds(allHidden.seconds) == 18900)
+    local workLine, noteLine = Dialog.totalLines(report, hidden, 121)
+    check("the total stays the whole period and the note names what is hidden",
+        workLine:find("Work 5h 15m", 1, true) == 1
+        and noteLine:find("1 project under 121m hidden (2h 00m of work).", 1, true) == 1,
+        workLine .. " // " .. noteLine)
+    check("nothing hidden, nothing said about it",
+        select(2, Dialog.totalLines(report, nothingHidden, 0)):find("hidden", 1, true) == nil)
+
+    -- The span a running logger still has open
+    local openJournal = {
+        lastT = base + 600,
+        span = { start = base, state = "active", project = "P", timeline = "T", page = "edit" },
+    }
+    local open = Report.openSpan(openJournal)
+    check("the open span is read from the journal", open ~= nil and open.seconds == 600
+        and open.date == "2026-03-10" and open.project == "P" and open.page == "edit")
+    check("no open span, nothing to add", Report.openSpan(nil) == nil and Report.openSpan({ lastT = base }) == nil
+        and Report.openSpan({ lastT = base, span = { start = base, state = "active" } }) == nil)
+
+    -- Daily files on disk: report, open span and export
+    local logFolder = os.tmpname()
+    os.remove(logFolder)
+    utils.createDirectory(logFolder)
+    local dayOne, dayTwo = { Core.TIME_HEADER }, { Core.TIME_HEADER }
+    for index, line in ipairs(timeLines) do
+        local target = index <= 5 and dayOne or dayTwo
+        target[#target + 1] = line
+    end
+    Core.writeFileAtomic(utils.joinPath(logFolder, "2026-03-10_time.csv"), table.concat(dayOne, "\n") .. "\n")
+    Core.writeFileAtomic(utils.joinPath(logFolder, "2026-03-11_time.csv"), table.concat(dayTwo, "\n") .. "\n")
+
+    local fromDisk = Report.loadReport(logFolder, nil, nil, nil)
+    check("report from daily files", fromDisk ~= nil and fromDisk.days == 2 and fromDisk.rows == 7
+        and fromDisk.total.active == 18000 and fromDisk.openSeconds == 0, fromDisk and fromDisk.rows)
+    local oneDay = Report.loadReport(logFolder, "2026-03-10", "2026-03-10", openJournal)
+    check("a range reads its own days, plus the open span inside it", oneDay ~= nil and oneDay.days == 1
+        and oneDay.total.active == 10800 + 600 and oneDay.openSeconds == 600, oneDay and oneDay.total.active)
+    local otherDay = Report.loadReport(logFolder, "2026-03-11", "2026-03-11", openJournal)
+    check("an open span outside the range is left out", otherDay ~= nil and otherDay.total.active == 7200
+        and otherDay.openSeconds == 0)
+    local nowhere = Report.loadReport(logFolder .. "_missing", nil, nil, nil)
+    check("a log folder that does not exist yet is an empty report", nowhere ~= nil and nowhere.rows == 0
+        and #nowhere.cells == 0)
+
+    -- The day each project was started, from the whole log folder
+    local starts = Report.projectStartDays(logFolder)
+    check("start days come from the daily files", starts["Acme, Spring"] == "2026-03-10"
+        and starts["Other"] == "2026-03-11", tostring(starts["Other"]))
+    check("no log folder, no start days", next(Report.projectStartDays(logFolder .. "_missing")) == nil)
+    local startFolder = logFolder .. "_starts"
+    utils.createDirectory(startFolder)
+    Core.writeFileAtomic(utils.joinPath(startFolder, "2026-02-01_time.csv"), table.concat({ Core.TIME_HEADER,
+        Core.csvLine({ "2026-02-01", "s", "e", 600, "away", "Late", "", "edit", "id", "change" }),
+        Core.csvLine({ "2026-02-01", "s", "e", 600, "idle", "Never", "", "edit", "id", "change" }),
+    }, "\n") .. "\n")
+    Core.writeFileAtomic(utils.joinPath(startFolder, "2026-02-03_time.csv"), table.concat({ Core.TIME_HEADER,
+        Core.csvLine({ "2026-02-03", "s", "e", 600, "render", "Late", "", "deliver", "id", "change" }),
+        Core.csvLine({ "2026-02-03", "s", "e", 600, "away", "Never", "", "edit", "id", "change" }),
+    }, "\n") .. "\n")
+    local lateStarts = Report.projectStartDays(startFolder)
+    check("a project starts on its first day of work, not the day it was first opened",
+        lateStarts["Late"] == "2026-02-03", tostring(lateStarts["Late"]))
+    check("a project never worked on starts on its first logged day", lateStarts["Never"] == "2026-02-01",
+        tostring(lateStarts["Never"]))
+    os.remove(utils.joinPath(startFolder, "2026-02-01_time.csv"))
+    os.remove(utils.joinPath(startFolder, "2026-02-03_time.csv"))
+    os.remove(startFolder)
+
+    -- What the Export page says a period holds
+    local preview = Report.exportPreview(logFolder, "all", base)
+    check("the export preview: range, days, projects and hours", preview ~= nil and preview.from == "2026-03-10"
+        and preview.to == "2026-03-11" and preview.days == 2 and preview.projects == 2
+        and preview.total.active == 18000 and preview.total.render == 900 and preview.renders == 0,
+        preview and preview.days)
+    local monthPreview = Report.exportPreview(logFolder, "this_month", base)
+    check("a bounded period previews its own range", monthPreview ~= nil and monthPreview.from == "2026-03-01"
+        and monthPreview.to == "2026-03-31" and monthPreview.days == 2, monthPreview and monthPreview.from)
+    check("an empty period has no preview", Report.exportPreview(logFolder, "today", base + 30 * 86400) == nil)
+
+    -- Export into a chosen folder, outside the log folder
+    local exportDir = logFolder .. "_export"
+    check("nothing to export is known before a folder is chosen",
+        Report.exportSources(logFolder, "today", base + 30 * 86400) == nil
+        and Report.exportSources(logFolder .. "_missing", "all", base) == nil
+        and Report.exportSources(logFolder, "all", base) ~= nil)
+    check("export of a period without logs writes nothing",
+        Report.runExport(logFolder, exportDir, "today", base + 30 * 86400) == nil
+        and not utils.directoryExists(exportDir))
+    local exported, exportErr = Report.runExport(logFolder, exportDir, "all", base)
+    local exportedSummary = Core.readFile(utils.joinPath(exportDir, "time_summary_all.csv")) or ""
+    local exportedRows = Core.readFile(utils.joinPath(exportDir, "time_rows_all.csv")) or ""
+    check("export writes the summary and the rows into the chosen folder", exported ~= nil
+        and exported.dir == exportDir and exported.timeRows == 7
+        and exported.days == 2 and #exported.files == 2 and exportedSummary == summaryText
+        and exportedRows == Core.TIME_HEADER .. "\n" .. table.concat(timeLines, "\n") .. "\n", exportErr)
+    check("export leaves the log folder alone",
+        not utils.directoryExists(utils.joinPath(logFolder, CONFIG.EXPORT_FOLDER))
+        and Report.loadReport(logFolder, nil, nil, nil).rows == 7)
+
+    for _, name in ipairs({ "time_summary_all.csv", "time_rows_all.csv" }) do
+        os.remove(utils.joinPath(exportDir, name))
+    end
+    os.remove(exportDir)
+    os.remove(utils.joinPath(logFolder, "2026-03-10_time.csv"))
+    os.remove(utils.joinPath(logFolder, "2026-03-11_time.csv"))
+    os.remove(logFolder)
+    check("the test folders are cleaned up", not utils.directoryExists(logFolder)
+        and not utils.directoryExists(exportDir) and not utils.directoryExists(startFolder))
+
+    -- Deleting time: rows leave the daily files and are kept in Deleted
+    local function aTimeRow(date, seconds, state, project, timeline)
+        return Core.csvLine({ date, "s", "e", seconds, state, project, timeline, "edit", "id", "change" })
+    end
+    local function aRenderRow(date, project, timeline)
+        return Core.csvLine({ date, "s", "e", 60, "Complete", project, timeline, "job", "/out/a.mov", "preset",
+            "mov", "h264", "1920x1080", "25", "", "", "id" })
+    end
+    local function fileOf(header, lines)
+        return header .. "\n" .. table.concat(lines, "\n") .. "\n"
+    end
+    local keepName = 'Keep, "A"'    -- a name that needs quoting in a CSV
+    local febJunk, febKeep = aTimeRow("2026-02-27", 600, "active", "Junk", "T1"),
+        aTimeRow("2026-02-27", 300, "active", keepName, "Main")
+    local junkOne, junkTwo = aTimeRow("2026-03-10", 1200, "active", "Junk", "T1"),
+        aTimeRow("2026-03-10", 100, "idle", "Junk", "T2")
+    local keepMain, keepScratch = aTimeRow("2026-03-10", 700, "active", keepName, "Main"),
+        aTimeRow("2026-03-10", 50, "away", keepName, "Scratch")
+    local keepNamedJunk = aTimeRow("2026-03-10", 30, "active", keepName, "Junk")  -- a timeline named like a project
+    local tornRow = "2026-03-10,s,e,40,active,Junk"     -- cut short after the project: the Hours page counts it
+    local tornLine = "2026-03-10,s,e"                   -- cut short before the seconds: no row at all
+    local junkAlone = aTimeRow("2026-03-11", 900, "render", "Junk", "T1")
+    local junkRender, keepRender = aRenderRow("2026-03-10", "Junk", "T1"), aRenderRow("2026-03-10", keepName, "Main")
+
+    local delFolder = os.tmpname()
+    os.remove(delFolder)
+    utils.createDirectory(delFolder)
+    local keptFolder = Report.deletedDir(delFolder)
+    local febFile, marFile = fileOf(Core.TIME_HEADER, { febJunk, febKeep }),
+        fileOf(Core.TIME_HEADER, { junkOne, keepMain, junkTwo, keepScratch, keepNamedJunk, tornLine, tornRow })
+    Core.writeFileAtomic(utils.joinPath(delFolder, "2026-02-27_time.csv"), febFile)
+    Core.writeFileAtomic(utils.joinPath(delFolder, "2026-03-10_time.csv"), marFile)
+    Core.writeFileAtomic(utils.joinPath(delFolder, "2026-03-11_time.csv"), fileOf(Core.TIME_HEADER, { junkAlone }))
+    Core.writeFileAtomic(utils.joinPath(delFolder, "2026-03-10_renders.csv"), fileOf(Core.RENDER_HEADER, { junkRender, keepRender }))
+
+    local noTargets = { projects = { Missing = true }, timelines = { Junk = { Missing = true } } }
+    local untouched, untouchedErr = Report.deleteLoggedTime(delFolder, nil, nil, noTargets)
+    check("deleting something that is not there changes nothing", untouchedErr == nil and untouched.rows == 0
+        and untouched.files == 0 and Core.readFile(utils.joinPath(delFolder, "2026-03-10_time.csv")) == marFile
+        and not utils.directoryExists(keptFolder), untouchedErr)
+
+    local junkTargets = { projects = { Junk = true }, timelines = {} }
+    local gone, goneErr = Report.deleteLoggedTime(delFolder, "2026-03-01", "2026-03-31", junkTargets)
+    check("a deleted project: its time rows and render rows in the period, counted by state",
+        goneErr == nil and gone.rows == 4 and gone.renderRows == 1 and gone.files == 3
+        and gone.seconds.active == 1240 and gone.seconds.idle == 100 and gone.seconds.render == 900
+        and Report.loggedSeconds(gone.seconds) == 2240, goneErr or gone.rows)
+    check("the other rows stay as the text they were, in their order, a line that is no row among them",
+        Core.readFile(utils.joinPath(delFolder, "2026-03-10_time.csv"))
+            == fileOf(Core.TIME_HEADER, { keepMain, keepScratch, keepNamedJunk, tornLine })
+        and Core.readFile(utils.joinPath(delFolder, "2026-03-10_renders.csv")) == fileOf(Core.RENDER_HEADER, { keepRender }))
+    check("days outside the period are not touched",
+        Core.readFile(utils.joinPath(delFolder, "2026-02-27_time.csv")) == febFile)
+    check("a daily file left without rows is removed",
+        not utils.fileExists(utils.joinPath(delFolder, "2026-03-11_time.csv")))
+    check("deleted rows are kept in the Deleted folder, in files named like the daily ones",
+        Core.readFile(utils.joinPath(keptFolder, "2026-03-10_time.csv")) == fileOf(Core.TIME_HEADER, { junkOne, junkTwo, tornRow })
+        and Core.readFile(utils.joinPath(keptFolder, "2026-03-11_time.csv")) == fileOf(Core.TIME_HEADER, { junkAlone })
+        and Core.readFile(utils.joinPath(keptFolder, "2026-03-10_renders.csv")) == fileOf(Core.RENDER_HEADER, { junkRender }))
+    local afterDelete = Report.loadReport(delFolder, nil, nil, nil)
+    check("the Hours page and exports never read the Deleted folder", afterDelete ~= nil and afterDelete.days == 2
+        and afterDelete.total.active == 600 + 300 + 700 + 30 and afterDelete.total.render == nil
+        and Report.exportPreview(delFolder, "all", base).days == 2, afterDelete and afterDelete.total.active)
+
+    local scratchTargets = { projects = {}, timelines = { [keepName] = { Scratch = true } } }
+    local oneTimeline, timelineErr = Report.deleteLoggedTime(delFolder, nil, nil, scratchTargets)
+    check("a deleted timeline takes only its own time out of its project", timelineErr == nil
+        and oneTimeline.rows == 1 and oneTimeline.seconds.away == 50 and oneTimeline.renderRows == 0
+        and Core.readFile(utils.joinPath(delFolder, "2026-03-10_time.csv"))
+            == fileOf(Core.TIME_HEADER, { keepMain, keepNamedJunk, tornLine }), timelineErr)
+    check("a second delete adds to the same file in Deleted, under its one header",
+        Core.readFile(utils.joinPath(keptFolder, "2026-03-10_time.csv"))
+            == fileOf(Core.TIME_HEADER, { junkOne, junkTwo, tornRow, keepScratch }))
+    local noProject = { projects = { [""] = true }, timelines = {} }
+    check("time with no project can be a target, a line that is no row never is",
+        Report.isDeleteTarget(noProject, Core.parseCsvLine(aTimeRow("2026-03-10", 5, "active", "", "")), "time")
+        and not Report.isDeleteTarget(noProject, Core.parseCsvLine(tornLine), "time")
+        and not Report.isDeleteTarget(noProject, Core.parseCsvLine("2026-03-10,s,e,60,Complete"), "renders")
+        and Report.isDeleteTarget(noProject, Core.parseCsvLine(aRenderRow("2026-03-10", "", "")), "renders"))
+    check("a timeline named like a deleted project is not that project",
+        not Report.isDeleteTarget(junkTargets, Core.parseCsvLine(keepNamedJunk), "time")
+        and Report.isDeleteTarget({ projects = {}, timelines = { [keepName] = { Junk = true } } },
+            Core.parseCsvLine(keepNamedJunk), "time"))
+
+    -- No room for the kept rows: the daily file must stay whole
+    local blockedFolder = delFolder .. "_blocked"
+    utils.createDirectory(blockedFolder)
+    Core.writeFileAtomic(utils.joinPath(blockedFolder, "2026-03-10_time.csv"), marFile)
+    Core.writeFileAtomic(Report.deletedDir(blockedFolder), "a file where the folder should be")
+    local blocked, blockedErr = Report.deleteLoggedTime(blockedFolder, nil, nil, junkTargets)
+    check("rows that cannot be kept are not deleted", blockedErr ~= nil and blocked.rows == 0
+        and Core.readFile(utils.joinPath(blockedFolder, "2026-03-10_time.csv")) == marFile, blockedErr)
+
+    for _, name in ipairs({ "2026-03-10_time.csv", "2026-03-11_time.csv", "2026-03-10_renders.csv" }) do
+        os.remove(utils.joinPath(keptFolder, name))
+    end
+    os.remove(keptFolder)
+    for _, name in ipairs({ "2026-02-27_time.csv", "2026-03-10_time.csv", "2026-03-10_renders.csv" }) do
+        os.remove(utils.joinPath(delFolder, name))
+    end
+    os.remove(delFolder)
+    os.remove(utils.joinPath(blockedFolder, "2026-03-10_time.csv"))
+    os.remove(Report.deletedDir(blockedFolder))
+    os.remove(blockedFolder)
+    check("the delete test folders are cleaned up", not utils.directoryExists(delFolder)
+        and not utils.directoryExists(blockedFolder))
+
+    -- The warning before a delete
+    local oneProject = { { label = "Junk", project = "Junk", seconds = { active = 3600, idle = 600 } } }
+    check("the warning names one project, its hours and the period",
+        Dialog.deleteWarningText(oneProject, "This month", false) == "Junk\nThis month: 1h 10m logged, 1h 00m of it work.\n\n"
+            .. "Kept in the Deleted folder.",
+        Dialog.deleteWarningText(oneProject, "This month", false))
+    local longName = { { label = "AB012_260303_SpringOutdoorCampaign_Master", project = "x", seconds = { active = 60 } } }
+    local longText = Dialog.deleteWarningText(longName, "Today", true)
+    check("one long name is cut to a line of the dialog, and the open project is called out without its name",
+        longText == "AB012_260303_S...ampaign_Master\nToday: 1m logged, all of it work.\n\n"
+            .. "Kept in the Deleted folder.\nIt is open in Resolve and starts logging again from zero."
+        and #longText:match("^[^\n]*") <= 32, longText)
+    local several = { oneProject[1] }
+    for index = 1, 7 do
+        several[#several + 1] = { label = "Job / Cut " .. index, project = "Job", timeline = "Cut " .. index,
+            seconds = { away = 60 } }
+    end
+    local severalText, severalSeconds = Dialog.deleteWarningText(several, "All time", true)
+    check("several rows: counted and never named, the open one called out",
+        severalText == "1 project and 7 timelines, all time\n1h 17m logged, 1h 00m of it work.\n\n"
+            .. "Kept in the Deleted folder.\nOne of them is open in Resolve and starts logging again from zero."
+        and severalSeconds == 4620, severalText)
+    local eight = {}
+    for index = 1, 8 do
+        eight[index] = { label = "AB0" .. index .. "_A_Long_Project_Name_That_Would_Break_In_Two", project = "P" .. index,
+            seconds = { active = 150, away = 495 } }
+    end
+    local eightText = Dialog.deleteWarningText(eight, "All time", false)
+    local _, eightBreaks = eightText:gsub("\n", "")
+    check("eight projects take the same four lines as two",
+        eightText == "8 projects, all time\n1h 26m logged, 20m of it work.\n\nKept in the Deleted folder."
+        and eightBreaks == 3, eightText)
+    check("the warning says when none or all of the time is work",
+        Dialog.deleteWarningText({ several[2] }, "Today", false):find("Today: 1m logged, none of it work.", 1, true) ~= nil
+        and Dialog.deleteWarningText({ { label = "A", seconds = { render = 120 } } }, "Today", false)
+            :find("2m logged, all of it work.", 1, true) ~= nil)
+
+    -- What a selection takes
+    local rowA = { key = "A", label = "A", seconds = { active = 100 }, children = {
+        { key = "A", label = "A", seconds = { active = 60 }, kind = "timeline" },
+        { key = "", label = "(no timeline)", seconds = { active = 40 }, kind = "timeline" },
+    } }
+    local rowNone = { key = "", label = "(no project)", seconds = { idle = 5 }, children = {
+        { key = "Cut", label = "Cut", seconds = { idle = 5 }, kind = "timeline" },
+    } }
+    local restRow = { label = "More projects (3)", seconds = {}, children = {} }
+    local mixed = Dialog.pickDeleteTargets({
+        { row = rowNone, rowIndex = 2, child = rowNone.children[1], childIndex = 1 },
+        { row = rowA, rowIndex = 1, child = rowA.children[1], childIndex = 1 },
+        { row = rowA, rowIndex = 1 },
+        { row = restRow, rowIndex = 3 },
+    })
+    check("a selection in table order: a project covers its own timelines, a folded row is left alone",
+        mixed.targets.projects.A == true and mixed.targets.timelines.A == nil
+        and mixed.targets.timelines[""].Cut == true and #mixed.list == 2 and mixed.list[1].label == "A"
+        and mixed.list[1].timeline == nil and mixed.list[2].label == "(no project) / Cut"
+        and mixed.list[2].timeline == "Cut" and mixed.folded == 1, #mixed.list)
+    local timelineOnly = Dialog.pickDeleteTargets({ { row = rowA, rowIndex = 1, child = rowA.children[1], childIndex = 1 } })
+    check("a timeline named like its project takes the timeline, not the project",
+        timelineOnly.targets.projects.A == nil and timelineOnly.targets.timelines.A.A == true
+        and #timelineOnly.list == 1 and timelineOnly.list[1].label == "A / A")
+    local unnamed = Dialog.pickDeleteTargets({ { row = rowA, rowIndex = 1, child = rowA.children[2], childIndex = 2 } })
+    check("time with no timeline can be taken on its own", unnamed.targets.timelines.A[""] == true
+        and unnamed.list[1].timeline == "")
+
+    -- The whole delete as the window runs it, here with logging off
+    local runFolder = os.tmpname()
+    os.remove(runFolder)
+    utils.createDirectory(runFolder)
+    local runDay = utils.joinPath(runFolder, "2026-03-10_time.csv")
+    Core.writeFileAtomic(runDay, marFile)
+    local noLogger = {
+        dataDir = runFolder .. "_data", heartbeat = runFolder .. "_data/time_tracker_heartbeat",
+        journal = runFolder .. "_data/time_tracker_state.json", stop = runFolder .. "_data/time_tracker_stop",
+        log = runFolder .. "_window.log",
+    }
+    local runHook = runFolder .. "_hook"
+    local junkPlaced = { { row = { key = "Junk", label = "Junk", seconds = { active = 1240, idle = 100 },
+        children = {} }, rowIndex = 1 } }
+    local function neverAsked()
+        error("the warning was shown")
+    end
+    local askedText = nil
+    local cancelled = Dialog.deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", junkPlaced, function(text)
+        askedText = text
+        return false
+    end)
+    check("a cancelled delete touches nothing",
+        tostring(askedText):find("Junk\nAll time: 22m logged, 20m of it work.", 1, true) == 1
+        and next(cancelled) == nil and Core.readFile(runDay) == marFile, askedText)
+    local confirmedRun = Dialog.deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", junkPlaced,
+        function() return true end)
+    check("a confirmed delete takes the time and says how much", confirmedRun.changed == true
+        and confirmedRun.note == "Deleted 22m. The rows are in the Deleted folder." and #confirmedRun.problems == 0
+        and Core.readFile(runDay) == fileOf(Core.TIME_HEADER, { keepMain, keepScratch, keepNamedJunk, tornLine })
+        and not utils.fileExists(noLogger.stop), confirmedRun.note)
+    local repeated = Dialog.deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", junkPlaced,
+        function() return true end)
+    check("time that is no longer in the files: said so, no error",
+        repeated.note == "Nothing was deleted: that time was not in the log files." and #repeated.problems == 0)
+    local foldedOnly = Dialog.deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time",
+        { { row = restRow, rowIndex = 1 } }, neverAsked)
+    check("a folded row alone gets a hint and no warning", not foldedOnly.changed
+        and foldedOnly.note == "That row stands for several projects and cannot be deleted as one.")
+    check("nothing selected, nothing said",
+        next(Dialog.deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", {}, neverAsked)) == nil)
+
+    local otherData = runFolder .. "_other"
+    utils.createDirectory(otherData)
+    Core.writeFileAtomic(runHook, Logger.buildHookContent({
+        scriptPath = otherData .. "/time_tracker.lua", dataDir = otherData,
+        heartbeat = otherData .. "/time_tracker_heartbeat", lock = otherData .. "/time_tracker.lock",
+        bootLog = otherData .. "/time_tracker_boot.log",
+    }, runHook))
+    local keepPlaced = { { row = { key = keepName, label = keepName, seconds = { active = 730 }, children = {} },
+        rowIndex = 1 } }
+    local refusedRun = Dialog.deletePlaced(noLogger, runHook, runFolder, nil, nil, "All time", keepPlaced, neverAsked)
+    check("logging from another copy: refused before anything is asked or touched", refusedRun.refused ~= nil
+        and not refusedRun.changed
+        and Core.readFile(runDay) == fileOf(Core.TIME_HEADER, { keepMain, keepScratch, keepNamedJunk, tornLine }))
+
+    local windowLog = Core.readFile(noLogger.log) or ""
+    check("the log keeps what the window was asked to delete and what came of it",
+        windowLog:find("  Window: delete cancelled: Junk\n", 1, true) ~= nil
+        and windowLog:find("  Window: deleted 22m from all time, 3 time row(s) and 0 render row(s) in 1 file(s): Junk\n",
+            1, true) ~= nil
+        and windowLog:find("  Window: deleted nothing from all time, 0 time row(s)", 1, true) ~= nil
+        and windowLog:find("  Window: delete refused, logging runs from another copy: " .. keepName .. "\n", 1, true)
+            ~= nil, windowLog)
+    Dialog.logFromWindow({}, "no log file named: nothing written, nothing raised")
+    os.remove(noLogger.log)
+    os.remove(runHook)
+    os.remove(otherData)
+    os.remove(utils.joinPath(Report.deletedDir(runFolder), "2026-03-10_time.csv"))
+    os.remove(Report.deletedDir(runFolder))
+    os.remove(runDay)
+    os.remove(runFolder)
+    check("the delete run folders are cleaned up", not utils.directoryExists(runFolder)
+        and not utils.directoryExists(otherData) and not utils.fileExists(runHook))
+
+    -- Merging: rows take one project name, the rows as they were are kept
+    local quotedOld = 'Old, "Name" 2'   -- an old name that needs quoting
+    local oldFeb = aTimeRow("2026-02-27", 600, "active", "Old Name", "T1")
+    local oldMar = aTimeRow("2026-03-10", 100, "idle", quotedOld, "T2")
+    local newMar = aTimeRow("2026-03-10", 700, "active", "New Name", "T1")
+    local otherMar = aTimeRow("2026-03-10", 50, "away", keepName, "Scratch")
+    local oldRender = aRenderRow("2026-03-10", "Old Name", "T1")
+    local mergeFolder = os.tmpname()
+    os.remove(mergeFolder)
+    utils.createDirectory(mergeFolder)
+    local mergeKept = Report.mergedDir(mergeFolder)
+    local mergeFeb = utils.joinPath(mergeFolder, "2026-02-27_time.csv")
+    local mergeMar = utils.joinPath(mergeFolder, "2026-03-10_time.csv")
+    local mergeRenders = utils.joinPath(mergeFolder, "2026-03-10_renders.csv")
+    Core.writeFileAtomic(mergeFeb, fileOf(Core.TIME_HEADER, { oldFeb }))
+    Core.writeFileAtomic(mergeMar, fileOf(Core.TIME_HEADER, { oldMar, newMar, otherMar, tornLine }))
+    Core.writeFileAtomic(mergeRenders, fileOf(Core.RENDER_HEADER, { oldRender, keepRender }))
+    local oneRecord = { "Old Name", quotedOld, "New Name" }
+
+    check("the name logged last is the one in the latest row",
+        Report.latestProject(mergeFolder, oneRecord, nil) == "New Name"
+        and Report.latestProject(mergeFolder, { "Old Name", quotedOld }, nil) == quotedOld,
+        Report.latestProject(mergeFolder, oneRecord, nil))
+    check("the project the logger is in right now counts as the latest; names never logged fall back to the first",
+        Report.latestProject(mergeFolder, oneRecord, { lastT = base + 600,
+            span = { start = base, state = "active", project = "Old Name", timeline = "T", page = "edit" } }) == "Old Name"
+        and Report.latestProject(mergeFolder, { "Never", "Logged" }, nil) == "Never")
+
+    local merged, mergeErr = Report.mergeLoggedTime(mergeFolder, oneRecord, "New Name")
+    check("a merge renames the other names' time rows and render rows, in every daily file",
+        mergeErr == nil and merged.rows == 2 and merged.renderRows == 1 and merged.files == 3
+        and merged.seconds.active == 600 and merged.seconds.idle == 100, mergeErr or merged.rows)
+    check("renamed rows keep their place and all but the name; the other rows keep their exact text",
+        Core.readFile(mergeFeb) == fileOf(Core.TIME_HEADER, { aTimeRow("2026-02-27", 600, "active", "New Name", "T1") })
+        and Core.readFile(mergeMar) == fileOf(Core.TIME_HEADER,
+            { aTimeRow("2026-03-10", 100, "idle", "New Name", "T2"), newMar, otherMar, tornLine })
+        and Core.readFile(mergeRenders) == fileOf(Core.RENDER_HEADER, { aRenderRow("2026-03-10", "New Name", "T1"), keepRender }),
+        Core.readFile(mergeMar))
+    check("the rows as they were are kept in the Merged folder, in files named like the daily ones",
+        Core.readFile(utils.joinPath(mergeKept, "2026-02-27_time.csv")) == fileOf(Core.TIME_HEADER, { oldFeb })
+        and Core.readFile(utils.joinPath(mergeKept, "2026-03-10_time.csv")) == fileOf(Core.TIME_HEADER, { oldMar })
+        and Core.readFile(utils.joinPath(mergeKept, "2026-03-10_renders.csv")) == fileOf(Core.RENDER_HEADER, { oldRender }))
+    local afterMerge = Report.reportView(Report.loadReport(mergeFolder, nil, nil, nil), "project")
+    check("the merged project is one record, from its first day on, and Merged is never read",
+        #afterMerge.rows == 2 and afterMerge.rows[1].key == "New Name" and afterMerge.rows[1].seconds.active == 1300
+        and afterMerge.rows[1].seconds.idle == 100 and afterMerge.rows[1].first == "2026-02-27", #afterMerge.rows)
+
+    local again, againErr = Report.mergeLoggedTime(mergeFolder, { "New Name", keepName }, keepName)
+    check("a name that needs quoting goes in as a CSV field, and a second merge adds to the Merged files",
+        againErr == nil and again.rows == 3 and again.renderRows == 1
+        and Core.readFile(mergeMar) == fileOf(Core.TIME_HEADER, { aTimeRow("2026-03-10", 100, "idle", keepName, "T2"),
+            aTimeRow("2026-03-10", 700, "active", keepName, "T1"), otherMar, tornLine })
+        and Core.readFile(utils.joinPath(mergeKept, "2026-03-10_time.csv")) == fileOf(Core.TIME_HEADER,
+            { oldMar, aTimeRow("2026-03-10", 100, "idle", "New Name", "T2"), newMar }), againErr or again.rows)
+    check("names without rows are nothing to merge",
+        (Report.mergeLoggedTime(mergeFolder, { "Nobody", "No one" }, "Nobody")).files == 0)
+    check("the merge dialog counts the projects and says where their rows are kept",
+        Dialog.mergeWarningText({ "A", "B" }) == "2 projects become one, in every period.\n\n"
+            .. "The rows as they were are kept in the Merged folder.",
+        Dialog.mergeWarningText({ "A", "B" }))
+
+    -- The whole merge as the window runs it, with logging off
+    local mergePaths = {
+        dataDir = mergeFolder .. "_data", heartbeat = mergeFolder .. "_data/time_tracker_heartbeat",
+        journal = mergeFolder .. "_data/time_tracker_state.json", stop = mergeFolder .. "_data/time_tracker_stop",
+        log = mergeFolder .. "_window.log",
+    }
+    local mergeHook = mergeFolder .. "_hook"
+    local function projectPlace(name, index)
+        return { row = { key = name, label = name, seconds = {}, children = {} }, rowIndex = index }
+    end
+    local twoPlaced = {
+        projectPlace(keepName, 2), projectPlace("Extra", 1),
+        { row = restRow, rowIndex = 3 },
+        { row = rowA, rowIndex = 4, child = rowA.children[1], childIndex = 1 },
+    }
+    local mergeText, mergeDefault = nil, nil
+    local cancelledMerge = Dialog.mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, function(text, name)
+        mergeText, mergeDefault = text, name
+        return nil
+    end)
+    check("the merge dialog opens with the name logged last; cancelled, nothing changes",
+        next(cancelledMerge) == nil and mergeDefault == keepName
+        and tostring(mergeText):find("2 projects become one, in every period.\n", 1, true) == 1
+        and (Core.readFile(mergeMar) or ""):find("Final", 1, true) == nil, mergeDefault)
+    local unnamedMerge = Dialog.mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, function() return "   " end)
+    check("no name typed, nothing merged", not unnamedMerge.changed
+        and unnamedMerge.note == "Type the name to merge under. Nothing was merged.")
+    local mergedRun = Dialog.mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, function() return "  Final\tCut " end)
+    check("a typed name is tidied and every selected project goes under it", mergedRun.changed == true
+        and #mergedRun.problems == 0
+        and mergedRun.note == "Merged 2 projects into Final Cut. The rows as they were are in the Merged folder."
+        and Core.readFile(mergeFeb) == fileOf(Core.TIME_HEADER, { aTimeRow("2026-02-27", 600, "active", "Final Cut", "T1") })
+        and not utils.fileExists(mergePaths.stop), mergedRun.note)
+    check("one project, with timelines and folded rows around it, is nothing to merge",
+        Dialog.mergePlaced(mergePaths, mergeHook, mergeFolder, { twoPlaced[1], twoPlaced[3], twoPlaced[4] }, neverAsked).note
+            == "Select two or more projects to merge.")
+
+    local mergeOther = mergeFolder .. "_other"
+    utils.createDirectory(mergeOther)
+    Core.writeFileAtomic(mergeHook, Logger.buildHookContent({
+        scriptPath = mergeOther .. "/time_tracker.lua", dataDir = mergeOther,
+        heartbeat = mergeOther .. "/time_tracker_heartbeat", lock = mergeOther .. "/time_tracker.lock",
+        bootLog = mergeOther .. "/time_tracker_boot.log",
+    }, mergeHook))
+    check("logging from another copy: the merge is refused before anything is asked",
+        Dialog.mergePlaced(mergePaths, mergeHook, mergeFolder, twoPlaced, neverAsked).refused ~= nil)
+    local mergeLog = Core.readFile(mergePaths.log) or ""
+    check("the log keeps what was merged into what",
+        mergeLog:find("  Window: merge cancelled: Extra, " .. keepName .. "\n", 1, true) ~= nil
+        and mergeLog:find("  Window: merged into Final Cut, 4 time row(s) and 2 render row(s) in 3 file(s): Extra, "
+            .. keepName .. "\n", 1, true) ~= nil
+        and mergeLog:find("  Window: merge refused, logging runs from another copy: ", 1, true) ~= nil, mergeLog)
+
+    os.remove(mergePaths.log)
+    os.remove(mergeHook)
+    os.remove(mergeOther)
+    for _, name in ipairs({ "2026-02-27_time.csv", "2026-03-10_time.csv", "2026-03-10_renders.csv" }) do
+        os.remove(utils.joinPath(mergeKept, name))
+        os.remove(utils.joinPath(mergeFolder, name))
+    end
+    os.remove(mergeKept)
+    os.remove(mergeFolder)
+    check("the merge test folders are cleaned up", not utils.directoryExists(mergeFolder)
+        and not utils.directoryExists(mergeOther) and not utils.fileExists(mergeHook))
+
+    -- The stop file: a stop stays, a pause runs out
+    local stopFile = os.tmpname()
+    local stopPaths = { stop = stopFile }
+    local function stopFileWith(text)
+        Core.writeFileAtomic(stopFile, text)
+        return Logger.stopRequest(stopPaths)
+    end
+    check("a stop is a stop however old it is", stopFileWith("100\n") == "stop" and Core.readFile(stopFile) ~= nil
+        and stopFileWith("") == "stop")
+    check("a fresh pause is a pause", stopFileWith(os.time() .. " pause\n") == "pause"
+        and Core.readFile(stopFile) ~= nil)
+    check("a pause left behind runs out and is cleared",
+        stopFileWith((os.time() - CONFIG.PAUSE_EXPIRES_S - 5) .. " pause\n") == nil and Core.readFile(stopFile) == nil)
+    check("no stop file, nothing asked", Logger.stopRequest(stopPaths) == nil)
+    os.remove(stopFile)
+
+    checkPauseAndColumns(check)
+    checkPagesAndShares(check)
+    if WIN then
+        WIN.selfTest(check)
+    end
+    os.remove = plainRemove
+
+    print()
+    if failures == 0 then
+        utils.printSuccess(string.format("All %d checks passed", checks))
+    else
+        utils.printError(string.format("%d of %d checks failed", failures, checks))
+    end
+    return failures == 0
+end
+
+-- ============================================================================
+-- ENTRY POINTS (called by the entry script)
+-- ============================================================================
+
+-- Runs every check. True when all of them passed.
+function SelfTest.run(parts)
+    adopt(parts)
+    if WIN then
+        addHoldHelpers()
+        addWindowsChecks()
+    end
+    return runSelfTest()
+end
+
+-- The "holdlock" argument, Windows only: stands in for a logger that is
+-- alive and says nothing. Takes the mutex, keeps the file named by the
+-- second argument open if there is one, and stays until time_tracker_release
+-- appears in the data folder (a minute at most). P: the entry script's paths.
+function SelfTest.holdLock(parts, P)
+    adopt(parts)
+    if WIN and P and WIN.claim(P, 0) then
+        local kept = type(arg[2]) == "string" and arg[2] ~= "" and io.open(arg[2], "rb") or nil
+        local holding = io.open(P.dataDir .. "/time_tracker_holding", "wb")
+        if holding then
+            holding:close()
+        end
+        for _ = 1, 600 do
+            if utils.fileExists(P.dataDir .. "/time_tracker_release") then
+                break
+            end
+            utils.sleep(0.1)
+        end
+        if kept then
+            kept:close()
+        end
+        os.remove(P.dataDir .. "/time_tracker_holding")
+    end
+end
+
+return SelfTest
