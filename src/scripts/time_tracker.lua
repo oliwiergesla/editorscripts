@@ -1,7 +1,7 @@
 local SCRIPT_INFO = {
     NAME = "Time Tracker",
     VERSION = "0.1.0",
-    MIN_RESOLVE = "21.1",
+    MIN_RESOLVE = "21.0",
 }
 
 -- SPDX-License-Identifier: GPL-3.0-only
@@ -29,9 +29,9 @@ local SCRIPT_INFO = {
           with its share of the project's working time. Projects under a
           chosen number of minutes can be left out of the table
         - Deleting time: grouped by project, select projects or the
-          timelines under them and press Command-Delete. Their time in the
-          period shown leaves the logs and is kept in a Deleted folder
-          inside the log folder
+          timelines under them and press Command-Delete (Ctrl-Delete on
+          Windows). Their time in the period shown leaves the logs and is
+          kept in a Deleted folder inside the log folder
         - Merging projects: select two or more projects and click Merge to
           put all their time under one name, for a project that was renamed
           along the way. The rows as they were are kept in a Merged folder
@@ -73,10 +73,14 @@ local SCRIPT_INFO = {
         - Exports go to the folder chosen at export
         - Internal state lives in .data/ next to this script
           (time_tracker_state.json, _heartbeat, _session, .lock, .log,
-          _boot.log)
+          _boot.log). The lock file is the Mac's; on Windows a named
+          mutex does its job
 
     Limitations:
-        - macOS only for now
+        - macOS and Windows. Linux is not supported
+        - On Windows a logger that stops answering is never ended by this
+          script. The window says so, and the user ends it in Task Manager;
+          the next logger then picks up what it left
         - Quick Export renders are not in the render queue, so they are
           logged as one "Unlisted" render row
         - Time with no project open is not logged, and up to 15 seconds
@@ -122,6 +126,7 @@ local CONFIG = {
     POLL_S = 5,                     -- logger sample interval
     STOP_CHECK_S = 0.1,             -- between samples the logger looks for a stop or a pause this often
     PAUSE_CHECK_S = 0.05,           -- ...and while a pause lasts, both sides look this often
+    SILENT_WAIT_S = 2,              -- Windows: a logger with no fresh heartbeat gets this long to answer
     CHECKPOINT_S = 900,             -- flush an unchanged span to the CSV this often
     GAP_S = 120,                    -- unexplained hole between polls: credit nothing
     WAKE_INPUT_SLACK_S = 2,         -- input this close before a wake counts as "since the wake"
@@ -147,6 +152,9 @@ local CONFIG = {
     DELETED_FOLDER = "Deleted",             -- inside the log folder: where deleted rows are kept
     MERGED_FOLDER = "Merged",               -- inside the log folder: merged rows as they were before
     DIALOG_MAX_NAMES = 6,                   -- names in the log line of a delete or a merge before "and N more"
+
+    -- macOS, and Windows when its side of this script loaded (WIN)
+    UNSUPPORTED_MESSAGE = "Time Tracker works on macOS and Windows only.",
 }
 
 local SETTINGS_KEY = "timeTracker"
@@ -206,8 +214,8 @@ Rules that always hold:
   stretch of work that was split by a checkpoint or by midnight.
 - Time during sleep or after Resolve quit is not logged at all.
 - After the computer wakes, logging resumes at the first keyboard or mouse
-  input. macOS also wakes a sleeping computer briefly for background work;
-  those wakes are not logged.
+  input. A sleeping computer also wakes briefly by itself for background
+  work; those wakes are not logged.
 - Time with no project open (the Project Manager) is not logged.
 - Up to 15 seconds are not logged after switching projects.
 
@@ -287,6 +295,13 @@ local FUSCRIPT_MAC = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents
 local MODULES_SUFFIX = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Modules/Lua/?.lua"
 local RESOLVE_LOG_SUFFIX = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/logs/davinci_resolve.log"
 local SCRIPTS_SUFFIX = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/"
+-- (This file's main chunk sits at Lua's limit of 200 local variables. The
+-- built script wraps it in a function with four parameters of its own, so
+-- 196 top-level names are the most the source can have at its busiest
+-- point, near the end of the file; it has 195. That is why the Windows side
+-- lives in one table, WIN, and its paths are written out where they are
+-- used. A name too many and the built script does not load, although the
+-- source still does.)
 
 -- FuPLATFORM_* globals (behind utils.IS_*) are not guaranteed under bare
 -- fuscript, so fall back to sniffing the filesystem.
@@ -313,14 +328,26 @@ local function buildPaths()
     if not scriptPath then
         return nil, err
     end
+    local onWindows = detectOS() == "windows"
     local scriptDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
     local dataDir = os.getenv("TIME_TRACKER_DATA_DIR")
     if not dataDir or dataDir == "" then
         dataDir = scriptDir .. "/.data"
     end
+    if onWindows then
+        -- Forward slashes only: the startup hook carries this folder as
+        -- text and the window reads it back (hookDataDir), which a
+        -- backslash, doubled by %q, would break. Windows takes either.
+        dataDir = dataDir:gsub("\\", "/")
+    end
     local resolveLog = os.getenv("TIME_TRACKER_RESOLVE_LOG")
     if not resolveLog or resolveLog == "" then
-        resolveLog = (os.getenv("HOME") or "") .. RESOLVE_LOG_SUFFIX
+        if onWindows then
+            resolveLog = (os.getenv("APPDATA") or "")
+                .. "\\Blackmagic Design\\DaVinci Resolve\\Support\\logs\\davinci_resolve.log"
+        else
+            resolveLog = (os.getenv("HOME") or "") .. RESOLVE_LOG_SUFFIX
+        end
     end
     return {
         scriptPath = scriptPath,
@@ -385,6 +412,358 @@ local function shellCapture(command)
     local output = handle:read("*a")
     handle:close()
     return output
+end
+
+-- ============================================================================
+-- WINDOWS
+-- Everything the logger asks of the operating system, for Windows, through
+-- LuaJIT's ffi. No command is run for any of it: a console command started
+-- from a script shows a console window for a second and takes the focus,
+-- which the logger would then record as time away from Resolve.
+-- WIN is nil on every other platform.
+--
+-- "One logger at a time" is a named mutex. The logger takes it when it
+-- starts, and Windows lets go of it when that process ends, however it ends.
+-- The window uses the same mutex to tell a logger that is gone from one that
+-- is only silent, and holds it for as long as it changes the daily files.
+-- Nothing here ever ends a logger: one that stops answering is reported, and
+-- ending it is left to the user.
+-- ============================================================================
+
+local WIN = nil
+if detectOS() == "windows" then
+    local loaded, ffi = pcall(require, "ffi")
+    if loaded then
+        WIN = {}
+        local C = ffi.C
+        -- One declaration per call: a repeat in the same Lua state (the
+        -- startup hook declares two of these as well) then fails alone
+        for _, declaration in ipairs({
+            "typedef struct { unsigned int cbSize; unsigned long dwTime; } TT_LASTINPUTINFO;",
+            "typedef struct { unsigned long dwSize; unsigned long cntUsage; unsigned long th32ProcessID; "
+                .. "uintptr_t th32DefaultHeapID; unsigned long th32ModuleID; unsigned long cntThreads; "
+                .. "unsigned long th32ParentProcessID; long pcPriClassBase; unsigned long dwFlags; "
+                .. "char szExeFile[260]; } TT_PROCESSENTRY32;",
+            "int CreateProcessA(const char*, char*, void*, void*, int, unsigned long, void*, const char*, void*, void*);",
+            "int CloseHandle(void*);",
+            "unsigned long GetCurrentProcessId(void);",
+            "int ProcessIdToSessionId(unsigned long, unsigned long*);",
+            "void* CreateToolhelp32Snapshot(unsigned long, unsigned long);",
+            "int Process32First(void*, void*);",
+            "int Process32Next(void*, void*);",
+            "void* OpenProcess(unsigned long, int, unsigned long);",
+            "void* CreateMutexA(void*, int, const char*);",
+            "void* OpenMutexA(unsigned long, int, const char*);",
+            "int ReleaseMutex(void*);",
+            "unsigned long WaitForSingleObject(void*, unsigned long);",
+            "int GetLastInputInfo(void*);",
+            "unsigned long GetTickCount(void);",
+            "unsigned long long GetTickCount64(void);",
+            "int QueryUnbiasedInterruptTime(unsigned long long*);",
+            "void* GetForegroundWindow(void);",
+            "unsigned long GetWindowThreadProcessId(void*, unsigned long*);",
+            "int MoveFileExA(const char*, const char*, unsigned long);",
+            "int SetEnvironmentVariableA(const char*, const char*);",
+            "int RemoveDirectoryA(const char*);",
+            "int SHGetFolderPathA(void*, int, void*, unsigned long, char*);",
+        }) do
+            pcall(ffi.cdef, declaration)
+        end
+
+        function WIN.pid()
+            return tonumber(C.GetCurrentProcessId())
+        end
+
+        -- Set (or with nil, take away) an environment variable for the
+        -- processes this one starts. os.getenv here does not see it.
+        function WIN.setEnv(name, value)
+            C.SetEnvironmentVariableA(name, value)
+        end
+
+        -- Where fuscript.exe is, or nil when Resolve is not in its usual place
+        function WIN.fuscript()
+            for _, candidate in ipairs({
+                (os.getenv("PROGRAMFILES") or "C:\\Program Files") .. "\\Blackmagic Design\\DaVinci Resolve\\fuscript.exe",
+                "C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\fuscript.exe",
+            }) do
+                if utils.fileExists(candidate) then
+                    return candidate
+                end
+            end
+            return nil
+        end
+
+        -- The user's Documents folder, wherever Windows keeps it (OneDrive
+        -- can move it out of the profile folder)
+        function WIN.documents()
+            local ok, path = pcall(function()
+                local buffer = ffi.new("char[260]")
+                if ffi.load("shell32").SHGetFolderPathA(nil, 5, nil, 0, buffer) == 0 then  -- 5: CSIDL_PERSONAL
+                    return ffi.string(buffer)
+                end
+            end)
+            if ok and path and path ~= "" then
+                return path
+            end
+            return (os.getenv("USERPROFILE") or "") .. "\\Documents"
+        end
+
+        -- Put tmp in dest's place in one step. Unlike remove-then-rename, a
+        -- process ended halfway through leaves dest as it was or as it is to
+        -- be, never missing. While another program has dest open the call
+        -- fails and dest stays as it was. A reader of our own lets go within
+        -- milliseconds, so it is tried for a fifth of a second.
+        function WIN.replace(tmp, dest)
+            for attempt = 1, 10 do
+                if C.MoveFileExA(tmp, dest, 0x1 + 0x8) ~= 0 then  -- REPLACE_EXISTING, WRITE_THROUGH
+                    return true
+                end
+                if attempt < 10 then
+                    utils.sleep(0.02)
+                end
+            end
+            return false
+        end
+
+        -- utils.writeFileAtomic with WIN.replace as its last step: same
+        -- arguments, same results. Local to this script: the journal is
+        -- rewritten every few seconds for as long as Resolve is open, and the
+        -- daily files are the user's hours.
+        function WIN.writeFileAtomic(path, content)
+            local tmp = path .. ".editorscripts-tmp"
+            local file, openErr = io.open(tmp, "wb")
+            if not file then
+                return nil, openErr or ("Could not write " .. tmp)
+            end
+            local called, wrote, writeErr
+            if type(content) == "function" then
+                called, wrote, writeErr = pcall(content, file)
+            else
+                called, wrote, writeErr = pcall(file.write, file, content)
+            end
+            local closed, closeErr = file:close()
+            local err
+            if called and wrote and closed then
+                if WIN.replace(tmp, path) then
+                    return true
+                end
+                err = "Could not replace " .. path .. ": it is open in another program"
+            else
+                err = (not called and wrote) or writeErr or closeErr or "Incomplete write"
+            end
+            os.remove(tmp)
+            return nil, tostring(err)
+        end
+
+        -- os.remove, tried again for a moment: Windows refuses to remove a
+        -- file while the other side (logger or window) has it open
+        function WIN.remove(path)
+            for attempt = 1, 10 do
+                if os.remove(path) or not utils.fileExists(path) then
+                    return true
+                end
+                if attempt < 10 then
+                    utils.sleep(0.02)
+                end
+            end
+            return false
+        end
+
+        -- Remove an empty folder, which os.remove does on the Mac and not on
+        -- Windows (the self-test tidies up after itself with it)
+        function WIN.removeDir(path)
+            return C.RemoveDirectoryA(path) ~= 0
+        end
+
+        -- This copy's mutex. One per data folder, as the Mac has one lock
+        -- file per data folder, so two copies of the script never block each
+        -- other. "Local\": for this Windows session only.
+        function WIN.mutexName(P)
+            local text, hash = P.dataDir:lower():gsub("\\", "/"), 5381
+            for i = 1, #text do
+                hash = (hash * 33 + text:byte(i)) % 4294967296
+            end
+            return string.format("Local\\EditorScripts.TimeTracker.%08x", hash)
+        end
+
+        local owned = {}    -- mutex name -> its handle, while this process owns it
+
+        -- Take this copy's mutex, waiting up to waitSeconds for it (not at
+        -- all when left out). True when this process owns it afterwards: no
+        -- logger is alive then, and none can start until WIN.letGo.
+        function WIN.claim(P, waitSeconds)
+            local name = WIN.mutexName(P)
+            if owned[name] then
+                return true
+            end
+            local handle = C.CreateMutexA(nil, 0, name)
+            if handle == nil then
+                return false
+            end
+            local result = tonumber(C.WaitForSingleObject(handle, math.floor((waitSeconds or 0) * 1000)))
+            if result == 0 or result == 0x80 then   -- 0x80: its last owner ended without letting go
+                owned[name] = handle
+                return true
+            end
+            C.CloseHandle(handle)
+            return false
+        end
+
+        function WIN.letGo(P)
+            local name = WIN.mutexName(P)
+            if owned[name] then
+                C.ReleaseMutex(owned[name])
+                C.CloseHandle(owned[name])
+                owned[name] = nil
+            end
+        end
+
+        -- True while another process has this copy's mutex open: a logger
+        -- that is alive, whatever its heartbeat says. A look only: nothing
+        -- is taken, so it never gets in a starting logger's way.
+        function WIN.taken(P)
+            local name = WIN.mutexName(P)
+            if owned[name] then
+                return false
+            end
+            local handle = C.OpenMutexA(0x00100000, 0, name)    -- SYNCHRONIZE
+            if handle == nil then
+                return false
+            end
+            C.CloseHandle(handle)
+            return true
+        end
+
+        -- Start a command line as a process of its own, with no window.
+        -- The new process keeps this one's environment.
+        function WIN.start(commandLine)
+            local startup = ffi.new("char[104]")                 -- STARTUPINFOA, all zero
+            local sizeField = ffi.cast("unsigned long*", startup)
+            sizeField[0] = 104                                   -- but for its size, which comes first
+            local started = ffi.new("void*[3]")                  -- PROCESS_INFORMATION: two handles, two IDs
+            local buffer = ffi.new("char[?]", #commandLine + 1, commandLine)
+            if C.CreateProcessA(nil, buffer, nil, nil, 0, 0x08000000,  -- CREATE_NO_WINDOW
+                    nil, os.getenv("SystemRoot") or "C:\\", startup, started) == 0 then
+                return false
+            end
+            C.CloseHandle(started[1])
+            C.CloseHandle(started[0])
+            return true
+        end
+
+        -- The logger's command line, up to the seconds it may wait for the
+        -- mutex, which the caller adds. "child" stands for the Mac's
+        -- TIME_TRACKER_CHILD.
+        function WIN.loggerCommand(P, fuscriptPath)
+            return '"' .. fuscriptPath .. '" "' .. (P.scriptPath:gsub("/", "\\")) .. '" run child '
+        end
+
+        -- Seconds since the last keyboard or mouse input, from two readings
+        -- of Windows' millisecond tick, which is 32 bits wide and starts
+        -- again from zero every 49.7 days
+        function WIN.idleSeconds(tickNow, tickAtInput)
+            return math.floor(((tickNow - tickAtInput) % 4294967296) / 1000)
+        end
+
+        -- When the computer last woke, from two clocks that both count from
+        -- startup: tickSeconds runs through sleep, awakeSeconds does not, so
+        -- the gap between them grows by every sleep. state carries the
+        -- reading before. The computer was awake for the part of the time
+        -- since then that awakeSeconds counted, which places the wake.
+        -- (Measured on Modern Standby: the gap grew by each sleep to within a
+        -- second, and drifted under a second in minutes awake. Hence 2.)
+        function WIN.wakeTime(state, now, tickSeconds, awakeSeconds)
+            local slept = tickSeconds - awakeSeconds
+            if state.slept and slept - state.slept >= 2 then
+                state.wake = math.floor(now - (awakeSeconds - state.awake))
+            end
+            state.slept, state.awake = slept, awakeSeconds
+            return state.wake
+        end
+
+        -- The first Resolve.exe of this Windows session, and a handle that
+        -- tells when it has ended (nil when Windows gives none)
+        local function findResolve()
+            local session = ffi.new("unsigned long[1]")
+            local mine = C.ProcessIdToSessionId(C.GetCurrentProcessId(), session) ~= 0 and tonumber(session[0]) or nil
+            local snapshot = C.CreateToolhelp32Snapshot(2, 0)    -- TH32CS_SNAPPROCESS
+            if snapshot == nil or tonumber(ffi.cast("intptr_t", snapshot)) == -1 then
+                return nil, nil
+            end
+            local entry = ffi.new("TT_PROCESSENTRY32")
+            entry.dwSize = ffi.sizeof(entry)
+            local found = nil
+            local more = C.Process32First(snapshot, entry)
+            while more ~= 0 do
+                if ffi.string(entry.szExeFile):lower() == "resolve.exe" then
+                    local pid = tonumber(entry.th32ProcessID)
+                    local sameSession = true
+                    if mine and C.ProcessIdToSessionId(pid, session) ~= 0 then
+                        sameSession = tonumber(session[0]) == mine
+                    end
+                    if sameSession and (not found or pid < found) then
+                        found = pid
+                    end
+                end
+                more = C.Process32Next(snapshot, entry)
+            end
+            C.CloseHandle(snapshot)
+            if not found then
+                return nil, nil
+            end
+            local handle = C.OpenProcess(0x00100000, 0, found)   -- SYNCHRONIZE: enough to see it end
+            return found, handle ~= nil and handle or nil
+        end
+
+        local resolvePid, resolveHandle, lastFront = nil, nil, nil
+        local clocks = {}
+        local input = ffi.new("TT_LASTINPUTINFO")
+        local pidBox = ffi.new("unsigned long[1]")
+        local awakeBox = ffi.new("unsigned long long[1]")
+
+        -- What sampleOS returns, for Windows
+        function WIN.sample()
+            local sample = { sampled = true }
+            if resolveHandle and tonumber(C.WaitForSingleObject(resolveHandle, 0)) ~= 0x102 then  -- no longer running
+                C.CloseHandle(resolveHandle)
+                resolvePid, resolveHandle = nil, nil
+            elseif resolvePid and not resolveHandle then
+                resolvePid = nil    -- no handle to watch it by: look it up again every time
+            end
+            if not resolvePid then
+                resolvePid, resolveHandle = findResolve()
+            end
+            sample.pid = resolvePid and tostring(resolvePid) or nil
+
+            -- Every window of Resolve's counts: the Project Manager, a
+            -- floating panel, a script's dialog. A locked computer shows the
+            -- lock screen and then, for long stretches, no window at all:
+            -- the last answer stands then, so that it stays "away".
+            local window = C.GetForegroundWindow()
+            if window ~= nil then
+                pidBox[0] = 0
+                C.GetWindowThreadProcessId(window, pidBox)
+                lastFront = resolvePid ~= nil and tonumber(pidBox[0]) == resolvePid
+            end
+            sample.front = lastFront
+
+            input.cbSize = ffi.sizeof(input)
+            if C.GetLastInputInfo(input) ~= 0 then
+                sample.idle = WIN.idleSeconds(tonumber(C.GetTickCount()), tonumber(input.dwTime))
+            end
+            if C.QueryUnbiasedInterruptTime(awakeBox) ~= 0 then
+                sample.wake = WIN.wakeTime(clocks, os.time(),
+                    tonumber(C.GetTickCount64()) / 1000, tonumber(awakeBox[0]) / 10000000)
+            end
+            return sample
+        end
+    end
+end
+
+-- Write via a temp file and replace, see writeFileAtomic above: on Windows
+-- the replacement is one step
+if WIN then
+    writeFileAtomic = WIN.writeFileAtomic
 end
 
 -- Local ISO 8601 timestamp with UTC offset, e.g. 2026-10-01T09:14:05+10:00
@@ -538,6 +917,9 @@ end
 
 -- The log folder used until another one is chosen on the Settings page
 local function defaultLogDir(home)
+    if WIN and not home then
+        return WIN.documents() .. "\\" .. CONFIG.DEFAULT_LOG_FOLDER
+    end
     return (home or os.getenv("HOME") or "") .. "/Documents/" .. CONFIG.DEFAULT_LOG_FOLDER
 end
 
@@ -635,8 +1017,9 @@ local function engineStep(E, s, cfg)
     end
 
     -- 2. After a wake nothing is logged until someone is there. macOS wakes
-    -- a sleeping computer briefly, and often, for background work; those
-    -- wakes bring no keyboard or mouse input. A render counts as someone
+    -- a sleeping computer briefly, and often, for background work (and so
+    -- does Windows in Modern Standby); those wakes bring no keyboard or
+    -- mouse input. A render counts as someone
     -- being there. Without an idle reading there is no way to tell, so
     -- logging resumes at once.
     if E.asleep then
@@ -881,8 +1264,12 @@ local SAMPLER_MAC = [[f=$(/usr/bin/lsappinfo front 2>/dev/null); /usr/bin/lsappi
 
 -- Returns { sampled, front, idle, pid, wake }. sampled is false when the
 -- shell call itself failed, so "no Resolve process" is never inferred from
--- a broken sampler.
+-- a broken sampler. On Windows the same five come from WIN.sample.
 local function sampleOS()
+    if WIN then
+        local ok, sample = pcall(WIN.sample)
+        return ok and sample or { sampled = false }
+    end
     local output = shellCapture(SAMPLER_MAC)
     local sample = { sampled = false }
     if not output then
@@ -969,7 +1356,8 @@ local function jobFields(info)
     local dir, file = info.TargetDir or "", info.OutputFilename or ""
     local outputPath = dir
     if file ~= "" then
-        outputPath = dir ~= "" and (dir:gsub("[/\\]$", "") .. "/" .. file) or file
+        local separator = dir:find("\\", 1, true) and "\\" or "/"
+        outputPath = dir ~= "" and (dir:gsub("[/\\]$", "") .. separator .. file) or file
     end
     local resolution = ""
     if info.FormatWidth and info.FormatHeight then
@@ -1146,6 +1534,10 @@ end
 --   "<epoch> wait <session>"    alive, but no project is open
 --   "<epoch> paused <session>"  alive, its open time written, waiting for
 --                               the window to be done with the daily files
+-- A second line, when there is one, is the logger's note for the Status
+-- page (P.beatNote, set in runLogger): "pid=<its process ID>" on Windows,
+-- and "journal=<error>" while it cannot save its journal. Everything that
+-- reads a heartbeat for its time or its marker reads the first line only.
 local function readHeartbeat(P)
     local text = readFile(P.heartbeat)
     if not text then
@@ -1155,14 +1547,28 @@ local function readHeartbeat(P)
     if not stamp then
         return nil
     end
-    return { stamp = tonumber(stamp), marker = marker, extra = extra }
+    local note = text:match("^[^\n]*\n([^\n]+)") or ""
+    return { stamp = tonumber(stamp), marker = marker, extra = extra,
+        pid = note:match("pid=(%d+)"), journalError = note:match("journal=(.+)$") }
 end
 
 local function writeHeartbeat(P, marker, extra)
     local f = io.open(P.heartbeat, "wb")
     if f then
-        f:write(tostring(os.time()), " ", marker, " ", extra or "", "\n")
+        f:write(tostring(os.time()), " ", marker, " ", extra or "", "\n", P.beatNote and (P.beatNote .. "\n") or "")
         f:close()
+    end
+end
+
+if WIN then
+    -- What the window says about a logger that is alive (it holds the
+    -- mutex) but does not answer. lead says what was not done because of it.
+    -- Windows never ends a logger itself, so the way out is named.
+    function WIN.stuckText(P, lead)
+        local beat = readHeartbeat(P)
+        local which = beat and beat.pid and (" (process " .. beat.pid .. ")") or ""
+        return lead .. " The logger is not responding. If it stays that way, end fuscript.exe" .. which
+            .. " in Task Manager."
     end
 end
 
@@ -1269,6 +1675,50 @@ end
 -- the reason to skip.) When the script it was generated for is gone it
 -- removes itself, so deleting the scripts folder is a complete uninstall.
 local function buildHookContent(P, hookPath)
+    if WIN then
+        -- Two cases where the Mac has three: Windows never force-quits a
+        -- logger, and one start too many simply ends on the mutex. At
+        -- launch this runs inside Resolve's own process, so it is kept to
+        -- one call. Never os.execute here: it shows a console window.
+        return table.concat({
+            "-- Generated by " .. SCRIPT_INFO.NAME .. " v" .. SCRIPT_INFO.VERSION .. " - do not edit.",
+            "-- Starts the Time Tracker logger when Resolve launches or runs a script.",
+            "-- Remove it with Disable Automatic Logging in the Time Tracker window, or delete this file.",
+            "pcall(function()",
+            '    if type(arg) == "table" and arg[2] == "child" then return end',
+            "    local script = io.open(" .. string.format("%q", P.scriptPath) .. ', "rb")',
+            "    if not script then",
+            "        -- The script was deleted or moved: nothing is left to start",
+            "        os.remove(" .. string.format("%q", hookPath) .. ")",
+            "        return",
+            "    end",
+            "    script:close()",
+            "    local age = nil",
+            "    local f = io.open(" .. string.format("%q", P.heartbeat) .. ', "r")',
+            "    if f then",
+            '        local stamp = tonumber((f:read("*l") or ""):match("^(%d+)"))',
+            "        f:close()",
+            "        if stamp then age = os.time() - stamp end",
+            "    end",
+            "    -- Probably running: no waiting for the lock. Otherwise up to 10 s, for one that is shutting down.",
+            "    local wait = (age and age >= 0 and age < " .. CONFIG.HEARTBEAT_FRESH_S .. ") and 0 or 10",
+            "    local command = " .. string.format("%q", WIN.loggerCommand(P, WIN.fuscript() or "fuscript.exe")) .. " .. wait",
+            '    local ffi = require("ffi")',
+            '    pcall(ffi.cdef, "int CreateProcessA(const char*, char*, void*, void*, int, unsigned long, void*, const char*, void*, void*);")',
+            '    pcall(ffi.cdef, "int CloseHandle(void*);")',
+            '    local startup = ffi.new("char[104]")',
+            '    local sizeField = ffi.cast("unsigned long*", startup)',
+            "    sizeField[0] = 104",
+            '    local started = ffi.new("void*[3]")',
+            '    if ffi.C.CreateProcessA(nil, ffi.new("char[?]", #command + 1, command), nil, nil, 0, 0x08000000,',
+            "            nil, " .. string.format("%q", os.getenv("SystemRoot") or "C:\\") .. ", startup, started) ~= 0 then",
+            "        ffi.C.CloseHandle(started[1])",
+            "        ffi.C.CloseHandle(started[0])",
+            "    end",
+            "end)",
+            "",
+        }, "\n")
+    end
     return table.concat({
         "-- Generated by " .. SCRIPT_INFO.NAME .. " v" .. SCRIPT_INFO.VERSION .. " - do not edit.",
         "-- Starts the Time Tracker logger when Resolve launches or runs a script.",
@@ -1313,7 +1763,11 @@ local function hookFilePath(fusion)
         end
     end
     if not root then
-        root = (os.getenv("HOME") or "") .. SCRIPTS_SUFFIX
+        if WIN then
+            root = (os.getenv("APPDATA") or "") .. "\\Blackmagic Design\\DaVinci Resolve\\Support\\Fusion\\Scripts\\"
+        else
+            root = (os.getenv("HOME") or "") .. SCRIPTS_SUFFIX
+        end
     end
     if not root:match("[/\\]$") then
         root = root .. "/"
@@ -1543,12 +1997,29 @@ end
 local function runLogger(P)
     utils.createDirectory(P.dataDir)
     local log = openLog(P)
-    local isChild = os.getenv("TIME_TRACKER_CHILD") == "1"
+    -- Started by the hook or the window, as a process of its own: the Mac
+    -- says so in the environment, Windows in the arguments
+    local isChild = os.getenv("TIME_TRACKER_CHILD") == "1" or (type(arg) == "table" and arg[2] == "child")
+
+    -- The second line of the heartbeat (see readHeartbeat): nil when there
+    -- is nothing to say
+    local function heartbeatNote(journalError)
+        local parts = {}
+        if WIN then
+            parts[#parts + 1] = "pid=" .. WIN.pid()
+        end
+        if journalError then
+            parts[#parts + 1] = "journal=" .. tostring(journalError):gsub("%c", " ")
+        end
+        return #parts > 0 and table.concat(parts, " ") or nil
+    end
+    P.beatNote = heartbeatNote(nil)
 
     local function finish(message)
         log.write(message)
         os.remove(P.heartbeat)
         if isChild then
+            P.leaving = true    -- os.exit unwinds as an error inside fuscript: this tells the two apart
             os.exit(0)  -- skip fuscript's slow teardown; never reached inside Resolve's host
         end
     end
@@ -1626,16 +2097,30 @@ local function runLogger(P)
         end
     end
 
+    -- The journal is what a crash is recovered from. When it cannot be
+    -- saved, the rows stay in memory and the next poll tries again; the log
+    -- says so once, and the heartbeat carries it to the Status page.
+    local journalError = nil
     local function journalNow(t)
         while #pending > CONFIG.MAX_PENDING_ROWS do
             table.remove(pending, 1)
         end
-        saveJournal(P, {
+        local saved, saveErr = saveJournal(P, {
             version = 1, session = session, resolvePid = resolvePid, lastT = t,
             span = engine.span, pending = pending,
             render = renderJournal(renders),
             status = { apiUp = apiUp and true or false, outputError = lastFlushError },
         })
+        local failure = (not saved) and tostring(saveErr or "unknown error") or nil
+        if failure and not journalError then
+            log.write("Could not save the journal: " .. failure)
+        elseif journalError and not failure then
+            log.write("The journal is being saved again")
+        end
+        if failure ~= journalError then
+            journalError = failure
+            P.beatNote = heartbeatNote(journalError)
+        end
     end
 
     -- Journal first, then append: a crash between the two leaves the row in
@@ -2397,7 +2882,10 @@ local function rewriteLoggedTime(outputDir, fromDay, toDay, targets, change)
                         header .. "\n" .. table.concat(lines, "\n") .. "\n")
                 end
                 if not rewritten then
-                    return result, "Could not rewrite " .. file.path .. ": " .. tostring(rewriteErr)
+                    -- Said once: some of these errors name the file themselves
+                    local why = tostring(rewriteErr)
+                    return result, why:find(file.path, 1, true) and why
+                        or ("Could not rewrite " .. file.path .. ": " .. why)
                 end
 
                 result.files = result.files + 1
@@ -2659,6 +3147,7 @@ local function getStatus(P, hookPath, prefs)
     local today = dayOf(os.time())
     local report = loadReport(logDir(prefs), today, today, journal)
     local owner, otherDataDir = hookOwner(P, hookPath)
+    local beat = readHeartbeat(P)
     return {
         installed = owner == "this",
         otherCopy = owner == "other",                   -- another copy of the script owns the hook
@@ -2668,12 +3157,19 @@ local function getStatus(P, hookPath, prefs)
         since = hh and (hh .. ":" .. mm) or nil,
         apiDown = alive and live.apiUp == false,
         outputError = alive and live.outputError or nil,
+        journalError = alive and beat and beat.journalError or nil,
+        -- Windows: its heartbeat has stopped, yet its process is alive
+        stuck = WIN ~= nil and not alive and WIN.taken(P),
+        loggerPid = beat and beat.pid or nil,
         totals = totalsText(report and report.total or {}),
     }
 end
 
 -- One line describing what the logger is doing right now
 local function loggerLine(status)
+    if status.stuck then
+        return "Logger is not responding" .. (status.loggerPid and (" (process " .. status.loggerPid .. ")") or "")
+    end
     if status.running then
         return status.since and ("Logger running since " .. status.since) or "Logger running"
     end
@@ -2734,8 +3230,29 @@ end
 
 -- Ask a running logger to close its span and exit. The stop file is left
 -- in place; callers remove it once they are done.
+-- Windows returns whether the logger is gone, and "gone" is when its mutex
+-- can be taken: a heartbeat cannot tell a stuck logger from one that has
+-- ended. A logger that stays is left alone. When this returns true the
+-- window owns the mutex, and the caller lets go of it (WIN.letGo).
 local function stopLogger(P)
     writeStopFile(P)
+    if WIN then
+        -- As in pauseLogger: without a fresh heartbeat it gets SILENT_WAIT_S, not the whole wait
+        local gone, silentSince = false, nil
+        waitFor(CONFIG.POLL_S + 5, function()
+            gone = WIN.claim(P)
+            if gone then
+                return true
+            end
+            if loggerState(P) ~= nil then
+                silentSince = nil
+                return false
+            end
+            silentSince = silentSince or clockNow()
+            return clockNow() - silentSince >= CONFIG.SILENT_WAIT_S
+        end)
+        return gone
+    end
     if not loggerState(P) then
         return
     end
@@ -2751,8 +3268,42 @@ end
 --   "gone"    no logger is running now: there was none, it was one from
 --             before pauses were sat out (those exit instead), or it did
 --             not answer and was killed
+--   "stuck"   Windows only, where no logger is ever killed: one is alive
+--             and did not step aside. The pause is taken back, and the
+--             caller must leave the daily files and the journal alone.
+-- On Windows "gone" also means that the window owns the mutex from here on
+-- (see WIN.claim), until the caller lets go of it.
 local function pauseLogger(P)
     writeStopFile(P, "pause")
+    if WIN then
+        -- A logger that was heard from lately gets the whole wait. One with
+        -- no fresh heartbeat is stuck, only just starting or on its way
+        -- out: it gets SILENT_WAIT_S to show which, and no longer.
+        local reply, silentSince = nil, nil
+        waitFor(CONFIG.POLL_S + 5, function()
+            if WIN.claim(P) then
+                reply = "gone"
+            else
+                local state = loggerState(P)
+                if state == "paused" then
+                    reply = "paused"
+                elseif state ~= nil then
+                    silentSince = nil
+                else
+                    silentSince = silentSince or clockNow()
+                    if clockNow() - silentSince >= CONFIG.SILENT_WAIT_S then
+                        reply = "stuck"
+                    end
+                end
+            end
+            return reply ~= nil
+        end, CONFIG.PAUSE_CHECK_S)
+        if reply == nil or reply == "stuck" then
+            WIN.remove(P.stop)
+            reply = "stuck"
+        end
+        return reply
+    end
     local answer = nil
     local answered = waitFor(CONFIG.POLL_S + 5, function()
         local state = loggerState(P)
@@ -2772,7 +3323,7 @@ end
 
 -- End a pause that the logger sat out. True once it is logging again.
 local function resumeLogger(P)
-    os.remove(P.stop)
+    if WIN then WIN.remove(P.stop) else os.remove(P.stop) end
     return waitFor(2, function()
         local state = loggerState(P)
         return state == "run" or state == "wait"
@@ -2781,11 +3332,24 @@ end
 
 -- Start a fresh logger now (enabling does not wait for the next launch)
 local function startLogger(P)
-    stopLogger(P)  -- a logger left running from before runs old code
-    os.remove(P.stop)
-    local code = os.execute(spawnCommand(P, 10, false))
-    if not execSucceeded(code) then
-        return nil, "Could not start the logger process."
+    local stopped = stopLogger(P)  -- a logger left running from before runs old code
+    if WIN then WIN.remove(P.stop) else os.remove(P.stop) end
+    if WIN then
+        if not stopped then
+            -- Alive and silent: with the stop request gone it goes on
+            -- logging when it comes back
+            return nil, WIN.stuckText(P, "A logger from before is still running, so a new one was not started.")
+        end
+        WIN.letGo(P)    -- for the new logger to take
+        local fuscriptPath = WIN.fuscript()
+        if not fuscriptPath or not WIN.start(WIN.loggerCommand(P, fuscriptPath) .. "10") then
+            return nil, "Could not start the logger process."
+        end
+    else
+        local code = os.execute(spawnCommand(P, 10, false))
+        if not execSucceeded(code) then
+            return nil, "Could not start the logger process."
+        end
     end
     local function running()
         local state = loggerState(P)
@@ -2799,6 +3363,10 @@ local function startLogger(P)
 end
 
 local function installHook(P, hookPath)
+    if WIN and not WIN.fuscript() then
+        return nil, "Could not find fuscript.exe under Program Files\\Blackmagic Design\\DaVinci Resolve. "
+            .. "Is DaVinci Resolve installed in its usual place?"
+    end
     utils.createDirectory(P.dataDir)
     local _, err = writeFileIfChanged(hookPath, buildHookContent(P, hookPath))
     if err then
@@ -2807,12 +3375,23 @@ local function installHook(P, hookPath)
     return true, nil
 end
 
+-- Returns whether the hook is gone, and on Windows a second value when the
+-- logger could not be stopped: what to tell the user.
 local function uninstall(P, hookPath)
     os.remove(hookPath)  -- first, so a script run cannot restart the logger
-    stopLogger(P)
+    local stopped = stopLogger(P)
+    if WIN and not stopped then
+        -- Alive and silent. Its journal is its own, so nothing is replayed.
+        -- The stop request stays: it exits by itself when it comes back.
+        return not utils.fileExists(hookPath),
+            WIN.stuckText(P, "Automatic logging is switched off, but the logger that was running has not stopped.")
+    end
     recoverNow(P, openLog(P))  -- anything a killed logger left behind
-    os.remove(P.stop)
-    os.remove(P.heartbeat)
+    if WIN then WIN.remove(P.stop) else os.remove(P.stop) end
+    if WIN then WIN.remove(P.heartbeat) else os.remove(P.heartbeat) end
+    if WIN then
+        WIN.letGo(P)
+    end
     return not utils.fileExists(hookPath)
 end
 
@@ -2876,10 +3455,16 @@ local function folderCardHtml(prefs)
         COLORS.textHint, escapeHtml(shortenMiddle(dir, 84)))
 end
 
--- Nothing is logging and nothing will start: automatic logging is not
--- enabled here, and no other copy of the script has it on
-local function isLoggingOff(status)
-    return not status.installed and not status.otherCopy
+-- What the window raises an alert about, nil when there is nothing:
+--   "off"    nothing is logging and nothing will start: automatic logging
+--            is not enabled here, and no other copy of the script has it on
+--   "stuck"  Windows: logging is enabled here, but the logger has stopped
+--            answering, so nothing is being recorded either
+local function statusAlert(status)
+    if not status.installed and not status.otherCopy then
+        return "off"
+    end
+    return status.installed and status.stuck and "stuck" or nil
 end
 
 local function statusCardHtml(status)
@@ -2896,13 +3481,24 @@ local function statusCardHtml(status)
         elseif status.waiting then
             line2Color = status.apiDown and WARNING_COLOR or COLORS.textDim
         end
-        if isLoggingOff(status) then
+        local alert = statusAlert(status)
+        if alert == "off" then
             -- The alert. A logger left running from before keeps its own line.
             line1, line1Color = "Automatic logging is off", WARNING_COLOR
             if not status.running and not status.waiting then
                 line2, line2Color = "Time in Resolve is not being recorded.", COLORS.textDim
             end
             line3 = "Enable it once and it starts with Resolve every time."
+        elseif alert == "stuck" then
+            -- The same alert: logging is on, yet nothing is being recorded.
+            -- Windows never ends a logger itself, so the way out is named.
+            line1, line1Color = "The logger is not responding", WARNING_COLOR
+            line2, line2Color = "Time in Resolve is not being recorded.", COLORS.textDim
+            line3, line3Color = "If it stays that way, end fuscript.exe"
+                .. (status.loggerPid and (" (process " .. status.loggerPid .. ")") or "")
+                .. " in Task Manager.", WARNING_COLOR
+        elseif status.journalError then
+            line3, line3Color = "The logger cannot save its journal in the script's .data folder", WARNING_COLOR
         elseif status.outputError then
             -- A problem the user can fix matters more than today's totals
             line3, line3Color = "The logger cannot write to the log folder", WARNING_COLOR
@@ -3117,10 +3713,36 @@ end
 -- come back (nil when it did, or when there was none), then how long it all
 -- took: { held = "paused" or "gone" (nil without a logger), pause, change,
 -- back }, the last three in seconds.
+--
+-- Windows is stricter about who may touch the files. The daily files and the
+-- journal change only with the logger's "paused" in hand, or with its mutex
+-- in the window's: then no logger is alive, and the mutex is kept until the
+-- change has finished, so the startup hook cannot start one halfway. That
+-- holds without a hook too (logging false), for a logger that outlived a
+-- Disable. A logger that is alive and does not step aside is never ended:
+-- nothing is changed, and timing.refused carries what to tell the user.
 local function withLoggerPaused(P, logging, change, ...)
     local timing = { pause = 0, change = 0, back = 0 }
     local mark = clockNow()
-    if logging then
+    local ownMutex = false
+    if WIN then
+        local held
+        if logging then
+            held = pauseLogger(P)
+        else
+            held = WIN.claim(P) and "gone" or "stuck"
+        end
+        if held == "stuck" then
+            timing.pause = clockNow() - mark
+            timing.refused = WIN.stuckText(P, "Nothing was changed.")
+            return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil, nil, timing
+        end
+        ownMutex = held == "gone"
+        if ownMutex and utils.fileExists(P.journal) then
+            recoverNow(P, openLog(P))
+        end
+        timing.held = logging and held or nil
+    elseif logging then
         timing.held = pauseLogger(P)
         -- Rows left by a logger that had to be killed. Never while the
         -- logger sits the pause out: its journal is its own, and reading it
@@ -3134,6 +3756,9 @@ local function withLoggerPaused(P, logging, change, ...)
     local ran, result, changeErr = pcall(change, ...)
     timing.change, mark = clockNow() - mark, clockNow()
 
+    if ownMutex then
+        WIN.letGo(P)    -- the change is done: only now can a logger start
+    end
     local started, startErr = true, nil
     if logging and not (timing.held == "paused" and resumeLogger(P)) then
         started, startErr = startLogger(P)
@@ -3215,6 +3840,11 @@ local function deletePlaced(P, hookPath, outputDir, fromDay, toDay, periodLabel,
 
     local result, deleteErr, startErr, timing = withLoggerPaused(P, owner == "this" or alive, deleteLoggedTime,
         outputDir, fromDay, toDay, picked.targets)
+    if timing.refused then
+        utils.printWarning(timing.refused)
+        logFromWindow(P, "delete refused, the logger did not step aside: " .. names)
+        return { refused = timing.refused }
+    end
 
     local outcome = { changed = true, problems = {} }
     local rows = result.rows + result.renderRows
@@ -3229,7 +3859,8 @@ local function deletePlaced(P, hookPath, outputDir, fromDay, toDay, periodLabel,
     end
     if deleteErr then
         outcome.note = nil
-        outcome.problems[#outcome.problems + 1] = "The delete stopped early: " .. tostring(deleteErr)
+        outcome.problems[#outcome.problems + 1] = "The delete stopped early: "
+            .. (tostring(deleteErr):gsub("[%.%s]*$", "")) .. "."
             .. (rows > 0 and (" " .. deleted .. " was deleted before that.") or "")
     end
     if startErr then
@@ -3306,6 +3937,11 @@ local function mergePlaced(P, hookPath, outputDir, placed, ask)
 
     local result, mergeErr, startErr, timing = withLoggerPaused(P, owner == "this" or alive, mergeLoggedTime,
         outputDir, projects, name)
+    if timing.refused then
+        utils.printWarning(timing.refused)
+        logFromWindow(P, "merge refused, the logger did not step aside: " .. names)
+        return { refused = timing.refused }
+    end
 
     local outcome = { changed = true, problems = {} }
     local rows = result.rows + result.renderRows
@@ -3327,7 +3963,8 @@ local function mergePlaced(P, hookPath, outputDir, placed, ask)
     end
     if mergeErr then
         outcome.note = nil
-        outcome.problems[#outcome.problems + 1] = "The merge stopped early: " .. tostring(mergeErr)
+        outcome.problems[#outcome.problems + 1] = "The merge stopped early: "
+            .. (tostring(mergeErr):gsub("[%.%s]*$", "")) .. "."
             .. (rows > 0 and (" " .. rows .. " row(s) were renamed before that.") or "")
     end
     if startErr then
@@ -3698,8 +4335,9 @@ local function settingsPage(ui, prefs)
     }
 end
 
--- Shown above every page but Status while automatic logging is off. The
--- gap underneath belongs to it, so both go when it is hidden.
+-- Shown above every page but Status while there is an alert (see
+-- statusAlert), which sets the text and the button to match. The gap
+-- underneath belongs to it, so both go when it is hidden.
 local function loggingBanner(ui)
     return ui:VGroup{
         ID = "LoggingBanner",
@@ -3710,6 +4348,7 @@ local function loggingBanner(ui)
             Weight = 0,
             Spacing = 8,
             ui:Label{
+                ID = "BannerText",
                 Text = "Automatic logging is off. Nothing is being recorded.",
                 Font = ui:Font{ PixelSize = 12 },
                 MinimumSize = {100, 34},
@@ -3718,7 +4357,7 @@ local function loggingBanner(ui)
                 Weight = 1,
             },
             ui:Button{
-                ID = "BannerEnableButton",
+                ID = "BannerButton",
                 Text = "Enable Automatic Logging",
                 MinimumSize = {186, 34},
                 MaximumSize = {186, 34},
@@ -4124,8 +4763,9 @@ local function wireRowActions(d)
     -- in the timeline, Resolve keeps that key and acts on it there,
     -- whichever window is in front, and only the Command combination still
     -- arrives here. Afterwards the line gets back what it said before,
-    -- unless something else was written to it meanwhile.
-    local DELETE_HINT = "Command-Delete deletes the selected time."
+    -- unless something else was written to it meanwhile. On Windows the
+    -- combination is Ctrl-Delete.
+    local DELETE_HINT = (utils.IS_MACOS and "Command" or "Ctrl") .. "-Delete deletes the selected time."
     local hintOver = nil    -- what the line said before the hint; nil while the hint is not up
     local function noteText()
         local ok, text = pcall(function() return d.note.Text end)
@@ -4720,6 +5360,7 @@ local function runDialog(ctx, P)
         if prefs.exportDir ~= "" then
             hint = hint .. " Last time: " .. shortenMiddle(prefs.exportDir, 64)
         end
+        exportHint.StyleSheet = "color: " .. COLORS.textHint .. ";"
         exportHint.Text = hint
         exportNote.Text = prefs.hideUnderMinutes > 0 and "Projects hidden on the Hours page are exported too." or ""
     end
@@ -4752,7 +5393,11 @@ local function runDialog(ctx, P)
         end
         printExportResult(period, result)
         utils.openFolder(result.dir)
-        refreshExportPage()  -- the hint names the folder just used
+        refreshExportPage()
+        -- Said in the window too, in place of the hint: the folder that
+        -- opens can come up behind it. The hint is back with the next refresh.
+        exportHint.StyleSheet = "color: " .. COLORS.accentSuccess .. ";"
+        exportHint.Text = string.format("Exported %d files to %s", #result.files, shortenMiddle(result.dir, 64))
     end
 
     function dialog.On.ExportPeriodCombo.CurrentIndexChanged(ev)
@@ -4804,16 +5449,23 @@ local function runDialog(ctx, P)
     -- ------------------------------------------------------------------
 
     local sidebar = nil         -- the page switcher, set once the pages are wired
-    local loggingOff = false    -- as of the last status read
-    local bannerShown = false
+    local alert = nil           -- as of the last status read: "off", "stuck" or nil, see statusAlert
+    local bannerKind = nil      -- the alert the banner shows now, nil while it is hidden
 
-    -- The banner asks for logging to be enabled on the pages that do not
-    -- show the status card. It takes its height from the Hours table; the
-    -- window keeps its size.
+    -- The banner repeats the alert on the pages that do not show the status
+    -- card: it asks for logging to be enabled, or points to the Status page
+    -- for a logger that is not responding. It takes its height from the
+    -- Hours table; the window keeps its size.
     local function updateBanner()
-        local wanted = loggingOff and sidebar ~= nil and sidebar.current() ~= PAGE_STATUS
-        if wanted ~= bannerShown then
-            bannerShown = wanted
+        local wanted = sidebar ~= nil and sidebar.current() ~= PAGE_STATUS and alert or nil
+        if wanted ~= bannerKind then
+            bannerKind = wanted
+            if wanted then
+                local stuck = wanted == "stuck"
+                dialog:Find("BannerText").Text = stuck and "The logger is not responding. Nothing is being recorded."
+                    or "Automatic logging is off. Nothing is being recorded."
+                dialog:Find("BannerButton").Text = stuck and "Show Status" or "Enable Automatic Logging"
+            end
             banner.Hidden = not wanted
             dialog:RecalcLayout()
         end
@@ -4821,9 +5473,9 @@ local function runDialog(ctx, P)
 
     local function refreshStatus()
         local status = getStatus(P, hookPath, prefs)
-        loggingOff = isLoggingOff(status)
+        alert = statusAlert(status)
         statusCard.Text = statusCardHtml(status)
-        statusCard.StyleSheet = loggingOff and ALERT_CARD_STYLE or CARD_STYLE
+        statusCard.StyleSheet = alert and ALERT_CARD_STYLE or CARD_STYLE
         if status.installed then
             installButton.Text = "Disable Automatic Logging"
             installButton.Enabled = true
@@ -4848,8 +5500,14 @@ local function runDialog(ctx, P)
             return
         end
         if hookOwnedBy == "this" then
-            uninstall(P, hookPath)
+            local _, stillRunning = uninstall(P, hookPath)
             utils.printSuccess("Automatic logging disabled")
+            if stillRunning then
+                utils.printWarning(stillRunning)
+                refreshStatus()
+                utils.showWarningDialog(ui, dispatcher, stillRunning, SCRIPT_INFO.NAME)
+                return
+            end
         else
             collectAndSave()  -- the logger reads the options from the settings file
             local ok, err = ensureOutputDir(logDir(prefs))
@@ -4872,8 +5530,10 @@ local function runDialog(ctx, P)
         local status = refreshStatus()
         if status.outputError then
             utils.showWarningDialog(ui, dispatcher,
-                "The logger cannot write to the log folder. Check that the folder exists and that macOS allows "
-                .. "DaVinci Resolve to access it (System Settings > Privacy & Security > Files and Folders).",
+                utils.IS_MACOS
+                    and ("The logger cannot write to the log folder. Check that the folder exists and that macOS allows "
+                        .. "DaVinci Resolve to access it (System Settings > Privacy & Security > Files and Folders).")
+                    or "The logger cannot write to the log folder. Check that the folder exists and can be written to.",
                 SCRIPT_INFO.NAME)
         end
     end
@@ -4882,7 +5542,11 @@ local function runDialog(ctx, P)
         utils.runWithDialogBusy(dialog, toggleInstall)
     end
 
-    function dialog.On.BannerEnableButton.Clicked(ev)
+    function dialog.On.BannerButton.Clicked(ev)
+        if bannerKind == "stuck" then
+            sidebar.show(PAGE_STATUS)  -- the card there says what to do about it
+            return
+        end
         utils.runWithDialogBusy(dialog, function()
             toggleInstall(true)
             if sidebar.current() == PAGE_HOURS then
@@ -4967,11 +5631,22 @@ local function runDialog(ctx, P)
     end
 
     local status = refreshStatus()
+    -- A logger that has only just started holds the mutex for a moment
+    -- before its first heartbeat, and looks like one that is not
+    -- responding. It gets SILENT_WAIT_S to show which, as in pauseLogger,
+    -- before the window opens on an alert about it.
+    for _ = 1, CONFIG.SILENT_WAIT_S * 4 do
+        if not status.stuck then break end
+        utils.sleep(0.25)
+        status = refreshStatus()
+    end
     print(installLine(status))
     print(loggerLine(status))
     print(status.totals)
 
-    -- Opens on the hours once logging is on, on the Enable button before.
+    -- Opens on the hours once logging is on, and on the status card while
+    -- there is an alert: on the Enable button before logging is on, on the
+    -- way out for a logger that is not responding.
     -- The window gets one size for every page: the Hours page's, or the
     -- size it was left at last time.
     local leftAt = nil
@@ -4984,7 +5659,7 @@ local function runDialog(ctx, P)
         maxExtraWidth = CONFIG.DIALOG_MAX_EXTRA_WIDTH,
         maxExtraHeight = CONFIG.DIALOG_MAX_EXTRA_HEIGHT,
         openSize = leftAt,
-        initial = status.installed and PAGE_HOURS or PAGE_STATUS,
+        initial = status.installed and alert ~= "stuck" and PAGE_HOURS or PAGE_STATUS,
         onShow = function(index)
             updateBanner()
             -- Every visit shows current numbers
@@ -5016,10 +5691,54 @@ end
 -- SELF TEST (span engine, CSV helpers and reports; needs no Resolve)
 -- ============================================================================
 
--- The checks for pausing the logger in place and for the Hours table's
--- column widths. A function of their own: runSelfTest already names most of
--- this file, and LuaJIT gives one function 60 upvalues at most (see
--- runDialog).
+if WIN then
+    -- Self-test: start the "holdlock" mode of this script as a process of its
+    -- own for a data folder. It owns that folder's mutex, as a logger does,
+    -- and keeps keepFile open when one is given. True once it is in place.
+    function WIN.testHold(dataDir, keepFile)
+        local own = buildPaths()
+        local fuscriptPath = WIN.fuscript()
+        if not own or not fuscriptPath then
+            return false
+        end
+        os.remove(dataDir .. "/time_tracker_release")
+        WIN.setEnv("TIME_TRACKER_DATA_DIR", dataDir)
+        local started = WIN.start('"' .. fuscriptPath .. '" "' .. (own.scriptPath:gsub("/", "\\")) .. '" holdlock'
+            .. (keepFile and (' "' .. keepFile .. '"') or ""))
+        WIN.setEnv("TIME_TRACKER_DATA_DIR", nil)
+        if not started then
+            return false
+        end
+        for _ = 1, 100 do
+            if utils.fileExists(dataDir .. "/time_tracker_holding") then
+                return true
+            end
+            utils.sleep(0.1)
+        end
+        return false
+    end
+
+    -- Self-test: end that process and wait until it has let go
+    function WIN.testRelease(dataDir)
+        local release = io.open(dataDir .. "/time_tracker_release", "wb")
+        if release then
+            release:close()
+        end
+        for _ = 1, 100 do
+            if not utils.fileExists(dataDir .. "/time_tracker_holding")
+                and not WIN.taken({ dataDir = dataDir }) then
+                break
+            end
+            utils.sleep(0.1)
+        end
+        os.remove(dataDir .. "/time_tracker_release")
+    end
+end
+
+-- The checks for pausing the logger in place, for the Hours table's column
+-- widths and for the window's alert. A function of their own: runSelfTest
+-- already names most of this file, and LuaJIT gives one function 60
+-- upvalues at most (see runDialog).
 local function checkPauseAndColumns(check)
     local scratch = os.tmpname()
     os.remove(scratch)
@@ -5052,6 +5771,13 @@ local function checkPauseAndColumns(check)
     os.remove(paths.heartbeat)
     check("no logger running: the pause is asked for and nothing is waited for",
         pauseLogger(paths) == "gone" and stopRequest(paths) == "pause")
+    if WIN then
+        -- "gone" left the mutex with this process. From here a logger has to
+        -- be alive for the checks below, and on Windows that is a process
+        -- that owns the mutex, whatever the heartbeat file says.
+        WIN.letGo(paths)
+        check("Windows: a process stands in for the logger", WIN.testHold(scratch))
+    end
     writeHeartbeat(paths, "paused", "S1")
     check("a logger that stepped aside counts as paused", pauseLogger(paths) == "paused")
     writeHeartbeat(paths, "run", "S1")
@@ -5078,6 +5804,10 @@ local function checkPauseAndColumns(check)
         and timing.held == "paused" and not utils.fileExists(paths.stop), startErr)
     check("the waiting logger's journal is left alone",
         readFile(paths.journal) == journalText and not utils.directoryExists(logs))
+    if WIN then
+        WIN.testRelease(scratch)
+        os.remove(paths.journal)    -- the stand-in's: with no logger left, an edit would replay it
+    end
     os.remove(paths.heartbeat)
     local _, _, _, quiet = withLoggerPaused(paths, false, function()
         return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
@@ -5243,6 +5973,21 @@ local function checkPauseAndColumns(check)
         and tidied.active == CONFIG.REPORT_COLUMN_MAX_WIDTH and tidied.started == 0 and tidied.afterName == 0
         and tidied.render == 0, tidied.work)
 
+    -- What the window raises an alert about
+    check("the alert: logging that is off, a logger that is not responding, and nothing else",
+        statusAlert({}) == "off" and statusAlert({ stuck = true }) == "off"
+        and statusAlert({ otherCopy = true, stuck = true }) == nil
+        and statusAlert({ installed = true, running = true }) == nil
+        and statusAlert({ installed = true, stuck = true }) == "stuck")
+    local stuckCard = statusCardHtml({ installed = true, stuck = true, loggerPid = 4242, totals = "Today: 1h active" })
+    local runningCard = statusCardHtml({ installed = true, running = true, since = "09:00", totals = "Today: 1h active" })
+    check("a logger that is not responding: the card says so, names its process and drops the totals",
+        stuckCard:find("The logger is not responding", 1, true) ~= nil
+        and stuckCard:find("fuscript.exe (process 4242) in Task Manager", 1, true) ~= nil
+        and stuckCard:find("Today:", 1, true) == nil
+        and runningCard:find("not responding", 1, true) == nil
+        and runningCard:find("Today: 1h active", 1, true) ~= nil)
+
     for _, path in ipairs({ paths.settings, paths.journal, paths.heartbeat, paths.stop, paths.log }) do
         os.remove(path)
     end
@@ -5368,8 +6113,187 @@ local function checkPagesAndShares(check)
         and not utils.directoryExists(exportDir))
 end
 
+if WIN then
+    -- The checks for what only Windows has: the mutex, the one-step file
+    -- replacement, an edit that is refused or stops at a file it cannot
+    -- have, the sampler's arithmetic and the startup hook. A stand-in
+    -- process (WIN.testHold) plays the logger that is alive and silent.
+    function WIN.selfTest(check)
+        local scratch = os.tmpname()
+        os.remove(scratch)
+        scratch = scratch:gsub("\\", "/")
+        utils.createDirectory(scratch)
+        local logs = scratch .. "/logs"
+        utils.createDirectory(logs)
+        local paths = {
+            dataDir = scratch, scriptPath = scratch .. "/no_such_script.lua",
+            settings = scratch .. "/user_preferences.json", journal = scratch .. "/time_tracker_state.json",
+            heartbeat = scratch .. "/time_tracker_heartbeat", stop = scratch .. "/time_tracker_stop",
+            log = scratch .. "/time_tracker.log", bootLog = scratch .. "/time_tracker_boot.log",
+        }
+        writeFileAtomic(paths.settings, utils.encodeJSON({ [SETTINGS_KEY] = { outputDir = logs } }))
+        local function untouched()
+            return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
+        end
+
+        -- The sampler's arithmetic
+        check("Windows: idle time survives the 32-bit tick starting again from zero",
+            WIN.idleSeconds(5000, 2000) == 3 and WIN.idleSeconds(1000, 4294967296 - 2000) == 3)
+        local clocks = {}
+        local awake = WIN.wakeTime(clocks, 1000, 100, 100) == nil and WIN.wakeTime(clocks, 1005, 105, 105) == nil
+            and WIN.wakeTime(clocks, 1010, 110.9, 110) == nil    -- the two clocks drift a little while awake
+        local woke = WIN.wakeTime(clocks, 1075, 175.9, 115)     -- 65 s later, of which the computer was awake for 5
+        check("Windows: a sleep between two samples gives the time it woke, and nothing else does",
+            awake and woke == 1070 and WIN.wakeTime(clocks, 1080, 180.9, 120) == 1070, woke)
+
+        -- The mutex
+        check("Windows: with no logger the mutex is there to take, and taking it twice is one taking",
+            not WIN.taken(paths) and WIN.claim(paths) and WIN.claim(paths))
+        WIN.letGo(paths)
+        local standIn = WIN.testHold(scratch)
+        check("Windows: while another process owns the mutex it cannot be taken", standIn
+            and WIN.taken(paths) and not WIN.claim(paths))
+
+        -- A logger that is alive and silent: nothing is changed, nothing is ended
+        writeFileAtomic(paths.journal, "{}")
+        local poll, called = CONFIG.POLL_S, false
+        local _, _, _, timing = withLoggerPaused(paths, true, function()
+            called = true
+            return untouched()
+        end)
+        check("Windows: a logger that does not step aside stops the edit before it starts",
+            timing.refused ~= nil and not called and not utils.fileExists(paths.stop)
+            and readFile(paths.journal) == "{}" and WIN.taken(paths), timing.refused)
+        check("Windows: a logger that was silent already is not waited for at length",
+            timing.pause >= CONFIG.SILENT_WAIT_S and timing.pause < CONFIG.SILENT_WAIT_S + 2, timing.pause)
+        writeHeartbeat(paths, "run", "S1")
+        CONFIG.POLL_S = -1     -- pauseLogger waits POLL_S + 5 s for an answer: four seconds here
+        local _, _, _, patient = withLoggerPaused(paths, true, function()
+            called = true
+            return untouched()
+        end)
+        CONFIG.POLL_S = poll
+        os.remove(paths.heartbeat)
+        check("Windows: one that was heard from a moment ago gets the whole wait, and the same refusal",
+            patient.refused ~= nil and not called and not utils.fileExists(paths.stop)
+            and patient.pause > CONFIG.SILENT_WAIT_S + 1, patient.pause)
+        local _, _, _, noHook = withLoggerPaused(paths, false, function()
+            called = true
+            return untouched()
+        end)
+        check("Windows: the same without a hook, for a logger that outlived a Disable",
+            noHook.refused ~= nil and not called)
+        os.remove(paths.journal)
+        WIN.testRelease(scratch)
+        check("Windows: once that process has ended the mutex is free again",
+            not WIN.taken(paths) and WIN.claim(paths))
+        WIN.letGo(paths)
+
+        -- An edit with no logger alive keeps the mutex to its end
+        local own = buildPaths()
+        local loggerStart = own and WIN.fuscript()
+            and (WIN.loggerCommand({ scriptPath = own.scriptPath }, WIN.fuscript()) .. "0") or nil
+        local function startRealLogger()
+            WIN.setEnv("TIME_TRACKER_DATA_DIR", scratch)
+            local started = loggerStart ~= nil and WIN.start(loggerStart)
+            WIN.setEnv("TIME_TRACKER_DATA_DIR", nil)
+            return started
+        end
+        local startedInside, wroteInside = false, true
+        withLoggerPaused(paths, false, function()
+            startedInside = startRealLogger()
+            utils.sleep(1.5)
+            wroteInside = utils.fileExists(paths.log)
+            return untouched()
+        end)
+        check("Windows: a logger started in the middle of an edit does not get to run",
+            startedInside and not wroteInside)
+        -- The same start once the edit is over. The stop request makes it
+        -- say one line and end, whether or not Resolve is running.
+        writeFileAtomic(paths.stop, tostring(os.time()) .. "\n")
+        local ranAfter = startRealLogger() and waitFor(8, function()
+            return (readFile(paths.log) or ""):find("logger not started", 1, true) ~= nil
+        end)
+        waitFor(5, function() return not WIN.taken(paths) end)
+        check("Windows: the same logger runs once the edit is over", ranAfter, readFile(paths.log))
+        for _, path in ipairs({ paths.stop, paths.log, paths.bootLog, paths.heartbeat, paths.journal }) do
+            os.remove(path)
+        end
+
+        -- One-step replacement, and an edit that stops at a file it cannot have
+        local function day(date, project)
+            return table.concat({ TIME_HEADER, csvLine({ date, date .. "T09:00:00+10:00", date .. "T09:10:00+10:00",
+                "600", "active", project, "T1", "edit", "S1", "change" }) }, "\n") .. "\n"
+        end
+        local dayOne, dayTwo = logs .. "/2026-03-10_time.csv", logs .. "/2026-03-11_time.csv"
+        writeFileAtomic(dayOne, day("2026-03-10", "Beta"))
+        writeFileAtomic(dayTwo, day("2026-03-11", "Beta"))
+        local dayTwoText = readFile(dayTwo)
+        standIn = WIN.testHold(scratch, dayTwo)    -- "Excel" has the second day open
+        local replaced, replaceErr = writeFileAtomic(dayTwo, "NEW")
+        check("Windows: a file open elsewhere is not replaced, stays as it was, and no temporary file is left",
+            standIn and not replaced and replaceErr ~= nil and readFile(dayTwo) == dayTwoText
+            and not utils.fileExists(dayTwo .. ".editorscripts-tmp"), replaceErr)
+        local stopped, stoppedErr = mergeLoggedTime(logs, { "Alpha", "Beta" }, "Alpha")
+        check("Windows: a merge stops at the day it cannot have, says how far it got, and leaves that day alone",
+            stopped.files == 1 and stopped.rows == 1 and stoppedErr ~= nil and readFile(dayTwo) == dayTwoText
+            and (readFile(dayOne) or ""):find(",Alpha,", 1, true) ~= nil, stoppedErr)
+        WIN.testRelease(scratch)
+        local finished, finishedErr = mergeLoggedTime(logs, { "Alpha", "Beta" }, "Alpha")
+        check("Windows: asked again with that file closed, the merge finishes",
+            finished.files == 1 and finishedErr == nil and (readFile(dayTwo) or ""):find(",Alpha,", 1, true) ~= nil
+            and not (readFile(dayTwo) or ""):find(",Beta,", 1, true), finishedErr)
+
+        -- The heartbeat's second line, and the startup hook for a path with
+        -- spaces and brackets
+        local beatFile = io.open(paths.heartbeat, "wb")
+        if beatFile then
+            beatFile:write(tostring(os.time()), " run S1\npid=4242 journal=disk full\n")
+            beatFile:close()
+        end
+        local beat = readHeartbeat(paths) or {}
+        check("Windows: the heartbeat's second line is read, and its first line as before",
+            beat.marker == "run" and beat.extra == "S1" and beat.pid == "4242" and beat.journalError == "disk full"
+            and loggerState(paths) == "run", beat.pid)
+        local copy = {
+            scriptPath = "C:\\Users\\x\\Scripts\\Edit (v2)\\Time Tracker.lua",
+            dataDir = "C:/Users/x/Scripts/Edit (v2)/.data",
+            heartbeat = "C:/Users/x/Scripts/Edit (v2)/.data/time_tracker_heartbeat",
+        }
+        local hook = buildHookContent(copy, "C:\\Users\\x\\Scripts\\time_tracker.scriptlib")
+        local command = WIN.loggerCommand(copy, "C:\\Program Files\\Resolve\\fuscript.exe")
+        check("Windows: the hook is valid Lua, names its copy, and starts nothing through a console",
+            loadstring(hook) ~= nil and hookDataDir(hook) == copy.dataDir and hookOwnerOf(hook, copy) == "this"
+            and not hook:find("os.execute", 1, true) and not hook:find("io.popen", 1, true))
+        check("Windows: the logger's command line quotes both paths",
+            command == '"C:\\Program Files\\Resolve\\fuscript.exe" "C:\\Users\\x\\Scripts\\Edit (v2)\\Time Tracker.lua" run child ',
+            command)
+
+        for _, path in ipairs({ paths.heartbeat, paths.settings, dayOne, dayTwo,
+                logs .. "/" .. CONFIG.MERGED_FOLDER .. "/2026-03-10_time.csv",
+                logs .. "/" .. CONFIG.MERGED_FOLDER .. "/2026-03-11_time.csv",
+                logs .. "/" .. CONFIG.MERGED_FOLDER, logs, scratch }) do
+            os.remove(path)
+        end
+        check("Windows: the test folder is cleaned up", not utils.directoryExists(scratch))
+    end
+end
+
 local function runSelfTest()
     local failures, checks = 0, 0
+    -- The checks tidy up with os.remove, which takes an empty folder away on
+    -- the Mac and not on Windows. For the length of the self-test it does
+    -- there too.
+    local plainRemove = os.remove
+    if WIN then
+        os.remove = function(path)
+            local removed, err = plainRemove(path)
+            if not removed and utils.directoryExists(path) then
+                return WIN.removeDir(path)
+            end
+            return removed, err
+        end
+    end
     local function check(name, condition, detail)
         checks = checks + 1
         if condition then
@@ -5544,6 +6468,21 @@ local function runSelfTest()
     -- Timestamps
     local iso = isoTime(base)
     check("ISO timestamp carries the UTC offset", iso:match("^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d[+-]%d%d:%d%d$") ~= nil, iso)
+    -- The offset itself, against local time minus UTC, for a date in
+    -- January and one in July: where the clocks change, the two differ
+    local offsetsMatch = true
+    for _, month in ipairs({ 1, 7 }) do
+        local t = os.time({ year = 2026, month = month, day = 15, hour = 12 })
+        local sign, hh, mm = isoTime(t):match("([+-])(%d%d):(%d%d)$")
+        local here, utc = os.date("*t", t), os.date("!*t", t)
+        utc.isdst = here.isdst
+        if not sign or (tonumber(hh) * 3600 + tonumber(mm) * 60) * (sign == "-" and -1 or 1)
+                ~= os.difftime(os.time(here), os.time(utc)) then
+            offsetsMatch = false
+        end
+    end
+    check("the UTC offset written is the real one, in January and in July", offsetsMatch,
+        isoTime(os.time({ year = 2026, month = 1, day = 15, hour = 12 })))
 
     -- Journal round trip through the JSON helpers
     local journal = utils.decodeJSON(utils.encodeJSON({
@@ -6275,6 +7214,10 @@ local function runSelfTest()
 
     checkPauseAndColumns(check)
     checkPagesAndShares(check)
+    if WIN then
+        WIN.selfTest(check)
+    end
+    os.remove = plainRemove
 
     print()
     if failures == 0 then
@@ -6289,8 +7232,6 @@ end
 -- MAIN SCRIPT
 -- ============================================================================
 
-local MAC_ONLY_MESSAGE = "Time Tracker works on macOS only for now."
-
 local mode = (type(arg) == "table" and type(arg[1]) == "string") and arg[1] or ""
 
 local PATHS, pathErr = buildPaths()
@@ -6298,12 +7239,61 @@ local osName = detectOS()
 
 if mode == "run" then
     -- Headless logger: no console header, everything goes to the log file
-    if not PATHS or osName ~= "mac" then
-        print(utils.STATUS.ERROR .. " " .. (pathErr or MAC_ONLY_MESSAGE))
+    if not PATHS or (osName ~= "mac" and not WIN) then
+        print(utils.STATUS.ERROR .. " " .. (pathErr or CONFIG.UNSUPPORTED_MESSAGE))
+        return
+    end
+    if WIN then
+        -- One logger at a time. The Mac's lockf wrapper decides that before
+        -- the logger starts; here the logger takes the mutex itself, waiting
+        -- as many seconds as its third argument says, and one that does not
+        -- get it ends without a word (the hook asks on every script run).
+        if WIN.claim(PATHS, tonumber(arg[3]) or 0) then
+            -- An error on the way would be lost with no console to show it:
+            -- it goes where the Mac's shell redirect puts it. (The logger's
+            -- own os.exit arrives here too, see finish in runLogger.)
+            local ran, failure = xpcall(function() runLogger(PATHS) end, debug.traceback)
+            if not ran and not PATHS.leaving then
+                local boot = io.open(PATHS.bootLog, "ab")
+                if boot then
+                    boot:write(os.date("%Y-%m-%d %H:%M:%S"), "  ", tostring(failure), "\n")
+                    boot:close()
+                end
+            end
+            WIN.letGo(PATHS)    -- done with the files: a window waiting for the mutex has it now, not at process end
+        end
+        if arg[2] == "child" then
+            os.exit(0)  -- skip fuscript's slow teardown
+        end
         return
     end
     runLogger(PATHS)
     return
+end
+
+-- For the self-test on Windows only: stands in for a logger that is alive
+-- and says nothing. Takes the mutex, keeps the file named by the second
+-- argument open if there is one, and stays until time_tracker_release
+-- appears in the data folder (a minute at most).
+if mode == "holdlock" then
+    if WIN and PATHS and WIN.claim(PATHS, 0) then
+        local kept = type(arg[2]) == "string" and arg[2] ~= "" and io.open(arg[2], "rb") or nil
+        local holding = io.open(PATHS.dataDir .. "/time_tracker_holding", "wb")
+        if holding then
+            holding:close()
+        end
+        for _ = 1, 600 do
+            if utils.fileExists(PATHS.dataDir .. "/time_tracker_release") then
+                break
+            end
+            utils.sleep(0.1)
+        end
+        if kept then
+            kept:close()
+        end
+        os.remove(PATHS.dataDir .. "/time_tracker_holding")
+    end
+    os.exit(0)
 end
 
 print("\n")
@@ -6320,8 +7310,8 @@ if mode == "status" or mode == "export" then
         utils.printError(pathErr or "Could not locate this script on disk.")
         return
     end
-    if osName ~= "mac" then
-        utils.printError(MAC_ONLY_MESSAGE)
+    if osName ~= "mac" and not WIN then
+        utils.printError(CONFIG.UNSUPPORTED_MESSAGE)
         return
     end
     local prefs = readSettingsFile(PATHS) or normalizeSettings(nil)
@@ -6363,9 +7353,9 @@ end
 
 -- The toolkit installer puts every script on every platform, so say this on
 -- screen: a console line alone looks like a script that does nothing
-if osName ~= "mac" then
-    utils.printError(MAC_ONLY_MESSAGE)
-    utils.showErrorDialog(ctx.ui, ctx.dispatcher, MAC_ONLY_MESSAGE, SCRIPT_INFO.NAME)
+if osName ~= "mac" and not WIN then
+    utils.printError(CONFIG.UNSUPPORTED_MESSAGE)
+    utils.showErrorDialog(ctx.ui, ctx.dispatcher, CONFIG.UNSUPPORTED_MESSAGE, SCRIPT_INFO.NAME)
     return
 end
 
