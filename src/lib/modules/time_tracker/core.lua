@@ -27,23 +27,40 @@ local utils = fromBundle("ResolveKit")
 -- ============================================================================
 
 local CONFIG = {
-    DIALOG_WIDTH = 920,             -- the width the window opens at, and its minimum: four menus in the Hours page's row
-    DIALOG_FALLBACK_HEIGHT = 520,   -- only used if the page heights cannot be read
-    DIALOG_MAX_EXTRA_WIDTH = 280,   -- how much wider than that the window can be dragged
-    DIALOG_MAX_EXTRA_HEIGHT = 300,  -- and how much taller
-    REPORT_TREE_HEIGHT = 300,       -- Hours page: height of the table when the window opens
-    REPORT_TREE_MIN_HEIGHT = 240,   -- ...and the least it gives up to the logging banner above it
-    REPORT_VALUE_WIDTH = 68,        -- Hours page: width of each of the five hours columns
-    REPORT_STARTED_WIDTH = 86,      -- Hours page: width of the Started column, when it shows
-    REPORT_EDGE_WIDTH = 24,         -- Hours page: what the table's frame and scroll bar take of its width
-    REPORT_NAME_MIN_WIDTH = 80,     -- Hours page: the least the name column is given
-    REPORT_COLUMN_MIN_WIDTH = 24,   -- Hours page: a remembered column width is kept between these two
+    -- The window. Sizes are those of its content: Resolve puts 10 px around
+    -- a window's content, so on screen the window is 20 px wider and taller.
+    DIALOG_WIDTH = 580,             -- the smallest width (600 on screen), which the window also opens at
+    DIALOG_MIN_HEIGHT = 660,        -- ...and the smallest height (680 on screen)
+    DIALOG_MAX_EXTRA_WIDTH = 620,   -- how much wider than that the window can be dragged
+    DIALOG_MAX_EXTRA_HEIGHT = 340,  -- and how much taller
+    DIALOG_PADDING = 28,            -- between the content's edge and the pages, and between the blocks of a page
+    COLUMN_WIDTH = 524,             -- Settings and First run: the width their content keeps in a wider window
+    EXPORT_DIALOG_WIDTH = 500,      -- the Export dialog, which has one size (520 x 620 on screen)
+    EXPORT_DIALOG_HEIGHT = 600,
+    RANGE_LABEL_WIDTH = 208,        -- Dashboard: the days between the two arrows; fixed, so the arrows never move
+    REPORT_TREE_HEIGHT = 200,       -- Dashboard: the height the table is measured at (it takes what the window has left)
+    REPORT_TREE_MIN_HEIGHT = 150,   -- ...and the least it is left with when the logging banner shows above it
+    REPORT_COLUMN_WIDTHS = {        -- Dashboard: the widths the hours columns start with
+        work = 66, active = 66, render = 66, idle = 58, away = 72,
+    },
+    REPORT_STARTED_WIDTH = 86,      -- Dashboard: width of the Started column, when it shows
+    REPORT_EDGE_WIDTH = 24,         -- Dashboard: what the table's frame and scroll bar take of its width
+    REPORT_NAME_MIN_WIDTH = 80,     -- Dashboard: the least the name column is given
+    REPORT_SPARE_MIN_WIDTH = 48,    -- Dashboard: the least empty space after the columns that gets a column of its own
+                                    -- (see reportLayout); no less than the narrowest the table lets a column be
+    REPORT_COLUMN_MIN_WIDTH = 24,   -- Dashboard: a remembered column width is kept between these two
     REPORT_COLUMN_MAX_WIDTH = 2000,
-    REPORT_MAX_ROWS = 200,          -- Hours page: rows listed before the rest is folded into one
-    REPORT_ROW_HEIGHT = 22,         -- Hours page: height of a row of the table, set through its style sheet
-    REPORT_HEADER_HEIGHT = 25,      -- ...and of its headings
-    REPORT_FRAME_HEIGHT = 2,        -- ...and what its border takes, top and bottom together
-    MERGE_BUTTON_WIDTH = 96,        -- Hours page: the Merge button beside the total, while it shows
+    REPORT_MAX_ROWS = 200,          -- Dashboard: rows listed before the rest is folded into one
+    REPORT_ROW_HEIGHT = 24,         -- Dashboard: height of a row of the table, set through its style sheet
+    REPORT_HEADER_HEIGHT = 26,      -- ...and of its headings
+    REPORT_FRAME_SIZE = 2,          -- ...and what its border takes of its height, and of its width
+    BREAKDOWN_PAGES = 3,            -- Dashboard: pages named in the bar under the total before the rest is "Other"
+    -- Dashboard: put the hours at the right of their columns, and the
+    -- headings with them. Off until a cell's alignment and the table's
+    -- heading line have been seen to work in Resolve: neither has run there
+    -- yet, and a table call that had not (a cell's font) once took Resolve
+    -- down. With it off the hours stay at the left, as they always were.
+    ALIGN_HOURS = false,
 
     POLL_S = 5,                     -- logger sample interval
     STOP_CHECK_S = 0.1,             -- between samples the logger looks for a stop or a pause this often
@@ -77,6 +94,16 @@ local CONFIG = {
 
     -- macOS, and Windows when its side of this script loaded (WIN)
     UNSUPPORTED_MESSAGE = "Time Tracker works on macOS and Windows only.",
+}
+
+-- The three characters of the window that are not ASCII, written as their
+-- UTF-8 bytes so that the source stays ASCII. They are plain punctuation,
+-- which every text font has; should a platform show boxes for them, this is
+-- the one place to put "-", "<" and ">" back.
+local GLYPHS = {
+    DASH = "\226\128\147",      -- an en dash: between two days, and for nothing in a cell of the table
+    PREVIOUS = "\226\128\185",  -- a single left angle quote: the arrow to the period before
+    NEXT = "\226\128\186",      -- ...and to the period after
 }
 
 local SETTINGS_KEY = "timeTracker"
@@ -165,8 +192,8 @@ two files together.
 
 ## Exported files
 
-Written by Export CSV on the Export page of the Time Tracker window, into a
-folder chosen at export. An export covers one period (a day, a week, a month
+Written by Export CSV in the Time Tracker window, into a folder chosen at
+export. An export covers one period (a day, a week, a month
 or all time) and replaces an earlier export of that period in the same
 folder. The file names end in the period, for example
 2026-11-01_to_2026-11-30.
@@ -194,16 +221,16 @@ period in one file. Same columns as the daily files.
 
 ## Deleted
 
-Time deleted on the Hours page of the Time Tracker window is moved here, into
-files named like the daily files it came from. Nothing reads this folder: the
-Hours page and exports leave it out. To put time back, quit Resolve and move
+Time deleted in the Time Tracker window is moved here, into files named like
+the daily files it came from. Nothing reads this folder: the window and
+exports leave it out. To put time back, quit Resolve and move
 the lines into the daily file of the same name. The folder can be emptied at
 any time.
 
 ## Merged
 
-When projects are merged on the Hours page of the Time Tracker window, their
-rows take one project name. The rows as they were before are copied here
+When projects are merged in the Time Tracker window, their rows take one
+project name. The rows as they were before are copied here
 first, into files named like the daily files. Nothing reads this folder. It
 is there so a merge can be put right by hand, and it can be emptied at any
 time.
@@ -816,22 +843,22 @@ local function normalizeSettings(raw)
         outputDir = text(raw.outputDir),            -- empty: the default folder, see logDir
         idleMinutes = idle,
         trackFocus = raw.trackFocus ~= false,
-        reportPeriod = text(raw.reportPeriod),      -- Hours page: the period and grouping last shown
+        reportUnit = text(raw.reportUnit),          -- Dashboard: day, week, month or all, and the grouping last shown
         reportGroup = text(raw.reportGroup),
         reportDetail = text(raw.reportDetail),      -- ...and what the lines under a project show (empty: timelines)
-        hideUnderMinutes = hide,                    -- Hours page: projects with less working time are left out
+        hideUnderMinutes = hide,                    -- Dashboard: projects with less working time are left out
         exportDir = text(raw.exportDir),            -- the folder the last export went to
-        exportPeriod = text(raw.exportPeriod),      -- Export page: the period last chosen there
-        reportSort = {                              -- Hours page: the sort last used, one per grouping
+        reportSort = {                              -- Dashboard: the sort last used, one per grouping
             project = text(sorts.project), day = text(sorts.day), page = text(sorts.page),
         },
         windowWidth = pixels(raw.windowWidth),      -- the size the window was left at; 0: its normal size
         windowHeight = pixels(raw.windowHeight),
-        columnWidths = {                            -- Hours page: the column widths the table was left with
-            afterName = columnWidth(widths.afterName),  -- (see reportLayout); 0: the normal width
+        columnWidths = {                            -- Dashboard: the column widths the table was left with
+            name = columnWidth(widths.name),        -- (see reportLayout); 0: the normal width
             started = columnWidth(widths.started),
             work = columnWidth(widths.work), active = columnWidth(widths.active),
             render = columnWidth(widths.render), idle = columnWidth(widths.idle),
+            away = columnWidth(widths.away),
         },
     }
 end
@@ -1182,6 +1209,7 @@ return {
     -- SCRIPT_INFO is added by the entry script, before it loads the other files
     utils = utils,
     CONFIG = CONFIG,
+    GLYPHS = GLYPHS,
     TIME_HEADER = TIME_HEADER,
     RENDER_HEADER = RENDER_HEADER,
     SUMMARY_HEADER = SUMMARY_HEADER,

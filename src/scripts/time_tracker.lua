@@ -22,23 +22,31 @@ local SCRIPT_INFO = {
         - States: active, idle (no input or playback), away (another app
           is in front) and render
         - A second CSV with one row per render job and its duration
-        - Hours page: the logged time for a day, a week, a month or all
-          time, grouped by project, by day or by page, and sorted by time
-          worked, by the day a project was started or by name. Under a
-          project the Show menu lists its timelines or its pages, each page
-          with its share of the project's working time. Projects under a
-          chosen number of minutes can be left out of the table
+        - Dashboard: the logged time of a day, a week or a month, stepped
+          through with two arrows, or of all time. The working time of the
+          period stands over a bar that splits it by Resolve page and
+          render, and under that a table groups it by project, by day or by
+          page, sorted by time worked, by the day a project was started or
+          by name. Under a project the Show menu lists its timelines or its
+          pages, each page with its share of the project's working time.
+          Projects under a chosen number of minutes can be left out of the
+          table
         - Deleting time: grouped by project, select projects or the
-          timelines under them and press Command-Delete (Ctrl-Delete on
-          Windows). Their time in the period shown leaves the logs and is
-          kept in a Deleted folder inside the log folder
-        - Merging projects: select two or more projects and click Merge to
-          put all their time under one name, for a project that was renamed
-          along the way. The rows as they were are kept in a Merged folder
-        - Export page: for the same periods, one small summary file (hours
-          per day, project, timeline and page) and one file of every row,
-          written to a folder chosen at export. The page shows what the
-          period holds before anything is written
+          timelines under them and click Delete in the bar that appears
+          over the table, or press Command-Delete (Ctrl-Delete on Windows).
+          Their time in the period shown leaves the logs and is kept in a
+          Deleted folder inside the log folder
+        - Merging projects: select two or more projects and click Merge in
+          that bar to put all their time under one name, for a project that
+          was renamed along the way. The rows as they were are kept in a
+          Merged folder
+        - Export CSV: for the period on the Dashboard, one small summary
+          file (hours per day, project, timeline and page), one file of
+          every row and one of every render job, each of which can be left
+          out, written to a folder chosen at export. The dialog shows what
+          the period holds before anything is written
+        - The state of the logging stands at the top right of the window,
+          and the Settings page turns automatic logging on and off
         - The window can be resized and the columns of its table dragged
           wider or narrower: it opens with the size and the column widths
           it was left with
@@ -99,7 +107,7 @@ local SCRIPT_INFO = {
         2. Click Enable Automatic Logging. This is done once: logging
            then starts with Resolve every time
         3. Open it again whenever the hours are needed: read them on the
-           Hours page, or get the files from the Export page
+           Dashboard, or get the files with Export CSV
 
 --]]
 
@@ -224,12 +232,13 @@ if mode == "status" or mode == "export" then
             return
         end
         local folder = type(arg[3]) == "string" and arg[3] ~= "" and arg[3] or Report.defaultExportDir(Core.logDir(prefs))
-        local result, exportErr = Report.runExport(Core.logDir(prefs), folder, period.id, os.time())
+        local fromDay, toDay = Report.periodRange(period.id, os.time())
+        local result, exportErr = Report.runExport(Core.logDir(prefs), folder, fromDay, toDay)
         if not result then
             utils.printError(exportErr)
             return
         end
-        Report.printExportResult(period, result)
+        Report.printExportResult(period.label, result)
         return
     end
 

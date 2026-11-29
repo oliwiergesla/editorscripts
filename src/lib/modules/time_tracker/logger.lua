@@ -863,7 +863,7 @@ local function runLogger(P)
 
     -- The journal is what a crash is recovered from. When it cannot be
     -- saved, the rows stay in memory and the next poll tries again; the log
-    -- says so once, and the heartbeat carries it to the Status page.
+    -- says so once, and the heartbeat carries it to the window.
     local journalError = nil
     local function journalNow(t)
         while #pending > CONFIG.MAX_PENDING_ROWS do

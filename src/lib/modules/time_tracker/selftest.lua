@@ -165,58 +165,111 @@ local function checkPauseAndColumns(check)
         and Dialog.timingLine({ pause = 0, change = 0.021, back = 0 }) == "took 0.02 s: no logger to pause, files 0.02 s",
         Dialog.timingLine({ held = "paused", pause = 0.124, change = 0.02, back = 0.05 }))
 
-    -- The Hours table's columns, against a stand-in for the table
+    -- The Dashboard table's columns, against a stand-in for the table
     local function fakeTree(width)
         local tree = { ColumnWidth = {}, width = width }
         function tree:Size()
             return { self.width, 300 }
         end
+        function tree:SetHeaderLabels(labels)
+            self.labels = labels
+            self.ColumnCount = math.max(self.ColumnCount or 0, #labels)
+        end
         return tree
     end
-    local edge, hours, startedWidth = CONFIG.REPORT_EDGE_WIDTH, CONFIG.REPORT_VALUE_WIDTH, CONFIG.REPORT_STARTED_WIDTH
+    local edge, startedWidth = CONFIG.REPORT_EDGE_WIDTH, CONFIG.REPORT_STARTED_WIDTH
+    local hours = CONFIG.REPORT_COLUMN_WIDTHS
+    local plainLabels = { "Project", "Work", "Active", "Render", "Idle", "Away" }
+    local startedLabels = { "Project", "Started", "Work", "Active", "Render", "Idle", "Away" }
+    -- What lies right of the names: the five hours columns and the table's edge
+    local after = edge + hours.work + hours.active + hours.render + hours.idle + hours.away
     local tree = fakeTree(700)
     local w = tree.ColumnWidth
     local columns = Dialog.reportLayout(tree, nil, paths)
     columns.capture()   -- nothing is set yet: nothing to read, nothing to resize
     columns.resized()
-    columns.apply(false)
+    columns.apply(false, plainLabels)
     check("columns open at their normal widths, the names taking what the others leave",
-        w[0] == 700 - edge - 5 * hours and w[1] == hours and w[4] == hours and w[5] == nil, w[0])
+        w[0] == 700 - after and w[1] == hours.work and w[4] == hours.idle and w[5] == hours.away and w[6] == nil
+        and #tree.labels == 6, w[0])
     columns.capture()
-    columns.apply(true)
+    columns.apply(true, startedLabels)
     check("the Started column takes its width from the names",
-        w[0] == 700 - edge - 5 * hours - startedWidth and w[1] == startedWidth and w[2] == hours and w[5] == hours,
-        w[0])
-
-    w[0], w[2] = 300, 100   -- the name column and Work, dragged wider
-    columns.capture()
-    columns.apply(true)
-    check("columns dragged by hand keep their widths when the table is filled again",
-        w[0] == 300 and w[1] == startedWidth and w[2] == 100 and w[3] == hours, w[0])
-    columns.capture()
-    columns.apply(false)
-    check("when the Started column goes the names take its room back, and Work stays as dragged",
-        w[0] == 300 + startedWidth and w[1] == 100 and w[2] == hours, w[0])
-
+        w[0] == 700 - after - startedWidth and w[1] == startedWidth and w[2] == hours.work
+        and w[6] == hours.away and #tree.labels == 7, w[0])
     tree.width = 820
     columns.resized()
-    check("a wider window gives its room to the names", w[0] == 300 + startedWidth + 120 and w[1] == 100, w[0])
-    w[0], tree.width = 400, 800     -- the names dragged narrower, then the window
+    check("a wider window gives its room to names that were never dragged narrower",
+        w[0] == 820 - after - startedWidth and #tree.labels == 7, w[0])
+    tree.width = 700
     columns.resized()
-    check("a name column dragged before a resize goes on from where it was dragged to", w[0] == 380, w[0])
+
+    w[0], w[2] = 300, 100   -- the name column and Work, dragged wider than the table has room for
+    columns.capture()
+    columns.apply(true, startedLabels)
+    check("columns dragged out past the table's edge: Work keeps its width and the names give way",
+        w[0] == 700 - after - startedWidth - (100 - hours.work) and w[2] == 100 and w[3] == hours.active, w[0])
+    columns.capture()
+    columns.apply(false, plainLabels)
+    check("when the Started column goes the names take its room, the hours staying at the table's edge",
+        w[0] == 700 - after - (100 - hours.work) and w[1] == 100 and w[2] == hours.active and tree.ColumnCount == 6
+        and #tree.labels == 6, w[0])
+
+    -- The hours with Work at 100, and then with Away at 90 as well
+    local dragged = after - hours.work + 100
+    w[0] = 300              -- the names, dragged narrower: the columns are narrower than the table now
+    tree.width = 300 + dragged + 120
+    columns.resized()
+    check("a window wider than the columns leaves them as they are, and the table ends in an empty column",
+        w[0] == 300 and w[1] == 100 and w[5] == hours.away and w[6] == 1 and #tree.labels == 7
+        and tree.labels[7] == "", w[0])
+    dragged = dragged - hours.away + 90
+    w[5] = 90               -- Away has an edge of its own there, and is dragged wider
+    tree.width = 300 + dragged + 60
+    columns.resized()
+    check("beside the empty column Away is dragged like any other", w[0] == 300 and w[5] == 90 and #tree.labels == 7,
+        w[5])
+    w[6] = 500              -- the empty column itself, dragged out past the table's edge
+    columns.resized()
+    check("an empty column dragged out past the edge is given its width again", w[6] == 1 and w[5] == 90, w[6])
+    tree.width = 300 + dragged + 20
+    columns.resized()
+    check("space too narrow for a column of its own is left to Away, and the empty column goes",
+        w[0] == 300 and w[5] == 90 and tree.ColumnCount == 6 and #tree.labels == 6, w[0])
+    tree.width = 300 + dragged + 120
+    columns.resized()
+    check("the empty column is back when the window grows before its edge has reached the last column",
+        w[0] == 300 and w[6] == 1 and #tree.labels == 7, w[0])
+    tree.width = 300 + dragged - 100
+    columns.resized()
+    check("once the window's edge reaches the last column the hours stay at it and the names give way",
+        w[0] == 200 and w[1] == 100 and w[5] == 90 and #tree.labels == 6, w[0])
+    w[5] = 400              -- the last column, dragged out past the table's edge
+    columns.resized()
+    check("a last column dragged out past the edge is given its width again", w[5] == 90 and w[0] == 200, w[5])
+    tree.width = 300 + dragged + 120
+    columns.resized()
+    check("from then on the hours stay at the edge however wide the window gets, the names taking the room",
+        w[0] == 420 and w[5] == 90 and #tree.labels == 6, w[0])
+    w[0] = 240              -- the names, dragged narrower again
+    tree.width = tree.width - 20
+    columns.resized()
+    check("until the name column is dragged narrower, which stays as it was dragged",
+        w[0] == 240 and w[6] == 1 and #tree.labels == 7, w[0])
 
     columns.capture()
     local kept = columns.saved()
     check("the widths to remember: what was dragged, and 0 for a column left at its normal width",
-        kept.work == 100 and kept.afterName == 420 and kept.active == 0 and kept.render == 0
-        and kept.idle == 0 and kept.started == 0, kept.afterName)
+        kept.name == 240 and kept.work == 100 and kept.away == 90 and kept.active == 0 and kept.render == 0
+        and kept.idle == 0 and kept.started == 0, kept.name)
     local reopened = fakeTree(800)
-    Dialog.reportLayout(reopened, Core.normalizeSettings({ columnWidths = kept }).columnWidths, paths).apply(false)
+    Dialog.reportLayout(reopened, Core.normalizeSettings({ columnWidths = kept }).columnWidths, paths)
+        .apply(false, plainLabels)
     check("the next window opens with the columns as they were left",
-        reopened.ColumnWidth[0] == 380 and reopened.ColumnWidth[1] == 100 and reopened.ColumnWidth[2] == hours,
-        reopened.ColumnWidth[0])
+        reopened.ColumnWidth[0] == 240 and reopened.ColumnWidth[1] == 100 and reopened.ColumnWidth[2] == hours.active
+        and reopened.ColumnWidth[5] == 90 and reopened.ColumnWidth[6] == 1, reopened.ColumnWidth[0])
     local narrow = fakeTree(400)
-    Dialog.reportLayout(narrow, { afterName = 2000 }, paths).apply(true)
+    Dialog.reportLayout(narrow, { work = 500 }, paths).apply(true, startedLabels)
     check("the name column never gets less than its minimum",
         narrow.ColumnWidth[0] == CONFIG.REPORT_NAME_MIN_WIDTH, narrow.ColumnWidth[0])
 
@@ -229,16 +282,18 @@ local function checkPauseAndColumns(check)
     function mute:Size()
         return { 700, 300 }
     end
+    function mute:SetHeaderLabels()
+    end
     os.remove(paths.log)
     local muted = Dialog.reportLayout(mute, nil, paths)
-    muted.apply(false)
+    muted.apply(false, plainLabels)
     muted.capture()
     muted.resized()
-    muted.apply(false)
+    muted.apply(false, plainLabels)
     local muteLog = Core.readFile(paths.log) or ""
     local _, notes = muteLog:gsub("does not give its column widths", "")
     check("a table that does not give its widths back keeps the normal ones, and the log says so once",
-        written[0] == 700 - edge - 5 * hours and written[1] == hours and muted.saved().afterName == 0
+        written[0] == 700 - after and written[1] == hours.work and muted.saved().name == 0
         and muted.saved().work == 0 and notes == 1, muteLog)
 
     -- The empty rows under the list, against a stand-in that keeps its rows
@@ -246,6 +301,8 @@ local function checkPauseAndColumns(check)
         local fake = { ColumnWidth = {}, height = height, rows = {} }
         function fake:Size()
             return { 700, self.height }
+        end
+        function fake:SetHeaderLabels()
         end
         function fake:NewItem()
             if refusesHiding then
@@ -268,12 +325,12 @@ local function checkPauseAndColumns(check)
         return fake
     end
     local rowHeight = CONFIG.REPORT_ROW_HEIGHT
-    local room = math.floor((300 - CONFIG.REPORT_FRAME_HEIGHT - CONFIG.REPORT_HEADER_HEIGHT) / rowHeight)
+    local room = math.floor((300 - CONFIG.REPORT_FRAME_SIZE - CONFIG.REPORT_HEADER_HEIGHT) / rowHeight)
     local short = rowTree(300)
     local shortLayout = Dialog.reportLayout(short, nil, paths)
     shortLayout.lines(4)    -- before the columns are set the table's size is not known: nothing yet
     local early = #short.rows
-    shortLayout.apply(false)
+    shortLayout.apply(false, plainLabels)
     shortLayout.lines(4)
     check("a short list is filled up with empty rows, as many as the table has room for",
         early == 0 and room > 8 and #short.rows == room - 4 and short:shown() == room - 4, #short.rows)
@@ -299,7 +356,7 @@ local function checkPauseAndColumns(check)
     local stubborn = rowTree(300, true)
     os.remove(paths.log)
     local stubbornLayout = Dialog.reportLayout(stubborn, nil, paths)
-    stubbornLayout.apply(false)
+    stubbornLayout.apply(false, plainLabels)
     stubbornLayout.lines(4)
     stubbornLayout.lines(7)
     stubbornLayout.lines(4)
@@ -308,12 +365,12 @@ local function checkPauseAndColumns(check)
         #stubborn.rows == room - 4 and hideNotes == 1, hideNotes)
 
     local tidied = Core.normalizeSettings({ columnWidths = { work = "100.7", idle = 5, active = 99999, started = -3,
-        afterName = "x" } }).columnWidths
+        name = "x", afterName = 300 } }).columnWidths
     check("remembered column widths: none by default, whole pixels, within their limits",
         Core.normalizeSettings(nil).columnWidths.work == 0 and Core.normalizeSettings({ columnWidths = 7 }).columnWidths.idle == 0
         and tidied.work == 100 and tidied.idle == CONFIG.REPORT_COLUMN_MIN_WIDTH
-        and tidied.active == CONFIG.REPORT_COLUMN_MAX_WIDTH and tidied.started == 0 and tidied.afterName == 0
-        and tidied.render == 0, tidied.work)
+        and tidied.active == CONFIG.REPORT_COLUMN_MAX_WIDTH and tidied.started == 0 and tidied.name == 0
+        and tidied.away == 0 and tidied.afterName == nil and tidied.render == 0, tidied.work)
 
     -- What the window raises an alert about
     check("the alert: logging that is off, a logger that is not responding, and nothing else",
@@ -321,14 +378,37 @@ local function checkPauseAndColumns(check)
         and Dialog.statusAlert({ otherCopy = true, stuck = true }) == nil
         and Dialog.statusAlert({ installed = true, running = true }) == nil
         and Dialog.statusAlert({ installed = true, stuck = true }) == "stuck")
-    local stuckCard = Dialog.statusCardHtml({ installed = true, stuck = true, loggerPid = 4242, totals = "Today: 1h active" })
-    local runningCard = Dialog.statusCardHtml({ installed = true, running = true, since = "09:00", totals = "Today: 1h active" })
-    check("a logger that is not responding: the card says so, names its process and drops the totals",
+    local stuckCard, stuckTall = Dialog.statusCardHtml({ installed = true, stuck = true, loggerPid = 4242 })
+    local runningCard, runningTall = Dialog.statusCardHtml({ installed = true, running = true, since = "09:00" })
+    check("a logger that is not responding: the box says so and names its process, in a third line",
         stuckCard:find("The logger is not responding", 1, true) ~= nil
-        and stuckCard:find("fuscript.exe (process 4242) in Task Manager", 1, true) ~= nil
-        and stuckCard:find("Today:", 1, true) == nil
+        and stuckCard:find("fuscript.exe (process 4242) in Task Manager", 1, true) ~= nil and stuckTall == true
         and runningCard:find("not responding", 1, true) == nil
-        and runningCard:find("Today: 1h active", 1, true) ~= nil)
+        and runningCard:find("Logger running since 09:00", 1, true) ~= nil and runningTall == false)
+    local offCard = Dialog.statusCardHtml({})
+    local otherCard, otherTall = Dialog.statusCardHtml({ otherCopy = true, otherDir = "/Scripts/Other" })
+    check("the box while logging is off, and while another copy has it on",
+        offCard:find("Automatic logging is off", 1, true) ~= nil
+        and offCard:find("Time in Resolve is not being recorded.", 1, true) ~= nil
+        and otherCard:find("runs from another copy", 1, true) ~= nil
+        and otherCard:find("Disable it there before enabling it here", 1, true) ~= nil and otherTall == true)
+
+    -- The state of the logging at the top right: the dot's color, whether
+    -- it is filled, and the text
+    local function plain(html)
+        return (html:gsub("<[^>]+>", ""):gsub("&nbsp;", " "))
+    end
+    local onColor, onFilled, onText = Dialog.statusLine({ installed = true, running = true, since = "14:14" })
+    local offColor, offFilled, offText = Dialog.statusLine({})
+    local _, stuckFilled, stuckText = Dialog.statusLine({ installed = true, stuck = true })
+    local _, idleFilled, idleText = Dialog.statusLine({ installed = true })
+    local _, _, otherText = Dialog.statusLine({ otherCopy = true, running = true })
+    check("the state at the top right: on with the time it started, off, not responding, not running",
+        onFilled == true and plain(onText) == "Logging on  since 14:14" and onColor ~= offColor
+        and offFilled == false and plain(offText) == "Logging off"
+        and stuckFilled == false and plain(stuckText) == "Logger not responding"
+        and idleFilled == false and plain(idleText) == "Logging on  logger not running"
+        and plain(otherText) == "Logging on  in another copy", plain(onText))
 
     for _, path in ipairs({ paths.settings, paths.journal, paths.heartbeat, paths.stop, paths.log }) do
         os.remove(path)
@@ -383,13 +463,13 @@ local function checkPagesAndShares(check)
     for _, pageRow in ipairs(Report.reportView(report, "page").rows) do
         byLabel[pageRow.label] = pageRow.seconds
     end
-    check("the Hours page counts a render on the page it was started from, and the file stays as logged",
+    check("the table counts a render on the page it was started from, and the file stays as logged",
         byLabel.Deliver ~= nil and byLabel.Deliver.render == 900 and byLabel.Deliver.away == 60
         and byLabel.Deliver.active == 300 and byLabel.Edit.active == 605 and byLabel.Color.active == 120
         and byLabel["(no page)"].active == 70 and Core.readFile(dayFile) == asLogged)
 
     local exportDir = folder .. "_export"
-    local exported = Report.runExport(folder, exportDir, "all", os.time())
+    local exported = Report.runExport(folder, exportDir, nil, nil)
     local summary = exported and Core.readFile(utils.joinPath(exportDir, exported.files[1])) or ""
     local rowsText = exported and Core.readFile(utils.joinPath(exportDir, exported.files[2])) or ""
     check("the summary export counts the same way, and the rows export holds the rows as logged",
@@ -441,8 +521,12 @@ local function checkPagesAndShares(check)
         and Report.REPORT_GROUPS[1].id == "project" and Report.REPORT_GROUPS[1].details[1].id == "timeline"
         and Report.REPORT_GROUPS[1].details[2].id == "page" and Report.REPORT_GROUPS[2].details == nil
         and Report.REPORT_GROUPS[3].details == nil)
-    check("the window is wide enough for four menus and no wider at most than before",
-        CONFIG.DIALOG_WIDTH == 920 and CONFIG.DIALOG_WIDTH + CONFIG.DIALOG_MAX_EXTRA_WIDTH == 1200)
+    check("the window: 600 by 680 on screen at its smallest, the Settings column as wide as its content there",
+        CONFIG.DIALOG_WIDTH == 580 and CONFIG.DIALOG_MIN_HEIGHT == 660
+        and CONFIG.DIALOG_WIDTH + CONFIG.DIALOG_MAX_EXTRA_WIDTH == 1200
+        and CONFIG.COLUMN_WIDTH == CONFIG.DIALOG_WIDTH - 2 * CONFIG.DIALOG_PADDING)
+    check("a cell's alignment stays untouched until it has been seen to work in Resolve",
+        CONFIG.ALIGN_HOURS == false)
 
     for _, name in ipairs(exported and exported.files or {}) do
         os.remove(utils.joinPath(exportDir, name))
@@ -453,6 +537,164 @@ local function checkPagesAndShares(check)
     os.remove(folder)
     check("the page test folders are cleaned up", not utils.directoryExists(folder)
         and not utils.directoryExists(exportDir))
+end
+
+-- The checks for the Dashboard: the periods its arrows step through, the bar
+-- under the total, and the bar over the table. A function of their own for
+-- the same reason.
+local function checkDashboard(check)
+    local dash = Core.GLYPHS.DASH
+    local function range(unit, anchor)
+        local from, to = Report.unitRange(unit, anchor)
+        return tostring(from) .. ".." .. tostring(to)
+    end
+    -- 29 November 2026 is a Sunday
+    check("a period is the day, the week from Monday or the month a day lies in; all time has no bounds",
+        range("day", "2026-11-29") == "2026-11-29..2026-11-29" and range("week", "2026-11-29") == "2026-11-23..2026-11-29"
+        and range("week", "2026-11-23") == "2026-11-23..2026-11-29" and range("month", "2026-11-29") == "2026-11-01..2026-11-30"
+        and range("month", "2028-02-10") == "2028-02-01..2028-02-29" and range("week", "2027-01-01") == "2026-12-28..2027-01-03"
+        and range("all", "2026-11-29") == "nil..nil" and range("week", "soon") == "nil..nil", range("week", "2027-01-01"))
+    check("an arrow moves a day, a week or a month, over the ends of months and years",
+        Report.stepAnchor("day", "2026-11-30", 1) == "2026-12-01" and Report.stepAnchor("day", "2027-01-01", -1) == "2026-12-31"
+        and Report.stepAnchor("week", "2026-11-29", -1) == "2026-11-22" and Report.stepAnchor("week", "2026-12-30", 1) == "2027-01-06"
+        and Report.stepAnchor("month", "2026-01-31", 1) == "2026-02-01" and Report.stepAnchor("month", "2026-01-15", -1) == "2025-12-01"
+        and Report.stepAnchor("month", "2026-12-31", 1) == "2027-01-01" and Report.stepAnchor("all", "2026-11-29", 1) == "2026-11-29")
+    check("the days of a period: a week, a week over two months, over two years, a day, a month",
+        Report.rangeLabel("week", "2026-11-23", "2026-11-29") == "Mon 23 " .. dash .. " Sun 29 Nov 2026"
+        and Report.rangeLabel("week", "2026-11-30", "2026-12-06") == "Mon 30 Nov " .. dash .. " Sun 6 Dec 2026"
+        and Report.rangeLabel("week", "2026-12-28", "2027-01-03") == "28 Dec 2026 " .. dash .. " 3 Jan 2027"
+        and Report.rangeLabel("day", "2026-11-29", "2026-11-29") == "Sun 29 Nov 2026"
+        and Report.rangeLabel("month", "2026-11-01", "2026-11-30") == "November 2026",
+        Report.rangeLabel("week", "2026-11-30", "2026-12-06"))
+    check("all time is named by its first and last day, and by its name when there is none",
+        Report.rangeLabel("all", "2026-10-23", "2026-11-29") == "23 Oct " .. dash .. " 29 Nov 2026"
+        and Report.rangeLabel("all", "2025-10-23", "2026-11-29") == "23 Oct 2025 " .. dash .. " 29 Nov 2026"
+        and Report.rangeLabel("all", "2026-11-29", "2026-11-29") == "29 Nov 2026"
+        and Report.rangeLabel("all", nil, nil) == "All time" and Report.rangeLabel("week", nil, nil) == "",
+        Report.rangeLabel("all", "2026-10-23", "2026-11-29"))
+    check("what the total is the time of: the period today lies in by name, a past one by its days",
+        Report.periodPhrase("day", "2026-11-29", "2026-11-29", "2026-11-29") == "today"
+        and Report.periodPhrase("week", "2026-11-23", "2026-11-29", "2026-11-25") == "this week"
+        and Report.periodPhrase("month", "2026-11-01", "2026-11-30", "2026-11-30") == "this month"
+        and Report.periodPhrase("day", "2026-11-28", "2026-11-28", "2026-11-29") == "on Sat 28 Nov 2026"
+        and Report.periodPhrase("week", "2026-11-16", "2026-11-22", "2026-11-29") == "Mon 16 " .. dash .. " Sun 22 Nov 2026"
+        and Report.periodPhrase("month", "2026-10-01", "2026-10-31", "2026-11-29") == "in October 2026"
+        and Report.periodPhrase("all", nil, nil, "2026-11-29") == "in total")
+    check("the Dashboard's periods: week first, then day, month and all time",
+        Report.DEFAULT_UNIT == "week" and Report.PERIOD_UNITS[1].id == "week" and Report.PERIOD_UNITS[4].id == "all"
+        and Report.PERIOD_UNITS[4].label == "All time" and Report.indexOfId(Report.PERIOD_UNITS, "month") == 3
+        and Report.indexOfId(Report.PERIOD_UNITS, "this_month") == nil)
+
+    -- The bar under the total: active time by page, then every render
+    local worked = Report.newReport()
+    local function add(project, page, state, seconds)
+        Report.addSeconds(worked, "2026-11-25", project, "T", page, state, seconds)
+    end
+    add("A", "edit", "active", 1920)
+    add("B", "edit", "active", 60)
+    add("A", "color", "active", 1140)
+    add("A", "fairlight", "active", 360)
+    add("A", "deliver", "render", 120)
+    add("A", "edit", "idle", 9999)
+    add("A", "media", "away", 9999)
+    local function names(parts)
+        local out, total = {}, 0
+        for index, part in ipairs(parts) do
+            out[index] = part.label .. "=" .. part.seconds
+            total = total + part.seconds
+        end
+        return table.concat(out, " "), total
+    end
+    local three, threeTotal = names(Report.pageBreakdown(worked, 3))
+    check("the bar: pages by active time, most first, render last, idle and away left out",
+        three == "Edit=1980 Color=1140 Fairlight=360 Render=120" and threeTotal == Report.workSeconds(worked.total),
+        three)
+    add("A", "deliver", "active", 90)
+    local four = names(Report.pageBreakdown(worked, 3))
+    check("a single page over the limit keeps its name", four == "Edit=1980 Color=1140 Fairlight=360 Deliver=90 Render=120",
+        four)
+    add("A", "fusion", "active", 30)
+    add("A", "", "active", 45)
+    local folded, foldedTotal = names(Report.pageBreakdown(worked, 3))
+    local fewer = names(Report.pageBreakdown(worked, 2))
+    check("more pages than that fold into Other, and the parts still add up to the working time",
+        folded == "Edit=1980 Color=1140 Fairlight=360 Other=165 Render=120"
+        and foldedTotal == Report.workSeconds(worked.total)
+        and fewer == "Edit=1980 Color=1140 Other=525 Render=120", folded .. " // " .. fewer)
+    check("a period without work has no parts, and one of renders only has one",
+        #Report.pageBreakdown(Report.newReport(), 3) == 0
+        and names(Report.pageBreakdown({ cells = { { page = "deliver", seconds = { render = 60, away = 5 } } } }, 3))
+            == "Render=60")
+
+    local style = Dialog.barStyle(Report.pageBreakdown(worked, 3), 524, "#282828", "#3C3C3C")
+    local stops = {}
+    for at, color in style:gmatch("stop:([%d%.]+) (#%x+)") do
+        stops[#stops + 1] = { tonumber(at), color }
+    end
+    local rising, gaps = true, 0
+    for index = 2, #stops do
+        rising = rising and stops[index][1] >= stops[index - 1][1]
+        if stops[index][2] == "#282828" and stops[index - 1][2] == "#282828" then
+            gaps = gaps + 1
+        end
+    end
+    check("the bar is drawn as one gradient: a stretch per part from end to end, a gap between two parts",
+        style:find("qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0.0000 #E6E6E6", 1, true) ~= nil
+        and #stops == 5 * 2 + 4 * 2 and rising and gaps == 4 and stops[1][1] == 0 and stops[#stops][1] == 1
+        and stops[#stops][2] == "#505050", style)
+    local tiny = Dialog.barStyle({ { seconds = 100000 }, { seconds = 1 } }, 500, "#282828", "#3C3C3C")
+    local lastStart = tonumber(tiny:match("stop:([%d%.]+) #B4B4B4"))
+    check("a part too small to see is still wide enough to be seen", lastStart ~= nil
+        and math.abs((1 - lastStart) * 500 - 4) < 0.1, tiny)
+    check("no work, no parts: the bar is one empty stretch",
+        Dialog.barStyle({}, 524, "#282828", "#3C3C3C") == "QLabel { background-color: #3C3C3C; }"
+        and Dialog.barStyle({ { seconds = 0 } }, 524, "#282828", "#3C3C3C"):find("qlineargradient", 1, true) == nil)
+    local long = {}
+    for index, name in ipairs({ "Fairlight", "Color", "Edit", "Other", "Render" }) do
+        long[index] = { label = name, seconds = 36000 + 60 * index }
+    end
+    check("the line under the bar knows when its entries do not fit side by side",
+        Dialog.legendFits(Report.pageBreakdown(worked, 3), 524) and not Dialog.legendFits(long, 524)
+        and Dialog.legendFits(long, 1000) and Dialog.legendFits({}, 100))
+
+    -- The bar over the table
+    local one = Dialog.selectionSummary({ projects = 1 })
+    local two = Dialog.selectionSummary({ projects = 2, timelines = 1 })
+    local pagesOnly = Dialog.selectionSummary({ projects = 1, pages = 2 })
+    local folds = Dialog.selectionSummary({ other = 1 })
+    local all = Dialog.selectionSummary({ projects = 3, timelines = 2, other = 1 })
+    check("one project selected: it can be deleted, and merging waits for a second",
+        one.text == "1 project selected" and one.delete and not one.merge and one.mergeText == "Merge Projects")
+    check("two projects and a timeline: both buttons, and the count on Merge",
+        two.text == "2 projects and 1 timeline selected" and two.delete and two.merge
+        and two.mergeText == "Merge 2 Projects", two.text)
+    check("a page among the lines, or only a row that stands for several projects: nothing to delete",
+        pagesOnly.text == "1 project and 2 pages selected" and not pagesOnly.delete
+        and folds.text == "1 other row selected" and not folds.delete and not folds.merge
+        and all.text == "3 projects, 2 timelines and 1 other row selected" and all.delete
+        and all.mergeText == "Merge 3 Projects", all.text)
+
+    -- Whether anything was ever logged, for the page shown before that
+    local folder = os.tmpname()
+    os.remove(folder)
+    local before = Report.hasLoggedTime(folder)
+    utils.createDirectory(folder)
+    local empty = Report.hasLoggedTime(folder)
+    local renders = utils.joinPath(folder, "2026-11-25_renders.csv")
+    Core.writeFileAtomic(renders, Core.RENDER_HEADER .. "\n")
+    local rendersOnly = Report.hasLoggedTime(folder)
+    local day = utils.joinPath(folder, "2026-11-25_time.csv")
+    Core.writeFileAtomic(day, Core.TIME_HEADER .. "\n"
+        .. Core.csvLine({ "2026-11-25", "s", "e", 60, "active", "A", "T", "edit", "one", "change" }) .. "\n")
+    local loaded = Report.loadReport(folder, nil, nil, nil)
+    check("nothing was logged until there is a daily time file, and a report knows its first and last day",
+        not before and not empty and not rendersOnly and Report.hasLoggedTime(folder)
+        and loaded.firstDay == "2026-11-25" and loaded.lastDay == "2026-11-25"
+        and Report.loadReport(folder, "2026-12-01", "2026-12-31", nil).firstDay == nil)
+    os.remove(renders)
+    os.remove(day)
+    os.remove(folder)
+    check("the Dashboard test folder is cleaned up", not utils.directoryExists(folder))
 end
 
 local function addWindowsChecks()
@@ -903,14 +1145,15 @@ local function runSelfTest()
     check("the last export folder is kept as text", tidy.exportDir == ""
         and Core.normalizeSettings({ exportDir = "/Volumes/Out" }).exportDir == "/Volumes/Out")
     local sized = Core.normalizeSettings({ windowWidth = "912.6", windowHeight = -4, reportSort = { day = "work", page = 7 },
-        exportPeriod = "last_month" })
+        reportUnit = "month", reportPeriod = "last_month" })
     check("window size: none by default, whole pixels, never negative",
         Core.normalizeSettings(nil).windowWidth == 0 and Core.normalizeSettings(nil).windowHeight == 0
         and sized.windowWidth == 912 and sized.windowHeight == 0, sized.windowWidth)
-    check("a sort is kept per grouping, and the export period on its own", sized.reportSort.day == "work"
+    check("a sort is kept per grouping, and the length of the period; the old period names are let go", sized.reportSort.day == "work"
         and sized.reportSort.page == "" and sized.reportSort.project == ""
         and Core.normalizeSettings({ reportSort = "work" }).reportSort.project == ""
-        and sized.exportPeriod == "last_month" and sized.reportPeriod == "")
+        and sized.reportUnit == "month" and Core.normalizeSettings(nil).reportUnit == ""
+        and sized.reportPeriod == nil and sized.exportPeriod == nil)
 
     -- Report: one cell per day, project, timeline and page
     local timeLines = {
@@ -1056,13 +1299,19 @@ local function runSelfTest()
     local nothingLeft, allHidden = Report.hideSmallProjects(report, 24 * 3600)
     check("every project can be hidden", #nothingLeft.cells == 0 and allHidden.projects == 2
         and Report.workSeconds(allHidden.seconds) == 18900)
-    local workLine, noteLine = Dialog.totalLines(report, hidden, 121)
+    local workLine, noteLine = Dialog.workLine(report.total), Dialog.hiddenNote(hidden, 121)
+    local totalLine = Dialog.summaryHtml(report.total, "this week", hidden, 121):gsub("<[^>]+>", ""):gsub("&nbsp;", " ")
     check("the total stays the whole period and the note names what is hidden",
-        workLine:find("Work 5h 15m", 1, true) == 1
-        and noteLine:find("1 project under 121m hidden (2h 00m of work).", 1, true) == 1,
-        workLine .. " // " .. noteLine)
+        workLine == "Work 5h 15m (active 5h 00m + render 15m)" and noteLine == "1 project under 121m hidden"
+        and totalLine == "5h 15m   worked this week (1 project under 121m hidden)", workLine .. " // " .. totalLine)
     check("nothing hidden, nothing said about it",
-        select(2, Dialog.totalLines(report, nothingHidden, 0)):find("hidden", 1, true) == nil)
+        Dialog.hiddenNote(nothingHidden, 0) == nil
+        and Dialog.summaryHtml(report.total, "today", nothingHidden, 0):find("hidden", 1, true) == nil)
+    check("a period without work, and one without anything",
+        Dialog.workLine({ idle = 60 }) == "No working time in this period"
+        and Dialog.workLine({}) == "No time logged in this period"
+        and Dialog.summaryHtml({}, "today", nil, 0):find(">0m<", 1, true) ~= nil
+        and Dialog.summaryHtml({ active = 30 }, "today", nil, 0):find("&lt;1m", 1, true) ~= nil)
 
     -- The span a running logger still has open
     local openJournal = {
@@ -1124,27 +1373,28 @@ local function runSelfTest()
     os.remove(utils.joinPath(startFolder, "2026-02-03_time.csv"))
     os.remove(startFolder)
 
-    -- What the Export page says a period holds
-    local preview = Report.exportPreview(logFolder, "all", base)
+    -- What the Export dialog says a period holds
+    local preview = Report.exportPreview(logFolder, nil, nil)
     check("the export preview: range, days, projects and hours", preview ~= nil and preview.from == "2026-03-10"
         and preview.to == "2026-03-11" and preview.days == 2 and preview.projects == 2
         and preview.total.active == 18000 and preview.total.render == 900 and preview.renders == 0,
         preview and preview.days)
-    local monthPreview = Report.exportPreview(logFolder, "this_month", base)
+    local monthPreview = Report.exportPreview(logFolder, Report.periodRange("this_month", base))
     check("a bounded period previews its own range", monthPreview ~= nil and monthPreview.from == "2026-03-01"
         and monthPreview.to == "2026-03-31" and monthPreview.days == 2, monthPreview and monthPreview.from)
-    check("an empty period has no preview", Report.exportPreview(logFolder, "today", base + 30 * 86400) == nil)
+    local laterDay = Core.dayOf(base + 30 * 86400)
+    check("an empty period has no preview", Report.exportPreview(logFolder, laterDay, laterDay) == nil)
 
     -- Export into a chosen folder, outside the log folder
     local exportDir = logFolder .. "_export"
     check("nothing to export is known before a folder is chosen",
-        Report.exportSources(logFolder, "today", base + 30 * 86400) == nil
-        and Report.exportSources(logFolder .. "_missing", "all", base) == nil
-        and Report.exportSources(logFolder, "all", base) ~= nil)
+        Report.exportSources(logFolder, laterDay, laterDay) == nil
+        and Report.exportSources(logFolder .. "_missing", nil, nil) == nil
+        and Report.exportSources(logFolder, nil, nil) ~= nil)
     check("export of a period without logs writes nothing",
-        Report.runExport(logFolder, exportDir, "today", base + 30 * 86400) == nil
+        Report.runExport(logFolder, exportDir, laterDay, laterDay) == nil
         and not utils.directoryExists(exportDir))
-    local exported, exportErr = Report.runExport(logFolder, exportDir, "all", base)
+    local exported, exportErr = Report.runExport(logFolder, exportDir, nil, nil)
     local exportedSummary = Core.readFile(utils.joinPath(exportDir, "time_summary_all.csv")) or ""
     local exportedRows = Core.readFile(utils.joinPath(exportDir, "time_rows_all.csv")) or ""
     check("export writes the summary and the rows into the chosen folder", exported ~= nil
@@ -1158,6 +1408,25 @@ local function runSelfTest()
     for _, name in ipairs({ "time_summary_all.csv", "time_rows_all.csv" }) do
         os.remove(utils.joinPath(exportDir, name))
     end
+
+    -- An export of some of the files only
+    local onlySummary = Report.runExport(logFolder, exportDir, "2026-03-10", "2026-03-10",
+        { summary = true, timeRows = false, renderRows = true })
+    check("an export writes the files that were chosen and no other, and still knows the hours",
+        onlySummary ~= nil and #onlySummary.files == 1 and onlySummary.files[1] == "time_summary_2026-03-10.csv"
+        and onlySummary.timeRows == 0 and Report.workSeconds(onlySummary.summary.total) > 0
+        and utils.fileExists(utils.joinPath(exportDir, "time_summary_2026-03-10.csv"))
+        and not utils.fileExists(utils.joinPath(exportDir, "time_rows_2026-03-10.csv")),
+        onlySummary and #onlySummary.files)
+    os.remove(utils.joinPath(exportDir, "time_summary_2026-03-10.csv"))
+    local onlyRows = Report.runExport(logFolder, exportDir, "2026-03-10", "2026-03-10", { timeRows = true })
+    local nothingChosen, nothingErr = Report.runExport(logFolder, exportDir, nil, nil,
+        { summary = false, timeRows = false, renderRows = true })
+    check("the rows alone can be exported, and nothing chosen is said, not written",
+        onlyRows ~= nil and #onlyRows.files == 1 and onlyRows.files[1] == "time_rows_2026-03-10.csv"
+        and onlyRows.timeRows > 0 and nothingChosen == nil and nothingErr == "No file was chosen to export.",
+        nothingErr)
+    os.remove(utils.joinPath(exportDir, "time_rows_2026-03-10.csv"))
     os.remove(exportDir)
     os.remove(utils.joinPath(logFolder, "2026-03-10_time.csv"))
     os.remove(utils.joinPath(logFolder, "2026-03-11_time.csv"))
@@ -1184,7 +1453,7 @@ local function runSelfTest()
     local keepMain, keepScratch = aTimeRow("2026-03-10", 700, "active", keepName, "Main"),
         aTimeRow("2026-03-10", 50, "away", keepName, "Scratch")
     local keepNamedJunk = aTimeRow("2026-03-10", 30, "active", keepName, "Junk")  -- a timeline named like a project
-    local tornRow = "2026-03-10,s,e,40,active,Junk"     -- cut short after the project: the Hours page counts it
+    local tornRow = "2026-03-10,s,e,40,active,Junk"     -- cut short after the project: the Dashboard counts it
     local tornLine = "2026-03-10,s,e"                   -- cut short before the seconds: no row at all
     local junkAlone = aTimeRow("2026-03-11", 900, "render", "Junk", "T1")
     local junkRender, keepRender = aRenderRow("2026-03-10", "Junk", "T1"), aRenderRow("2026-03-10", keepName, "Main")
@@ -1225,9 +1494,9 @@ local function runSelfTest()
         and Core.readFile(utils.joinPath(keptFolder, "2026-03-11_time.csv")) == fileOf(Core.TIME_HEADER, { junkAlone })
         and Core.readFile(utils.joinPath(keptFolder, "2026-03-10_renders.csv")) == fileOf(Core.RENDER_HEADER, { junkRender }))
     local afterDelete = Report.loadReport(delFolder, nil, nil, nil)
-    check("the Hours page and exports never read the Deleted folder", afterDelete ~= nil and afterDelete.days == 2
+    check("the Dashboard and exports never read the Deleted folder", afterDelete ~= nil and afterDelete.days == 2
         and afterDelete.total.active == 600 + 300 + 700 + 30 and afterDelete.total.render == nil
-        and Report.exportPreview(delFolder, "all", base).days == 2, afterDelete and afterDelete.total.active)
+        and Report.exportPreview(delFolder, nil, nil).days == 2, afterDelete and afterDelete.total.active)
 
     local scratchTargets = { projects = {}, timelines = { [keepName] = { Scratch = true } } }
     local oneTimeline, timelineErr = Report.deleteLoggedTime(delFolder, nil, nil, scratchTargets)
@@ -1308,6 +1577,10 @@ local function runSelfTest()
         Dialog.deleteWarningText({ several[2] }, "Today", false):find("Today: 1m logged, none of it work.", 1, true) ~= nil
         and Dialog.deleteWarningText({ { label = "A", seconds = { render = 120 } } }, "Today", false)
             :find("2m logged, all of it work.", 1, true) ~= nil)
+
+    local dated = Dialog.deleteWarningText(eight, "Mon 23 " .. Core.GLYPHS.DASH .. " Sun 29 Nov 2026", false)
+    check("a period named by its days keeps its capitals in the warning",
+        dated:find("8 projects, Mon 23 " .. Core.GLYPHS.DASH .. " Sun 29 Nov 2026\n", 1, true) == 1, dated)
 
     -- What a selection takes
     local rowA = { key = "A", label = "A", seconds = { active = 100 }, children = {
@@ -1556,6 +1829,7 @@ local function runSelfTest()
 
     checkPauseAndColumns(check)
     checkPagesAndShares(check)
+    checkDashboard(check)
     if WIN then
         WIN.selfTest(check)
     end

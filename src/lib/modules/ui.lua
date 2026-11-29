@@ -1423,6 +1423,15 @@ end
 --   sidebar.allowResize()           -- AFTER Show, when the user may resize: lifts the opening lock
 --   ...
 --   local width, height = sidebar.size()   -- e.g. in the Close handler, to save for the next openSize
+--
+-- A dialog that has navigation of its own in place of the sidebar (buttons
+-- in a row at the top, say) can still be sized and switched by
+-- wireSidebarPages in fixed-size mode. It builds its MainContent itself, the
+-- way createSidebarLayout does: one hidden group per page (ID = page.id,
+-- Weight = 1), a page without a stretch element keeping its content in a
+-- group named page.id .. "Body" (Weight = 0) with the spare height outside
+-- it. Its pages need no nav text, and it calls show(index) from its own
+-- buttons. See modules/time_tracker/dialog.lua.
 
 local SIDEBAR = {
     NAV_WIDTH = 150,
@@ -1603,6 +1612,9 @@ end
 --     fixedSize: true when createSidebarLayout was given fixedSize,
 --     fallbackHeight: fixed size: client height in px when the page heights
 --             cannot be read,
+--     minHeight: fixed size: the least client height in px. A window whose
+--             tallest page needs less is this high all the same, and the
+--             pages' spare height takes the difference,
 --     maxExtraWidth, maxExtraHeight: fixed size: px the user may add to the
 --             natural size by dragging, once allowResize has been called
 --             (default 0),
@@ -1621,6 +1633,14 @@ function UI.wireSidebarPages(win, width, pages, options)
     local current = math.max(1, math.min(#pages, tonumber(options.initial) or 1))
     local fixedSize = options.fixedSize and true or false
 
+    -- A dialog with navigation of its own has no sidebar buttons to restyle
+    local function styleNav(index, style)
+        local button = items[sidebarNavId(index)]
+        if button then
+            button.StyleSheet = style
+        end
+    end
+
     win:Resize({width, SIDEBAR.PREWARM_HEIGHT})
     local tallest, allRead = 0, true
     for _, page in ipairs(pages) do
@@ -1638,7 +1658,7 @@ function UI.wireSidebarPages(win, width, pages, options)
         element.Hidden = true
     end
     items[pages[current].id].Hidden = false
-    items[sidebarNavId(current)].StyleSheet = S.NAV_ACTIVE
+    styleNav(current, S.NAV_ACTIVE)
     win:RecalcLayout()
 
     -- Fixed size: the natural size is the width given and the height of the
@@ -1656,6 +1676,7 @@ function UI.wireSidebarPages(win, width, pages, options)
         else
             fixedHeight = tonumber(options.fallbackHeight) or SIDEBAR.FALLBACK_HEIGHT
         end
+        fixedHeight = math.max(fixedHeight, math.floor(tonumber(options.minHeight) or 0))
 
         local openWidth, openHeight = width, fixedHeight
         local wanted = type(options.openSize) == "table" and options.openSize or {}
@@ -1683,8 +1704,8 @@ function UI.wireSidebarPages(win, width, pages, options)
             return
         end
         local previous = current
-        items[sidebarNavId(previous)].StyleSheet = S.NAV_INACTIVE
-        items[sidebarNavId(index)].StyleSheet = S.NAV_ACTIVE
+        styleNav(previous, S.NAV_INACTIVE)
+        styleNav(index, S.NAV_ACTIVE)
         current = index
         if fixedSize then
             -- The window keeps its size. Hide first: two pages laid out
@@ -1706,8 +1727,10 @@ function UI.wireSidebarPages(win, width, pages, options)
     end
 
     for index in ipairs(pages) do
-        win.On[sidebarNavId(index)].Clicked = function(ev)
-            show(index)
+        if items[sidebarNavId(index)] then
+            win.On[sidebarNavId(index)].Clicked = function(ev)
+                show(index)
+            end
         end
     end
 
