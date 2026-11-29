@@ -1,6 +1,6 @@
 local SCRIPT_INFO = {
     NAME = "Time Tracker",
-    VERSION = "0.1.0",
+    VERSION = "1.0.0",
     MIN_RESOLVE = "21.0",
 }
 
