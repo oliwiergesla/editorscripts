@@ -1876,7 +1876,18 @@ local function showExportDialog(d)
                 Weight = 0,
                 Spacing = 0,
                 ui:HGap(CHECK_INDENT),
-                lineLabel(ui, id .. "Text", FONT.BODY, SUBTLE_STYLE, description),
+                -- One line, cut off at the right when too long (see
+                -- lineLabel); the weight gives it the rest of the row,
+                -- where without one it would get its least width only
+                ui:Label{
+                    ID = id .. "Text",
+                    Text = description,
+                    Font = ui:Font{ PixelSize = FONT.BODY },
+                    MinimumSize = {100, 20},
+                    MaximumSize = {UNBOUNDED, 20},
+                    StyleSheet = SUBTLE_STYLE,
+                    Weight = 1,
+                },
             },
         }
     end
@@ -1972,11 +1983,7 @@ local function showExportDialog(d)
             },
             ui:HGap(PAD),
         },
-
-        utils.createFooter(ui, {
-            scriptName = Core.SCRIPT_INFO.NAME,
-            version = Core.SCRIPT_INFO.VERSION,
-        }),
+        -- No footer: the window it was opened from shows one
     })
 
     utils.applyDialogPlatformAttributes(win)
