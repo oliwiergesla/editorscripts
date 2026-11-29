@@ -293,16 +293,32 @@ local function statusCardHtml(status)
     return settingsBoxHtml(line1, line1Color, lines), boxHeight(line1, lines)
 end
 
+-- What stands in the way of a logger that is running, in a few words, or
+-- nil: it cannot save its journal, it cannot write to the log folder (the
+-- time is kept and written when it can), or Resolve gives it no answers
+-- (nothing is recorded meanwhile)
+local function statusProblem(status)
+    if status.journalError then
+        return "journal not saved"
+    elseif status.outputError then
+        return "log folder unavailable"
+    elseif status.apiDown then
+        return "Resolve not answering"
+    end
+    return nil
+end
+
 -- The state of the logging for the right end of the total's line. Returns
 -- the color of the dot in front of it, whether the dot is filled (a ring
 -- otherwise), and the text; nothing while there is an alert, which says it
--- above the period instead (see statusAlert).
+-- above the period instead (see statusAlert). A logger that runs with
+-- something in its way is not shown as well: an amber ring, and what it is.
 local function statusLine(status)
-    local function words(text, more)
+    local function words(text, more, moreColor)
         local html = string.format('<span style="color:%s;">%s</span>', COLORS.textBody, escapeHtml(text))
         if more then
             html = html .. string.format('&nbsp;&nbsp;<span style="color:%s;">%s</span>',
-                COLORS.textSubtle, escapeHtml(more))
+                moreColor or COLORS.textSubtle, escapeHtml(more))
         end
         return html
     end
@@ -311,6 +327,10 @@ local function statusLine(status)
     elseif status.otherCopy then
         return COLORS.textSubtle, false, words("Logging on", "in another copy")
     elseif status.running or status.waiting then
+        local problem = statusProblem(status)
+        if problem then
+            return WARNING_COLOR, false, words("Logging on", problem, WARNING_COLOR)
+        end
         return COLORS.accentSuccess, true, words("Logging on")
     end
     return COLORS.textSubtle, false, words("Logging on", "logger not running")
@@ -686,56 +706,105 @@ end
 -- took: { held = "paused" or "gone" (nil without a logger), pause, change,
 -- back }, the last three in seconds.
 --
--- Windows is stricter about who may touch the files. The daily files and the
--- journal change only with the logger's "paused" in hand, or with its mutex
--- in the window's: then no logger is alive, and the mutex is kept until the
--- change has finished, so the startup hook cannot start one halfway. That
--- holds without a hook too (logging false), for a logger that outlived a
--- Disable. A logger that is alive and does not step aside is never ended:
--- nothing is changed, and timing.refused carries what to tell the user.
+-- Who may touch the files is strict. The daily files and the journal change
+-- only with the logger's "paused" in hand, or with its lock in the window's:
+-- then no logger is alive, what the last one left is written out first, and
+-- the lock is kept until the change has finished, so the startup hook
+-- cannot start one halfway. That holds without a hook too (logging false),
+-- for a logger that outlived a Disable. A logger that is alive and does not
+-- step aside is force-quit on the Mac and never ended on Windows.
+--
+-- Nothing is changed, and timing.refused carries what to tell the user,
+--   - while a logger is alive and does not step aside (Windows; on the Mac
+--     only when its lock stays taken after it was force-quit)
+--   - when the pause could not be asked for
+--   - while logged time has not reached the log folder: rows that are held
+--     because it could not be written to, a journal that could not be read,
+--     or a logger that cannot save its journal. Changed now, the daily
+--     files would get that time afterwards, under the names it was logged
+--     with: deleted time would be back, and merged projects apart again.
+-- change gets one more argument after its own: a function to call between
+-- its steps, which keeps the pause from running out under a long change.
 local function withLoggerPaused(P, logging, change, ...)
     local timing = { pause = 0, change = 0, back = 0 }
     local mark = Core.clockNow()
-    local ownMutex = false
-    if WIN then
-        local held
-        if logging then
-            held = Logger.pauseLogger(P)
+    local held, asked = nil, false      -- asked: a pause file was written
+    if logging then
+        held, asked = Logger.pauseLogger(P), true
+    elseif Core.LOCKS then
+        -- No logger is expected. Its lock says whether that is so.
+        if Core.claim(P) then
+            held = "gone"
+        elseif WIN then
+            held = "stuck"
         else
-            held = WIN.claim(P) and "gone" or "stuck"
-        end
-        if held == "stuck" then
-            timing.pause = Core.clockNow() - mark
-            timing.refused = WIN.stuckText(P, "Nothing was changed.")
-            return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil, nil, timing
-        end
-        ownMutex = held == "gone"
-        if ownMutex and utils.fileExists(P.journal) then
-            Logger.recoverNow(P, Logger.openLog(P))
-        end
-        timing.held = logging and held or nil
-    elseif logging then
-        timing.held = Logger.pauseLogger(P)
-        -- Rows left by a logger that had to be killed. Never while the
-        -- logger sits the pause out: its journal is its own, and reading it
-        -- back would write its running render jobs out as interrupted.
-        if timing.held == "gone" and utils.fileExists(P.journal) then
-            Logger.recoverNow(P, Logger.openLog(P))
+            held, asked = Logger.pauseLogger(P), true
         end
     end
+
+    local refused = nil
+    if held == "stuck" then
+        refused = WIN and WIN.stuckText(P, "Nothing was changed.")
+            or "Nothing was changed. The logger is not responding and could not be stopped."
+    elseif held == "failed" then
+        asked = false
+        refused = "Could not write to the script's data folder (" .. tostring(P.dataDir) .. "). Nothing was changed."
+    else
+        -- Never while the logger sits the pause out: its journal is its
+        -- own, and reading it back would write its running render jobs out
+        -- as interrupted
+        local written, _, unread = true, nil, nil
+        if held == "gone" and (utils.fileExists(P.journal) or Logger.heldRows(P)) then
+            local log = Logger.openLog(P)
+            written, _, unread = Logger.recoverNow(P, log)
+            log.close()
+        end
+        local beat = held == "paused" and Logger.readHeartbeat(P) or nil
+        if not written and unread == "journal" then
+            refused = "The logger's journal could not be read, and it may hold time that is not in the log files yet. "
+                .. "Nothing was changed."
+        elseif not written or Logger.heldRows(P) then
+            refused = "Some logged time has not reached the log folder yet, because the folder could not be written to. "
+                .. "Nothing was changed. Check the log folder in Settings."
+        elseif beat and beat.journalError then
+            refused = "The logger cannot save its journal in the script's data folder. Nothing was changed."
+        end
+    end
+    timing.held = logging and held or nil
     timing.pause, mark = Core.clockNow() - mark, Core.clockNow()
 
-    local ran, result, changeErr = pcall(change, ...)
+    local ran, result, changeErr = true, { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
+    if not refused then
+        local stamped = os.time()
+        local function keepPause()
+            if asked and os.time() - stamped >= CONFIG.PAUSE_REFRESH_S then
+                Logger.keepPaused(P)
+                stamped = os.time()
+            end
+        end
+        local count, args = select("#", ...), { ... }
+        args[count + 1] = keepPause
+        ran, result, changeErr = pcall(change, unpack(args, 1, count + 1))
+    end
     timing.change, mark = Core.clockNow() - mark, Core.clockNow()
 
-    if ownMutex then
-        WIN.letGo(P)    -- the change is done: only now can a logger start
+    if held == "gone" then
+        Core.letGo(P)   -- the change is done: only now can a logger start
     end
     local started, startErr = true, nil
-    if logging and not (timing.held == "paused" and Logger.resumeLogger(P)) then
-        started, startErr = Logger.startLogger(P)
+    if held == "paused" then
+        if not Logger.resumeLogger(P) and logging then
+            started, startErr = Logger.startLogger(P)
+        end
+    elseif held == "gone" and asked then
+        if logging then
+            started, startErr = Logger.startLogger(P)
+        else
+            Logger.clearStop(P)     -- one that ran without a hook: logging is off, and stays off
+        end
     end
     timing.back = Core.clockNow() - mark
+    timing.refused = refused
 
     if not ran then
         result, changeErr = { rows = 0, renderRows = 0, seconds = {}, files = 0 }, tostring(result)
@@ -818,7 +887,7 @@ local function deletePlaced(P, hookPath, outputDir, fromDay, toDay, periodLabel,
         outputDir, fromDay, toDay, picked.targets)
     if timing.refused then
         utils.printWarning(timing.refused)
-        logFromWindow(P, "delete refused, the logger did not step aside: " .. names)
+        logFromWindow(P, "delete refused (" .. timing.refused .. "): " .. names)
         return { refused = timing.refused }
     end
 
@@ -834,8 +903,10 @@ local function deletePlaced(P, hookPath, outputDir, fromDay, toDay, periodLabel,
         outcome.note = "Nothing was deleted: that time was not in the log files."
     end
     if deleteErr then
+        -- With no file changed, it says so: a file that could not be read
+        -- stops the delete before it starts
         outcome.note, outcome.quiet = nil, nil
-        outcome.problems[#outcome.problems + 1] = "The delete stopped early: "
+        outcome.problems[#outcome.problems + 1] = (rows > 0 and "The delete stopped early: " or "Nothing was deleted: ")
             .. (tostring(deleteErr):gsub("[%.%s]*$", "")) .. "."
             .. (rows > 0 and (" " .. deleted .. " was deleted before that.") or "")
     end
@@ -915,7 +986,7 @@ local function mergePlaced(P, hookPath, outputDir, placed, ask)
         outputDir, projects, name)
     if timing.refused then
         utils.printWarning(timing.refused)
-        logFromWindow(P, "merge refused, the logger did not step aside: " .. names)
+        logFromWindow(P, "merge refused (" .. timing.refused .. "): " .. names)
         return { refused = timing.refused }
     end
 
@@ -941,7 +1012,7 @@ local function mergePlaced(P, hookPath, outputDir, placed, ask)
     end
     if mergeErr then
         outcome.note, outcome.quiet, outcome.caution = nil, nil, nil
-        outcome.problems[#outcome.problems + 1] = "The merge stopped early: "
+        outcome.problems[#outcome.problems + 1] = (rows > 0 and "The merge stopped early: " or "Nothing was merged: ")
             .. (tostring(mergeErr):gsub("[%.%s]*$", "")) .. "."
             .. (rows > 0 and (" " .. rows .. " row(s) were renamed before that.") or "")
     end
@@ -1481,6 +1552,8 @@ local function settingsContent(ui, prefs, statusHeight)
             Font = ui:Font{ PixelSize = FONT.BODY },
             StyleSheet = STYLES.INPUT .. " QLineEdit { padding: 0px 8px; }",
             Weight = 0,
+            -- While it is typed in, and once the typing is over (Return, or the field is left)
+            Events = { TextChanged = true, EditingFinished = true },
         }
     end
     -- A row of small buttons, one for each entry of a list. Which of them
@@ -1911,9 +1984,22 @@ local function summaryView(dialog, barWidth)
 end
 
 -- The box of the Export window: what the period holds (from exportPreview),
--- or why there is nothing to export
-local function exportCardHtml(unit, preview, reason)
+-- or why there is nothing to export. kind "unreadable": there is time, and
+-- a daily file that cannot be read keeps it from being exported (reason
+-- names the file). kind "open": the only time of the period is the stretch
+-- the logger has not written to a daily file yet.
+local function exportCardHtml(unit, preview, reason, kind)
     if not preview then
+        if kind == "unreadable" then
+            return boxHtml("This period cannot be exported", COLORS.textPrimary, {
+                { reason or "A daily file could not be read.", WARNING_COLOR },
+            })
+        elseif kind == "open" then
+            return boxHtml("Nothing to export yet", COLORS.textPrimary, {
+                { string.format("The time so far is still being recorded. It can be exported once it is saved, "
+                    .. "within %d minutes.", math.floor(CONFIG.CHECKPOINT_S / 60)), QUIET_COLOR },
+            })
+        end
         return boxHtml("Nothing to export", COLORS.textPrimary, {
             { reason or "No time was logged in that period.", QUIET_COLOR },
         })
@@ -1931,11 +2017,21 @@ end
 -- what was written, in the line under its box, since the folder that opens
 -- can come up behind it. The main window waits meanwhile.
 -- d holds: ui, dispatcher, fusion, prefs, and the period: unit (a
--- PERIOD_UNITS ID), unitLabel, fromDay, toDay (nil, nil: all time).
+-- PERIOD_UNITS ID), unitLabel, fromDay, toDay (nil, nil: all time), and
+-- openSeconds: how much of the period's time in the main window is not in
+-- a daily file yet, and so not in an export.
 local function showExportDialog(d)
     local ui, dispatcher, prefs = d.ui, d.dispatcher, d.prefs
     local logFolder = Core.logDir(prefs)
-    local preview, reason = Report.exportPreview(logFolder, d.fromDay, d.toDay)
+    local preview, reason, kind = Report.exportPreview(logFolder, d.fromDay, d.toDay)
+    if kind == "unreadable" then
+        -- The file's name, cut to the box: the whole path is in the Console
+        utils.printWarning(tostring(reason))
+        local name = tostring(reason):match("([^/\\:]+%.csv)") or "a daily file"
+        reason = "Could not read " .. Core.shortenMiddle(name, 40) .. "."
+    elseif not preview and (d.openSeconds or 0) > 0 then
+        kind = "open"
+    end
     local hasRenders = preview ~= nil and preview.renders > 0
     local CHECK_INDENT = 22     -- from a check box's left edge to its text
 
@@ -2002,7 +2098,7 @@ local function showExportDialog(d)
                 ui:VGap(8),
                 ui:Label{
                     ID = "ExportCard",
-                    Text = exportCardHtml(d.unit, preview, reason),
+                    Text = exportCardHtml(d.unit, preview, reason, kind),
                     MinimumSize = {330, 80},
                     StyleSheet = cardStyle(12, 18),
                     Weight = 0,
@@ -2012,7 +2108,8 @@ local function showExportDialog(d)
                 ui:Label{
                     ID = "ExportNote",
                     Text = "The period shown in the main window."
-                        .. (prefs.hideUnderMinutes > 0 and " Hidden projects are exported too." or ""),
+                        .. (prefs.hideUnderMinutes > 0 and " Hidden projects are exported too." or "")
+                        .. ((preview and (d.openSeconds or 0) > 0) and " Time still being recorded is not included." or ""),
                     Font = ui:Font{ PixelSize = FONT.BODY },
                     WordWrap = true,
                     Alignment = { AlignLeft = true, AlignTop = true },
@@ -2574,7 +2671,10 @@ local function settingsWindow(d)
         WindowTitle = Core.SCRIPT_INFO.NAME .. " Settings",
         WindowFlags = utils.getDialogFlags(),
         StyleSheet = STYLES.WINDOW,
-        Events = { Close = true },
+        Events = {
+            Close = true,
+            MousePress = true,  -- a click on the window itself ends the typing in a field
+        },
     }, ui:VGroup{
         ID = 'DialogContent',
         -- One size, so the root is given it outright
@@ -2735,7 +2835,48 @@ local function settingsWindow(d)
         end
     end
 
-    -- A number that is not one, or out of range, changes nothing
+    -- The two fields show the values in use: what the table hides and the
+    -- logger counts by, whatever was last typed into them
+    local function showMinutes()
+        for field, value in pairs({ HideEdit = prefs.hideUnderMinutes, IdleEdit = prefs.idleMinutes }) do
+            if items[field].Text ~= tostring(value) then
+                items[field].Text = tostring(value)
+            end
+        end
+    end
+
+    -- The typing in a field is over. A number past a limit becomes the
+    -- limit and is taken; anything that is no number is let go of. Either
+    -- way the field then shows the value in use, never a number that was
+    -- typed and not taken.
+    local function settle(field, least, most, whole, inUse, take)
+        local typed = tonumber(items[field].Text)
+        if typed then
+            local value = math.max(least, math.min(most, whole and math.floor(typed) or typed))
+            if value ~= inUse() then
+                take(value)
+            end
+        end
+        showMinutes()
+    end
+
+    function win.On.HideEdit.EditingFinished(ev)
+        settle("HideEdit", 0, CONFIG.MAX_HIDE_MINUTES, true, function() return prefs.hideUnderMinutes end,
+            function(value)
+                prefs.hideUnderMinutes = value
+                d.viewChanged()
+            end)
+    end
+
+    function win.On.IdleEdit.EditingFinished(ev)
+        settle("IdleEdit", CONFIG.MIN_IDLE_MINUTES, CONFIG.MAX_IDLE_MINUTES, false, function() return prefs.idleMinutes end,
+            function(value)
+                prefs.idleMinutes = value
+                d.optionChanged()
+            end)
+    end
+
+    -- While it is typed: a number that is not one, or out of range, changes nothing
     function win.On.HideEdit.TextChanged(ev)
         local hide = tonumber(items.HideEdit.Text)
         if hide and hide >= 0 and hide <= CONFIG.MAX_HIDE_MINUTES and math.floor(hide) ~= prefs.hideUnderMinutes then
@@ -2750,6 +2891,16 @@ local function settingsWindow(d)
             and minutes ~= prefs.idleMinutes then
             prefs.idleMinutes = minutes
             d.optionChanged()
+        end
+    end
+
+    -- A click on the window itself (its background or its plain text) takes
+    -- the keyboard away from a field, which ends the typing in it as Return
+    -- does: EditingFinished follows. A click on a field, a button or the
+    -- check box is taken by that and never gets here.
+    function win.On.TimeTrackerSettings.MousePress(ev)
+        for _, field in ipairs({ "HideEdit", "IdleEdit" }) do
+            pcall(function() items[field]:ClearFocus() end)
         end
     end
 
@@ -2790,6 +2941,7 @@ local function settingsWindow(d)
         -- Put the window on screen, or in front when it is there already
         show = function(status)
             refresh(status)
+            showMinutes()
             if not isOpen then
                 if not wasShown then
                     wasShown = true
@@ -2941,10 +3093,20 @@ local function runDialog(ctx, P)
     -- re-reads the settings file on its next poll. The Settings window
     -- writes its own into prefs; the period's unit and the table's sort are
     -- the main window's.
-    local function save()
+    -- Returns whether they were saved, and why not. A save that failed is
+    -- said once per window, unless quiet: the caller then says it itself,
+    -- or the window is closing.
+    local saveTold = false
+    local function save(quiet)
         prefs.reportUnit = selectedUnit().id
         rememberSort()
-        Core.savePrefs(prefs)
+        local saved, saveErr = Core.savePrefs(prefs)
+        if not saved and not quiet and not saveTold then
+            saveTold = true
+            utils.showErrorDialog(ui, dispatcher, "The settings could not be saved, so changes made in this window "
+                .. "are not kept.\n\n" .. tostring(saveErr), Core.SCRIPT_INFO.NAME)
+        end
+        return saved, saveErr
     end
 
     -- ------------------------------------------------------------------
@@ -2959,6 +3121,9 @@ local function runDialog(ctx, P)
     -- while the first-run page is in front.
     local content = dialog:Find("DialogContent")
     local bannerKind = nil      -- the alert the banner shows now, nil while it is hidden
+    local bannerText = nil      -- ...and what it says
+    local unreadNote = nil      -- what the hours on screen are short of: daily files that could not be read
+    local updateBanner = nil    -- set further down, once the state of the logging is read
     local function pageWidth()
         local ok, size = pcall(function() return content:Size() end)
         local width = ok and type(size) == "table" and tonumber(size[1]) or nil
@@ -3152,9 +3317,21 @@ local function runDialog(ctx, P)
             local fromDay, toDay = Report.unitRange(unit.id, anchor)
             local journal = Logger.loggerState(P) and utils.readJSONFile(P.journal) or nil
             local report, err = Report.loadReport(Core.logDir(prefs), fromDay, toDay, journal)
+            -- Time that could not be read is never shown as no time: the
+            -- alert above the period says what is missing (see updateBanner)
             if not report then
                 utils.printWarning("Could not read the log folder: " .. tostring(err))
+                logFromWindow(P, "the log folder could not be read: " .. tostring(err))
                 report = Report.newReport()
+                unreadNote = "The log folder could not be read. No time can be shown."
+            else
+                local missing = #report.unread
+                unreadNote = missing > 0 and string.format("%d day%s could not be read. %s time is missing below.",
+                    missing, missing == 1 and "" or "s", missing == 1 and "Its" or "Their") or nil
+                for _, file in ipairs(report.unread) do
+                    utils.printWarning(file.error)
+                    logFromWindow(P, "a daily file could not be read: " .. file.error)
+                end
             end
             shown.report = report
             shown.fromDay, shown.toDay = fromDay, toDay
@@ -3185,6 +3362,9 @@ local function runDialog(ctx, P)
         end
         summary.show({ report = report, hidden = hidden, hideMinutes = prefs.hideUnderMinutes,
             unit = unit.id, fromDay = shown.fromDay, toDay = shown.toDay })
+        if updateBanner then
+            updateBanner()
+        end
 
         print(string.format("Hours: %s (%s) by %s then %s, sorted %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
             unit.label, shown.fromDay and (shown.fromDay .. " to " .. shown.toDay) or "every day",
@@ -3235,16 +3415,28 @@ local function runDialog(ctx, P)
 
     -- The alert above the period: it asks for logging to be enabled, or
     -- points to the Settings window for a logger that is not responding.
-    -- It takes its height from the table; the window keeps its size.
-    local function updateBanner()
-        local wanted = pageSwitch ~= nil and alert or nil   -- not before the pages are sized
-        if wanted ~= bannerKind then
-            bannerKind = wanted
+    -- With neither of those to say, it says when the hours on screen are
+    -- short of days that could not be read ("unread"), and its button reads
+    -- them again. It takes its height from the table; the window keeps its
+    -- size.
+    updateBanner = function()
+        local wanted = nil
+        if pageSwitch ~= nil then   -- not before the pages are sized
+            wanted = alert or (unreadNote and "unread") or nil
+        end
+        local text, button = nil, nil
+        if wanted == "stuck" then
+            text, button = "The logger is not responding. Nothing is being recorded.", "Open Settings"
+        elseif wanted == "off" then
+            text, button = "Logging off. Nothing is being recorded.", "Enable Logging"
+        elseif wanted == "unread" then
+            text, button = unreadNote, "Try Again"
+        end
+        if wanted ~= bannerKind or text ~= bannerText then
+            bannerKind, bannerText = wanted, text
             if wanted then
-                local stuck = wanted == "stuck"
-                dialog:Find("BannerText").Text = stuck and "The logger is not responding. Nothing is being recorded."
-                    or "Logging off. Nothing is being recorded."
-                dialog:Find("BannerButton").Text = stuck and "Open Settings" or "Enable Logging"
+                dialog:Find("BannerText").Text = text
+                dialog:Find("BannerButton").Text = button
             end
             banner.Hidden = not wanted
             dialog:RecalcLayout()
@@ -3297,17 +3489,35 @@ local function runDialog(ctx, P)
             return
         end
         if hookOwnedBy == "this" then
-            local _, stillRunning = Logger.uninstall(P, hookPath)
-            utils.printSuccess("Automatic logging disabled")
-            if stillRunning then
-                utils.printWarning(stillRunning)
+            local hookGone, stillRunning, waiting = Logger.uninstall(P, hookPath)
+            if not hookGone then
+                -- Logging is not off while the hook is there: the next
+                -- script run starts the logger again
+                local problem = "The startup hook could not be removed, so logging starts again with Resolve. "
+                    .. "Delete this file by hand:\n\n" .. tostring(hookPath)
+                utils.printError(problem)
                 refreshStatus()
-                utils.showWarningDialog(ui, dispatcher, stillRunning, Core.SCRIPT_INFO.NAME)
+                utils.showErrorDialog(ui, dispatcher, problem, Core.SCRIPT_INFO.NAME)
+                return
+            end
+            utils.printSuccess("Automatic logging disabled")
+            local toSay = stillRunning or waiting
+            if toSay then
+                utils.printWarning(toSay)
+                refreshStatus()
+                utils.showWarningDialog(ui, dispatcher, toSay, Core.SCRIPT_INFO.NAME)
                 return
             end
         else
-            save()  -- the logger reads the options from the settings file
-            local ok, err = Core.ensureOutputDir(Core.logDir(prefs))
+            -- The logger reads the options from the settings file: unsaved,
+            -- it would log by other options and into another folder
+            local ok, err = save(true)
+            if not ok then
+                err = "Logging was not enabled: the settings could not be saved (" .. tostring(err) .. ")."
+            end
+            if ok then
+                ok, err = Core.ensureOutputDir(Core.logDir(prefs))
+            end
             if ok then
                 ok, err = Logger.installHook(P, hookPath)
             end
@@ -3403,13 +3613,30 @@ local function runDialog(ctx, P)
         if not path then
             return
         end
+        local before = prefs.outputDir
         -- The default folder is stored as "no choice", see logDir
         prefs.outputDir = path ~= Core.defaultLogDir() and path or ""
-        save()
+        local saved, saveErr = save(true)
+        if not saved then
+            -- The logger reads the folder from the settings file: unsaved,
+            -- it goes on writing to the old one, and so does this window
+            prefs.outputDir = before
+            local problem = "The log folder was not changed: the settings could not be saved ("
+                .. tostring(saveErr) .. ")."
+            utils.printError(problem)
+            utils.showErrorDialog(ui, dispatcher, problem, Core.SCRIPT_INFO.NAME)
+            return
+        end
+        -- Rows the old folder did not take go where the logs go now
+        local waiting = prefs.outputDir ~= before and Logger.heldRows(P)
         print("Log folder: " .. Core.logDir(prefs))
         settings.folderChanged()
         shown.report, shown.startDays = nil, nil
         showMain()  -- the hours of that folder, or the first-run page for one with nothing in it
+        if waiting then
+            utils.showWarningDialog(ui, dispatcher, "Time that could not be written to the old log folder is "
+                .. "being written to this one.", Core.SCRIPT_INFO.NAME)
+        end
     end
 
     local function openLogFolder()
@@ -3464,6 +3691,8 @@ local function runDialog(ctx, P)
     function dialog.On.BannerButton.Clicked(ev)
         if bannerKind == "stuck" then
             openSettings()  -- the box there says what to do about it
+        elseif bannerKind == "unread" then
+            runBusy(showMain)   -- read the daily files again
         else
             enableLogging()
         end
@@ -3474,6 +3703,7 @@ local function runDialog(ctx, P)
         runBusy(showExportDialog, {
             ui = ui, dispatcher = dispatcher, fusion = fusion, prefs = prefs,
             unit = shown.unit, unitLabel = selectedUnit().label, fromDay = shown.fromDay, toDay = shown.toDay,
+            openSeconds = shown.report and shown.report.openSeconds or 0,
         })
     end
 
@@ -3488,7 +3718,7 @@ local function runDialog(ctx, P)
         end
         layout.capture()
         prefs.columnWidths = layout.saved()
-        save()
+        save(true)      -- on the way out: nothing is said
         if settings then
             settings.close()
         end
@@ -3553,17 +3783,34 @@ local function runDialog(ctx, P)
     dialog:Hide()
 end
 
+-- A second launch found this copy's window open already (the entry script
+-- holds the lock that says so): bring that window to the front. Windows of
+-- every script live in Resolve itself and are found by their ID. True when
+-- it was found.
+local function raiseOpenWindow(ui)
+    local found, open = pcall(function() return ui:FindWindow("TimeTrackerDialog") end)
+    if not found or not open then
+        return false
+    end
+    pcall(function() open:Show() end)
+    pcall(function() open:Raise() end)
+    pcall(function() open:ActivateWindow() end)
+    return true
+end
+
 -- ============================================================================
 -- EXPORTS
 -- ============================================================================
 
 return {
     runDialog = runDialog,
+    raiseOpenWindow = raiseOpenWindow,
 
     -- For the self-test only
     statusAlert = statusAlert,
     statusCardHtml = statusCardHtml,
     statusLine = statusLine,
+    exportCardHtml = exportCardHtml,
     displayPath = displayPath,
     workLine = workLine,
     hiddenNote = hiddenNote,

@@ -57,7 +57,10 @@ local SCRIPT_INFO = {
           dragged wider or narrower: it opens with the size and the column
           widths it was left with
         - Crash safe: the open span is journaled every few seconds and
-          recovered on the next start
+          recovered on the next start. Time the log folder cannot take
+          (a drive that is away) is kept and written once it can
+        - One window at a time: a second launch brings the open window
+          to the front
         - Automatic start: Enable Automatic Logging writes a small startup
           hook (time_tracker.scriptlib) into Resolve's Scripts folder.
           Resolve loads it at launch, and it starts the logger as its own
@@ -92,9 +95,10 @@ local SCRIPT_INFO = {
           logger, dialog); this file holds the modes. The built script
           is one file
         - Internal state lives in .data/ next to this script
-          (time_tracker_state.json, _heartbeat, _session, .lock, .log,
-          _boot.log). The lock file is the Mac's; on Windows a named
-          mutex does its job
+          (time_tracker_state.json, _heartbeat, _session, .lock,
+          _window.lock, .log, _boot.log, and a held folder for rows the
+          log folder did not take yet). The lock files are the Mac's; on
+          Windows named mutexes do their job
 
     Limitations:
         - macOS and Windows. Linux is not supported
@@ -278,4 +282,22 @@ if not PATHS then
     return
 end
 
+-- One window at a time, for this copy of the script. Two of them would each
+-- pause the logger and change the daily files without knowing of the other.
+-- The window holds a lock for as long as it is open, which the system lets
+-- go of should the window's process end any other way. A launch that finds
+-- it taken brings the open window to the front and ends. (The half second
+-- is for a window that is just closing. A lock that cannot be had at all,
+-- in a data folder that cannot be written to, turns no window away.)
+utils.createDirectory(PATHS.dataDir)    -- the Mac's lock is a file in there
+local onlyWindow, whyNot = Core.claim(PATHS, "window", 0.5)
+if not onlyWindow and whyNot ~= "unavailable" then
+    print(SCRIPT_INFO.NAME .. " is already open")
+    if not Dialog.raiseOpenWindow(ctx.ui) then
+        utils.showWarningDialog(ctx.ui, ctx.dispatcher, SCRIPT_INFO.NAME .. " is already open.", SCRIPT_INFO.NAME)
+    end
+    return
+end
+
 Dialog.runDialog(ctx, PATHS)
+Core.letGo(PATHS, "window")

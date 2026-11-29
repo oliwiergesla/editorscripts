@@ -69,9 +69,9 @@ local CONFIG = {
     HEARTBEAT_FRESH_S = 20,         -- heartbeat younger than this = logger alive
     HUNG_AFTER_S = 90,              -- heartbeat older than this = kill before respawn
     PAUSE_EXPIRES_S = 120,          -- a pause older than this was left by a window that died
+    PAUSE_REFRESH_S = 30,           -- ...so a window still at work writes its pause again this often
     LOG_MAX_BYTES = 262144,
-    MAX_PENDING_ROWS = 5000,        -- rows held while the log folder is unavailable
-    TAIL_BYTES = 8192,              -- CSV tail scanned to avoid duplicate recovery rows
+    MAX_PENDING_ROWS = 5000,        -- rows kept in memory when neither the log folder nor the data folder takes them
     LOG_SCAN_BYTES = 262144,        -- most of Resolve's log read per poll
 
     DEFAULT_IDLE_MINUTES = 5,
@@ -86,6 +86,7 @@ local CONFIG = {
     EXPORT_FOLDER = "Exports",              -- inside the log folder: where "export" writes without a folder
     DELETED_FOLDER = "Deleted",             -- inside the log folder: where deleted rows are kept
     MERGED_FOLDER = "Merged",               -- inside the log folder: merged rows as they were before
+    OWN_README = "Time Tracker README.md",  -- inside the log folder: the guide's name beside a README of the user's own
     DIALOG_MAX_NAMES = 6,                   -- names in the log line of a delete or a merge before "and N more"
 
     -- macOS, and Windows when its side of this script loaded (WIN)
@@ -158,7 +159,9 @@ logger itself died and the span was restored from its journal).
 
 Rules that always hold:
 
-- Rows never overlap.
+- Rows never overlap. The one exception: when the computer's clock is set
+  back while Resolve is open, the rows before and after it can share clock
+  time. Their seconds are still right.
 - Summing seconds over any group of rows is valid.
 - Consecutive rows with the same state, project, timeline and page are one
   stretch of work that was split by a checkpoint or by midnight.
@@ -182,7 +185,7 @@ days with renders.
 | start, end, seconds | Observed wall-clock times, accurate to about 5 seconds |
 | status | Complete, Cancelled, Failed, Interrupted or Unlisted |
 | render_ms_reported | Resolve's own render time in milliseconds, when available. Prefer it over seconds. |
-| note | estimated (start derived from the reported time), partial (logging began mid-render) or the error text of a failed job |
+| note | estimated (start derived from the reported time), partial (logging began mid-render), interrupted (an Unlisted render that was cut short) or the error text of a failed job |
 
 Interrupted means the render ended without a final status, for example
 because Resolve or the logger stopped during it. Unlisted means a render ran
@@ -307,6 +310,8 @@ local function buildPaths()
         journal = dataDir .. "/time_tracker_state.json",
         heartbeat = dataDir .. "/time_tracker_heartbeat",
         lock = dataDir .. "/time_tracker.lock",
+        windowLock = dataDir .. "/time_tracker_window.lock",
+        held = dataDir .. "/held",
         stop = dataDir .. "/time_tracker_stop",
         log = dataDir .. "/time_tracker.log",
         bootLog = dataDir .. "/time_tracker_boot.log",
@@ -317,13 +322,19 @@ end
 -- FILE & TEXT HELPERS
 -- ============================================================================
 
+-- The whole of a file. When it cannot be had: nil, why, and the system's
+-- number for the error on opening it (2: there is no such file), so that a
+-- file that is not there can be told from one that could not be read.
 local function readFile(path)
-    local f = io.open(path, "rb")
+    local f, openErr, code = io.open(path, "rb")
     if not f then
-        return nil
+        return nil, openErr, code
     end
-    local content = f:read("*a")
+    local content, readErr = f:read("*a")
     f:close()
+    if not content then
+        return nil, readErr or "could not be read"
+    end
     return content
 end
 
@@ -527,12 +538,14 @@ if detectOS() == "windows" then
         -- This copy's mutex. One per data folder, as the Mac has one lock
         -- file per data folder, so two copies of the script never block each
         -- other. "Local\": for this Windows session only.
-        function WIN.mutexName(P)
+        -- which: nil for the logger's mutex, "window" for the one that keeps
+        -- this copy to a single window (see the locks further down).
+        function WIN.mutexName(P, which)
             local text, hash = P.dataDir:lower():gsub("\\", "/"), 5381
             for i = 1, #text do
                 hash = (hash * 33 + text:byte(i)) % 4294967296
             end
-            return string.format("Local\\EditorScripts.TimeTracker.%08x", hash)
+            return string.format("Local\\EditorScripts.TimeTracker.%s%08x", which == "window" and "Window." or "", hash)
         end
 
         local owned = {}    -- mutex name -> its handle, while this process owns it
@@ -540,14 +553,14 @@ if detectOS() == "windows" then
         -- Take this copy's mutex, waiting up to waitSeconds for it (not at
         -- all when left out). True when this process owns it afterwards: no
         -- logger is alive then, and none can start until WIN.letGo.
-        function WIN.claim(P, waitSeconds)
-            local name = WIN.mutexName(P)
+        function WIN.claim(P, waitSeconds, which)
+            local name = WIN.mutexName(P, which)
             if owned[name] then
                 return true
             end
             local handle = C.CreateMutexA(nil, 0, name)
             if handle == nil then
-                return false
+                return false, "unavailable"     -- Windows gave no mutex: nobody else has it either
             end
             local result = tonumber(C.WaitForSingleObject(handle, math.floor((waitSeconds or 0) * 1000)))
             if result == 0 or result == 0x80 then   -- 0x80: its last owner ended without letting go
@@ -558,8 +571,8 @@ if detectOS() == "windows" then
             return false
         end
 
-        function WIN.letGo(P)
-            local name = WIN.mutexName(P)
+        function WIN.letGo(P, which)
+            local name = WIN.mutexName(P, which)
             if owned[name] then
                 C.ReleaseMutex(owned[name])
                 C.CloseHandle(owned[name])
@@ -715,6 +728,99 @@ if WIN then
     writeFileAtomic = WIN.writeFileAtomic
 end
 
+-- ============================================================================
+-- LOCKS
+-- Who may write. A copy of the script has two locks: the logger's, held by
+-- the logger for as long as it runs and by the window while it changes the
+-- daily files or the journal, and the window's, which keeps the copy to one
+-- window. On Windows they are the named mutexes above. On the Mac they are
+-- files locked with flock, which is also what the lockf around the logger
+-- takes (see spawnCommand in logger.lua), so the two see each other. Either
+-- kind is let go of by the system when its process ends, however it ends.
+-- ============================================================================
+
+-- The Mac's side: nil elsewhere, and where LuaJIT's ffi is not to be had
+local macLock = nil
+if detectOS() == "mac" then
+    local loaded, ffi = pcall(require, "ffi")
+    if loaded and pcall(ffi.cdef, "int open(const char*, int, ...); int flock(int, int); int close(int);") then
+        local held = {}     -- lock file -> its descriptor, while this process holds the lock
+        macLock = {}
+
+        -- True, or false and why: "taken" by another process, or
+        -- "unavailable" when the lock file itself cannot be opened (a data
+        -- folder that is missing or cannot be written to)
+        function macLock.claim(path)
+            if held[path] then
+                return true
+            end
+            -- Read and write, made when it is not there, and closed in any
+            -- program this process starts: a logger started from the window
+            -- would otherwise carry the window's locks for its whole life
+            local fd = ffi.C.open(path, 0x01000202, ffi.cast("int", 420))   -- O_RDWR, O_CREAT, O_CLOEXEC; mode 644
+            if fd < 0 then
+                return false, "unavailable"
+            end
+            if ffi.C.flock(fd, 6) ~= 0 then     -- LOCK_EX and LOCK_NB: taken, or not at all
+                ffi.C.close(fd)
+                return false, "taken"
+            end
+            held[path] = fd
+            return true
+        end
+
+        function macLock.letGo(path)
+            if held[path] then
+                ffi.C.close(held[path])
+                held[path] = nil
+            end
+        end
+    end
+end
+
+-- Whether a lock can be asked at all. Without one (a Mac without ffi) a
+-- logger counts as gone when its heartbeat is old, and a second window opens.
+local LOCKS = WIN ~= nil or macLock ~= nil
+
+-- Take a lock of this copy, waiting up to waitSeconds for it (not at all
+-- when left out). which: nil for the logger's, "window" for the window's.
+-- True when this process holds it afterwards, until letGo: for the logger's
+-- lock, no logger is alive then and none can start. False when it does not,
+-- with "unavailable" as a second value when that is not because another
+-- process has it: the lock itself could not be had (the data folder is
+-- missing or cannot be written to).
+local function claim(P, which, waitSeconds)
+    if WIN then
+        return WIN.claim(P, waitSeconds, which)
+    end
+    if not macLock then
+        return true
+    end
+    local path = which == "window" and (P.windowLock or (P.dataDir .. "/time_tracker_window.lock"))
+        or (P.lock or (P.dataDir .. "/time_tracker.lock"))
+    local waited = 0
+    while true do
+        local mine, why = macLock.claim(path)
+        if mine then
+            return true
+        end
+        if why == "unavailable" or waited >= (waitSeconds or 0) then
+            return false, why
+        end
+        utils.sleep(0.05)
+        waited = waited + 0.05
+    end
+end
+
+local function letGo(P, which)
+    if WIN then
+        WIN.letGo(P, which)
+    elseif macLock then
+        macLock.letGo(which == "window" and (P.windowLock or (P.dataDir .. "/time_tracker_window.lock"))
+            or (P.lock or (P.dataDir .. "/time_tracker.lock")))
+    end
+end
+
 -- Local ISO 8601 timestamp with UTC offset, e.g. 2026-10-01T09:14:05+10:00
 local function isoTime(t)
     local offset = os.date("%z", t) or ""
@@ -792,12 +898,27 @@ end
 
 -- Cut the middle out of a long name or path. A path has no break
 -- opportunities for a wrapping label, so it would widen the dialog instead.
+-- It counts and cuts characters, not bytes: a name in another script than
+-- the Latin one takes two to four bytes a character, and a cut inside one
+-- would leave half a character at either side of the dots.
 local function shortenMiddle(text, maxChars)
     if #text <= maxChars then
+        return text     -- no more bytes than that, so no more characters either
+    end
+    local starts = {}   -- the byte each character starts at, and one past the end
+    for index = 1, #text do
+        local byte = text:byte(index)
+        if byte < 0x80 or byte >= 0xC0 then     -- not a byte from the inside of a character
+            starts[#starts + 1] = index
+        end
+    end
+    local count = #starts
+    starts[count + 1] = #text + 1
+    if count <= maxChars then
         return text
     end
     local keep = math.floor((maxChars - 3) / 2)
-    return text:sub(1, keep) .. "..." .. text:sub(-keep)
+    return text:sub(1, starts[keep + 1] - 1) .. "..." .. text:sub(starts[count - keep + 1])
 end
 
 -- "3h 12m", "45m", "under 1m"
@@ -898,13 +1019,17 @@ local function loadPrefs()
     return normalizeSettings(settings[SETTINGS_KEY])
 end
 
+-- Returns true, or nil and why: the logger reads the options from this file,
+-- so a setting that was not saved is one it does not have
 local function savePrefs(prefs)
     local settings = utils.loadSettings() or {}
     settings[SETTINGS_KEY] = prefs
     local saved, err = utils.saveSettings(settings)
     if not saved then
         utils.printWarning("Could not save preferences: " .. tostring(err))
+        return nil, tostring(err or "unknown error")
     end
+    return true, nil
 end
 
 -- Logger-side read: straight from the file so the test data dir applies.
@@ -948,7 +1073,15 @@ local function engineStep(E, s, cfg)
     local rows = {}
     local t = s.t
 
+    -- A stretch of the open span that is over. It is cut at every midnight
+    -- inside it: every daily file stands alone.
     local function emit(startT, endT, reason)
+        local midnight = nextMidnight(startT)
+        while midnight < endT do
+            rows[#rows + 1] = closedRow(E.span, startT, midnight, "midnight")
+            startT = midnight
+            midnight = nextMidnight(midnight)
+        end
         if endT > startT then
             rows[#rows + 1] = closedRow(E.span, startT, endT, reason)
         end
@@ -1020,17 +1153,7 @@ local function engineStep(E, s, cfg)
     local timeline = s.timeline or ""
     local page = s.page or ""
 
-    -- 5. Midnight: every daily file stands alone
-    if E.span then
-        local midnight = nextMidnight(E.span.start)
-        while midnight <= t do
-            emit(E.span.start, midnight, "midnight")
-            E.span.start = midnight
-            midnight = nextMidnight(midnight)
-        end
-    end
-
-    -- 6. Change of state, project, timeline or page
+    -- 5. Change of state, project, timeline or page
     if E.span and (E.span.state ~= state or E.span.project ~= project
             or E.span.timeline ~= timeline or E.span.page ~= page) then
         local cut = t
@@ -1042,6 +1165,20 @@ local function engineStep(E, s, cfg)
         E.span = { start = cut, state = state, project = project, timeline = timeline, page = page }
     elseif not E.span then
         E.span = { start = t, state = state, project = project, timeline = timeline, page = page }
+    end
+
+    -- 6. Midnight: the span is written up to it and goes on in the new day.
+    -- An active span waits with that until there was input after midnight:
+    -- as at a checkpoint, it is only committed up to the last input, because
+    -- the time since then turns out to be idle when no more input comes, and
+    -- idle is backdated to the last input (step 5, which then gives the
+    -- minutes before midnight to the day they belong to). So for at most the
+    -- idle threshold the open span can reach back over midnight.
+    local midnight = nextMidnight(E.span.start)
+    while midnight <= t and not (E.span.state == "active" and E.lastActivity < midnight) do
+        emit(E.span.start, midnight, "midnight")
+        E.span.start = midnight
+        midnight = nextMidnight(midnight)
     end
 
     -- 7. Checkpoint: keep the CSV current during long unchanged spans. An
@@ -1131,20 +1268,12 @@ local function ensureOutputDir(dir)
     return nil, "Log folder is not available: " .. dir
 end
 
-local function tailContainsLine(path, line)
-    local f = io.open(path, "rb")
-    if not f then
-        return false
-    end
-    local size = f:seek("end") or 0
-    f:seek("set", math.max(0, size - CONFIG.TAIL_BYTES - #line))
-    local tail = f:read("*a") or ""
-    f:close()
-    return ("\n" .. tail):find("\n" .. line .. "\n", 1, true) ~= nil
-end
-
--- Append one line, writing the header for a new file and repairing a torn
--- last line left by a crash mid-write.
+-- Append one line, writing the header for a new file.
+-- A crash in the middle of a write can leave the file ending in a line that
+-- was cut short. When that is the beginning of the line to write now (the
+-- same row: cut off, or whole but for its line break), it is taken out
+-- first, so that the row is there once and not once and a half. Any other
+-- unfinished line is kept, on a line of its own.
 local function appendCsv(path, header, line)
     local needHeader, needNewline = true, false
     local f = io.open(path, "rb")
@@ -1156,6 +1285,26 @@ local function appendCsv(path, header, line)
             needNewline = f:read(1) ~= "\n"
         end
         f:close()
+    end
+    if needNewline then
+        local content, readErr = readFile(path)
+        if not content then
+            return nil, "Could not read " .. path .. ": " .. tostring(readErr)
+        end
+        local cutShort = content:match("[^\n]*$")
+        local kept = nil
+        if cutShort == content and (header .. "\n" .. line):sub(1, #content) == content then
+            kept = ""       -- a new file that got no further than part of its first write
+        elseif line:sub(1, #cutShort) == cutShort then
+            kept = content:sub(1, #content - #cutShort)
+        end
+        if kept then
+            local rewritten, rewriteErr = writeFileAtomic(path, kept)
+            if not rewritten then
+                return nil, "Could not rewrite " .. path .. ": " .. tostring(rewriteErr)
+            end
+            needHeader, needNewline = kept == "", false
+        end
     end
     local out = io.open(path, "ab")
     if not out then
@@ -1169,10 +1318,21 @@ local function appendCsv(path, header, line)
     return true, nil
 end
 
--- Keep the README in step with this version of the script. Opening it for
--- append first proves the folder is writable. Returns true or nil, error.
+-- Keep the guide to the files in step with this version of the script. It
+-- is README.md where the folder has none, or has ours (which starts with our
+-- heading). Any folder can be chosen as the log folder, one with a README of
+-- its own too: that file is never opened for writing, and the guide goes
+-- beside it under a name of its own. Opening the guide for append first
+-- proves the folder is writable. Returns true or nil, error.
 local function ensureReadme(dir)
     local path = utils.joinPath(dir, "README.md")
+    local heading = README_TEXT:match("^[^\n]*")
+    local existing, _, code = readFile(path)
+    local none = existing == nil and code == 2
+    local ours = existing ~= nil and (existing == "" or existing:sub(1, #heading) == heading)
+    if not none and not ours then
+        path = utils.joinPath(dir, CONFIG.OWN_README)   -- the user's own, or one that could not be read
+    end
     local f = io.open(path, "ab")
     if not f then
         return nil, "Cannot write to the log folder: " .. dir
@@ -1187,7 +1347,13 @@ end
 
 -- Append queued rows in order. Stops at the first failure and keeps the
 -- rest queued. Returns true when the queue is empty afterwards.
-local function flushPending(pending, outputDir)
+-- A row that can be on disk already (restored from a journal, held back,
+-- or part of a write that failed: entry.recovered) is looked for in the
+-- whole of its daily file and not written a second time. The file is read
+-- once per call. When it cannot be read the row stays queued: written
+-- unseen, it could be a row twice.
+-- plain: the folder gets no guide (the folder of held rows, see logger.lua).
+local function flushPending(pending, outputDir, plain)
     if #pending == 0 then
         return true, nil
     end
@@ -1195,17 +1361,45 @@ local function flushPending(pending, outputDir)
     if not ok then
         return false, err
     end
-    ensureReadme(outputDir)
+    if not plain then
+        ensureReadme(outputDir)
+    end
+    local known = {}    -- path -> the lines of that file, as a set
+    local function onDisk(path, line)
+        local lines = known[path]
+        if not lines then
+            local text, readErr, code = readFile(path)
+            if not text and code ~= 2 then
+                return nil, "Could not read " .. path .. ": " .. tostring(readErr)
+            end
+            lines = {}
+            for existing in (text or ""):gmatch("[^\r\n]+") do
+                lines[existing] = true
+            end
+            known[path] = lines
+        end
+        return lines[line] == true, nil
+    end
     while #pending > 0 do
         local entry = pending[1]
         local path = utils.joinPath(outputDir, entry.date .. "_" .. entry.kind .. ".csv")
-        -- Rows restored from the journal may already be on disk
-        if not (entry.recovered and tailContainsLine(path, entry.line)) then
+        local there = false
+        if entry.recovered then
+            local readErr
+            there, readErr = onDisk(path, entry.line)
+            if there == nil then
+                return false, readErr
+            end
+        end
+        if not there then
             local header = entry.kind == "time" and TIME_HEADER or RENDER_HEADER
             local wrote, writeErr = appendCsv(path, header, entry.line)
             if not wrote then
                 entry.recovered = true  -- A failed flush can still have reached the volume.
                 return false, writeErr
+            end
+            if known[path] then
+                known[path][entry.line] = true
             end
         end
         table.remove(pending, 1)
@@ -1239,6 +1433,9 @@ return {
     clockNow = clockNow,
     shellCapture = shellCapture,
     WIN = WIN,
+    LOCKS = LOCKS,
+    claim = claim,
+    letGo = letGo,
     dayOf = dayOf,
     csvLine = csvLine,
     parseCsvLine = parseCsvLine,
@@ -1259,9 +1456,10 @@ return {
     appendCsv = appendCsv,
     ensureReadme = ensureReadme,
     flushPending = flushPending,
+    nextMidnight = nextMidnight,
 
     -- For the self-test only
     SETTINGS_KEY = SETTINGS_KEY,
+    README_TEXT = README_TEXT,
     isoTime = isoTime,
-    nextMidnight = nextMidnight,
 }

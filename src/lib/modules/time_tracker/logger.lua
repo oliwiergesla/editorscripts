@@ -184,6 +184,16 @@ local function newRenderTracker()
     return { active = false, jobs = {}, order = {} }
 end
 
+-- The one row of a render with no job in the queue to show for it (a Quick
+-- Export). RT gives the window's start, its project and its timeline.
+local function unlistedRow(RT, endT, note)
+    return {
+        start = RT.windowStart, finish = math.max(RT.windowStart, endT), status = "Unlisted", project = RT.project,
+        timeline = RT.timeline or "", jobName = "", outputPath = "", preset = "", format = "",
+        codec = "", resolution = "", frameRate = "", note = note,
+    }
+end
+
 -- Returns the render rows that closed on this poll
 local function renderStep(RT, t, api, firstSample)
     local rows = {}
@@ -203,6 +213,7 @@ local function renderStep(RT, t, api, firstSample)
     if not RT.active then
         return rows
     end
+    RT.timeline = api.timeline or ""
 
     local function finish(job, endT, status, ms, note)
         rows[#rows + 1] = renderRow(job, RT, job.start, endT, status, ms, note)
@@ -259,18 +270,41 @@ local function renderStep(RT, t, api, firstSample)
             end
         end
         if RT.rowCount == 0 then
-            rows[#rows + 1] = {
-                start = RT.windowStart, finish = t, status = "Unlisted", project = RT.project,
-                timeline = api.timeline or "", jobName = "", outputPath = "", preset = "", format = "",
-                codec = "", resolution = "", frameRate = "",
-            }
+            rows[#rows + 1] = unlistedRow(RT, t, nil)
         end
         RT.active, RT.jobs, RT.order = false, {}, {}
     end
     return rows
 end
 
--- Jobs rendering right now, journaled so a crash still yields their rows
+-- The rows of a render that the logger does not see the end of: it is
+-- leaving (Resolve quit or crashed, logging was switched off) or stepping
+-- back from its project. Every job seen rendering and not written yet gets
+-- its row, as Interrupted. A render with no job to show for it gets the one
+-- Unlisted row, with the note "interrupted". Jobs that finished have their
+-- rows already. The tracker is as new afterwards. (A pause is not an end:
+-- the logger stays, and so do its render jobs.)
+local function closeRenders(RT, endT)
+    local rows = {}
+    if RT.active then
+        for _, id in ipairs(RT.order) do
+            local job = RT.jobs[id]
+            if job.start and not job.emitted then
+                rows[#rows + 1] = renderRow(job, RT, job.start, math.max(job.start, endT), "Interrupted", nil,
+                    job.partial and "partial" or nil)
+            end
+        end
+        if #rows == 0 and RT.rowCount == 0 then
+            rows[1] = unlistedRow(RT, endT, "interrupted")
+        end
+    end
+    RT.active, RT.jobs, RT.order = false, {}, {}
+    return rows
+end
+
+-- Jobs rendering right now, journaled so a crash still yields their rows.
+-- unlisted (the timeline) is there while the render has no job to show for
+-- it: recovery then writes the one row closeRenders would have.
 local function renderJournal(RT)
     if not RT.active then
         return nil
@@ -282,7 +316,8 @@ local function renderJournal(RT)
             jobs[#jobs + 1] = renderRow(job, RT, job.start, job.start, "Interrupted", nil, nil)
         end
     end
-    return { start = RT.windowStart, project = RT.project, jobs = jobs }
+    return { start = RT.windowStart, project = RT.project, jobs = jobs,
+        unlisted = (#jobs == 0 and RT.rowCount == 0) and (RT.timeline or "") or nil }
 end
 
 -- ============================================================================
@@ -599,6 +634,14 @@ local function openLog(P)
         end
         file = open()
     end
+    -- For a log opened for one use. Left open, its file stays open until the
+    -- process ends, and Windows removes or replaces no file that is open.
+    function log.close()
+        if file then
+            file:close()
+            file = nil
+        end
+    end
     return log
 end
 
@@ -619,12 +662,59 @@ local function saveJournal(P, journal)
     return Core.writeFileAtomic(P.journal, utils.encodeJSON(journal))
 end
 
+-- The journal the last logger left, and how it stands (second value):
+--   "ok"          read: the first value is the journal
+--   "none"        there is none, or an empty file: nothing to recover
+--   "unreadable"  it is there and could not be read (in use by another
+--                 program, no permission). It is left as it is, to be tried
+--                 again: it may hold time that is nowhere else.
+--   "damaged"     read, but not a journal. It was renamed, so that it can be
+--                 looked at by hand, and nothing is recovered from it.
+-- The third value says more for the last two: why, or the name it has now.
+-- tries: how often to try a file that does not open, a tenth of a second
+-- apart (once when left out).
+local function readJournal(P, tries)
+    local text, readErr, code
+    for attempt = 1, tries or 1 do
+        text, readErr, code = Core.readFile(P.journal)
+        if text or code == 2 then
+            break
+        end
+        if attempt < (tries or 1) then
+            utils.sleep(0.1)
+        end
+    end
+    if not text then
+        if code == 2 then
+            return nil, "none"
+        end
+        return nil, "unreadable", tostring(readErr)
+    end
+    if text == "" then
+        return nil, "none"
+    end
+    local journal = utils.decodeJSON(text)
+    if type(journal) == "table" then
+        return journal, "ok"
+    end
+    local aside = P.journal:gsub("%.json$", "") .. ".damaged-" .. os.date("%Y%m%dT%H%M%S") .. ".json"
+    if not os.rename(P.journal, aside) then
+        return nil, "unreadable", "it is not a journal and could not be set aside"
+    end
+    return nil, "damaged", aside
+end
+
 -- Turn whatever the previous logger left in its journal into queued rows.
 -- The kernel lock guarantees that logger is dead, so each row lands once.
-local function recoverJournal(P, pending, log)
-    local previous = utils.readJSONFile(P.journal)
-    if type(previous) ~= "table" then
-        return
+-- Returns how the journal stood and what readJournal said about it: only
+-- after "ok" or "none" may the journal be saved over or removed.
+local function recoverJournal(P, pending, log, tries)
+    local previous, state, more = readJournal(P, tries)
+    if state == "damaged" then
+        log.write("The journal left by the last logger was not readable as one. It was set aside as " .. more)
+    end
+    if state ~= "ok" then
+        return state, more
     end
     local recovered = 0
     if type(previous.pending) == "table" then
@@ -646,6 +736,7 @@ local function recoverJournal(P, pending, log)
         end
     end
     if type(previous.render) == "table" and type(previous.render.jobs) == "table" and tonumber(previous.lastT) then
+        local jobs = 0
         for _, job in ipairs(previous.render.jobs) do
             if type(job) == "table" and tonumber(job.start) then
                 job.finish = math.max(job.start, previous.lastT)
@@ -654,28 +745,141 @@ local function recoverJournal(P, pending, log)
                 entry.recovered = true
                 pending[#pending + 1] = entry
                 recovered = recovered + 1
+                jobs = jobs + 1
             end
+        end
+        -- A render that had no job to show for it (see renderJournal)
+        if jobs == 0 and type(previous.render.unlisted) == "string" and tonumber(previous.render.start) then
+            local entry = Core.renderEntry(unlistedRow({ windowStart = tonumber(previous.render.start),
+                project = previous.render.project or "", timeline = previous.render.unlisted },
+                previous.lastT, "interrupted"), session)
+            entry.recovered = true
+            pending[#pending + 1] = entry
+            recovered = recovered + 1
         end
     end
     if recovered > 0 then
         log.write("Recovered " .. recovered .. " row(s) from the previous session " .. session)
     end
+    return "ok", nil
 end
 
--- Write a dead logger's journal out to the CSVs (used when logging is disabled; a
--- starting logger does the same for its predecessor)
+-- ----------------------------------------------------------------------------
+-- Rows the log folder does not take (a drive that is away, a folder macOS
+-- keeps Resolve out of) wait in the data folder, in daily files like the
+-- log folder's own, until it takes them. Nothing is dropped however long
+-- that lasts, and the journal stays the few rows of one poll. They go to
+-- whatever the log folder is by then, also after another one was chosen.
+-- ----------------------------------------------------------------------------
+
+local function heldDir(P)
+    return P.held or (P.dataDir .. "/held")
+end
+
+-- The daily files of held rows, oldest first: { { date, path, kind } }
+local function heldFiles(P)
+    local files = {}
+    if utils.directoryExists(heldDir(P)) then
+        for _, kind in ipairs({ "time", "renders" }) do
+            for _, file in ipairs(Report.listLogFiles(heldDir(P), kind, nil, nil) or {}) do
+                file.kind = kind
+                files[#files + 1] = file
+            end
+        end
+    end
+    return files
+end
+
+-- Move the held rows into the log folder, the oldest first. A row that is
+-- there already (an earlier try got that far) is not written twice, see
+-- flushPending. True when none are left held.
+local function drainHeld(P, outputDir)
+    local files = heldFiles(P)
+    if #files == 0 then
+        return true, nil
+    end
+    local ok, err = Core.ensureOutputDir(outputDir)    -- before any held file is read: this is tried every poll
+    if not ok then
+        return false, err
+    end
+    for _, file in ipairs(files) do
+        local text, readErr = Core.readFile(file.path)
+        if not text then
+            return false, "Could not read " .. file.path .. ": " .. tostring(readErr)
+        end
+        -- A last line without its line break was cut short when it was
+        -- held. The journal of that moment still has the row, so it is left
+        -- out here and comes in by the journal.
+        local rows, isFirstLine = {}, true
+        for line in (text:match("^(.*\n)") or ""):gmatch("[^\r\n]+") do
+            if not (isFirstLine and line:sub(1, 5) == "date,") then
+                rows[#rows + 1] = { kind = file.kind, date = file.date, line = line, recovered = true }
+            end
+            isFirstLine = false
+        end
+        ok, err = Core.flushPending(rows, outputDir)
+        if not ok then
+            return false, err
+        end
+        if WIN then WIN.remove(file.path) else os.remove(file.path) end
+    end
+    -- The folder goes too, so that the next look costs nothing
+    if WIN then
+        WIN.removeDir((heldDir(P):gsub("/", "\\")))
+    else
+        os.remove(heldDir(P))
+    end
+    return true, nil
+end
+
+-- Write rows out: the held ones first, then these, so that the daily files
+-- stay in the order the time passed. What the log folder does not take is
+-- held, and the list is empty afterwards (unless the data folder takes
+-- nothing either). Returns whether everything is in the log folder now, and
+-- why not.
+local function writeOut(P, pending, outputDir)
+    local ok, err = drainHeld(P, outputDir)
+    if ok then
+        ok, err = Core.flushPending(pending, outputDir)
+    end
+    if not ok then
+        Core.flushPending(pending, heldDir(P), true)
+    end
+    return ok, err
+end
+
+-- Whether rows are waiting for the log folder: time that was logged and is
+-- not in the daily files yet
+local function heldRows(P)
+    return #heldFiles(P) > 0
+end
+
+-- Write out what a logger that is gone left behind: its journal, and rows
+-- that were held. Used by the window with the logger's lock in hand (before
+-- it changes the daily files, and when logging is disabled); a starting
+-- logger does the same for the one before it. Never while a logger is alive:
+-- its journal is its own.
+-- Returns whether everything is in the log folder now, and why not. A
+-- journal that could not be read is left where it is, and says so with a
+-- third value, "journal".
 local function recoverNow(P, log)
     local settings = Core.readSettingsFile(P) or Core.normalizeSettings(nil)
     local pending = {}
-    recoverJournal(P, pending, log)
-    local ok, err = Core.flushPending(pending, Core.logDir(settings))
+    local state, more = recoverJournal(P, pending, log, 10)
+    if state == "unreadable" then
+        log.write("The journal left by the last logger could not be read and was left as it is: " .. tostring(more))
+        return false, "The logger's journal could not be read: " .. tostring(more), "journal"
+    end
+    local ok, err = writeOut(P, pending, Core.logDir(settings))
     if #pending == 0 then
         os.remove(P.journal)
     else
         saveJournal(P, { version = 1, pending = pending })
+    end
+    if not ok then
         log.write("Rows held back: " .. tostring(err))
     end
-    return ok
+    return ok, err
 end
 
 -- One session ID per Resolve launch, kept across logger restarts
@@ -832,7 +1036,17 @@ local function runLogger(P)
     local cfg = engineConfig()
 
     local pending = {}
-    recoverJournal(P, pending, log)
+    -- While the journal of the logger before could not be read, this logger
+    -- saves none of its own over it and tries again at every poll (see
+    -- journalNow). Its rows go to the daily files all the same.
+    local unread = nil
+    do
+        local state, more = recoverJournal(P, pending, log, 10)
+        if state == "unreadable" then
+            unread = "the journal of the logger before could not be read (" .. tostring(more) .. ")"
+            log.write("Not saving a journal: " .. unread .. ". It is left as it is and tried again.")
+        end
+    end
 
     local engine = Core.newEngine()
     local renders = newRenderTracker()
@@ -864,17 +1078,44 @@ local function runLogger(P)
     -- The journal is what a crash is recovered from. When it cannot be
     -- saved, the rows stay in memory and the next poll tries again; the log
     -- says so once, and the heartbeat carries it to the window.
-    local journalError = nil
+    local journalError, dropping = nil, false
     local function journalNow(t)
+        -- Rows only pile up here when the data folder takes nothing either
+        -- (the log folder's are held there, see writeOut). Then the oldest
+        -- go, and the log says so.
         while #pending > CONFIG.MAX_PENDING_ROWS do
             table.remove(pending, 1)
+            if not dropping then
+                dropping = true
+                log.write("Rows are being dropped: neither the log folder nor the data folder can be written to")
+            end
         end
-        local saved, saveErr = saveJournal(P, {
-            version = 1, session = session, resolvePid = resolvePid, lastT = t,
-            span = engine.span, pending = pending,
-            render = renderJournal(renders),
-            status = { apiUp = apiUp and true or false, outputError = lastFlushError },
-        })
+        if unread then
+            -- Once the old journal can be read, its rows go in ahead of
+            -- this logger's own
+            local late = {}
+            local state = recoverJournal(P, late, log)
+            if state ~= "unreadable" then
+                unread = nil
+                for index = #late, 1, -1 do
+                    table.insert(pending, 1, late[index])
+                end
+                if state == "ok" then
+                    log.write("The journal of the logger before could be read after all")
+                end
+            end
+        end
+        local saved, saveErr = true, nil
+        if unread then
+            saved, saveErr = nil, unread
+        else
+            saved, saveErr = saveJournal(P, {
+                version = 1, session = session, resolvePid = resolvePid, lastT = t,
+                span = engine.span, pending = pending,
+                render = renderJournal(renders),
+                status = { apiUp = apiUp and true or false, outputError = lastFlushError },
+            })
+        end
         local failure = (not saved) and tostring(saveErr or "unknown error") or nil
         if failure and not journalError then
             log.write("Could not save the journal: " .. failure)
@@ -889,39 +1130,61 @@ local function runLogger(P)
 
     -- Journal first, then append: a crash between the two leaves the row in
     -- the journal, and recovery skips it if it already reached the CSV.
+    -- Rows that were held go out first, and what the log folder does not
+    -- take now is held (see writeOut), so nothing queues up in the journal.
     local function commit(t)
         if #pending > 0 then
             journalNow(t)
-            local ok, err = Core.flushPending(pending, Core.logDir(settings))
-            if not ok and err ~= lastFlushError then
-                log.write("Rows held back: " .. tostring(err))
-            elseif ok and lastFlushError then
-                log.write("Log folder available again; held rows written")
-            end
-            lastFlushError = (not ok) and err or nil
         end
+        local hadRows = #pending > 0
+        local ok, err = writeOut(P, pending, Core.logDir(settings))
+        if ok and lastFlushError and not hadRows then
+            -- Nothing was there to write, so the folder that stood as
+            -- unwritable has not been tried: look at it as at the start
+            ok, err = Core.ensureOutputDir(Core.logDir(settings))
+            if ok then
+                ok, err = Core.ensureReadme(Core.logDir(settings))
+            end
+        end
+        if not ok and err ~= lastFlushError then
+            log.write("Rows held back: " .. tostring(err))
+        elseif ok and lastFlushError then
+            log.write("Log folder available again; held rows written")
+        end
+        lastFlushError = (not ok) and err or nil
         journalNow(t)
     end
 
-    -- Close the open span, write everything out and exit. With nothing
-    -- held back there is nothing to recover, so the journal goes too.
+    local function queueRenders(rows)
+        for _, row in ipairs(rows) do
+            pending[#pending + 1] = Core.renderEntry(row, session)
+        end
+    end
+
+    -- Close the open span and the render jobs still running, write
+    -- everything out and exit. With nothing left in the queue there is
+    -- nothing to recover, so the journal goes too (never one of the logger
+    -- before that is still unread).
     local function closeAndLeave(endT, reason, message)
         queueTime(Core.engineClose(engine, endT, reason))
+        queueRenders(closeRenders(renders, endT))
         commit(endT)
-        if #pending == 0 then
+        if #pending == 0 and not unread then
             os.remove(P.journal)
         end
         return finish(message)
     end
 
     -- Stop logging the current project and let go of Resolve: close the
-    -- span, drop the API connection, and (after a shutdown marker) make no
-    -- script calls at all for QUIET_S so a quitting Resolve can exit.
+    -- span and the render jobs still running, drop the API connection, and
+    -- (after a shutdown marker) make no script calls at all for QUIET_S so
+    -- a quitting Resolve can exit.
     local function stepBack(t, message, quiet)
         if tracking then
             queueTime(Core.engineClose(engine, t, "project_closed"))
             log.write(message)
         end
+        queueRenders(closeRenders(renders, t))
         engine, renders = Core.newEngine(), newRenderTracker()
         conn.resolve = nil
         collectgarbage()
@@ -1027,9 +1290,7 @@ local function runLogger(P)
                 engine.wokeAfter = nil
             end
 
-            for _, row in ipairs(renderStep(renders, t, api, not everSampledApi)) do
-                pending[#pending + 1] = Core.renderEntry(row, session)
-            end
+            queueRenders(renderStep(renders, t, api, not everSampledApi))
         end
         if api then
             everSampledApi = true
@@ -1148,13 +1409,34 @@ local function waitFor(seconds, check, step)
 end
 
 -- Write the stop file (see stopRequest): a stop, or with marker "pause" a
--- pause, which runs out by itself
+-- pause, which runs out by itself. True when it was written.
 local function writeStopFile(P, marker)
     local f = io.open(P.stop, "wb")
-    if f then
-        f:write(tostring(os.time()), marker and (" " .. marker) or "", "\n")
-        f:close()
+    if not f then
+        return false
     end
+    local wrote = f:write(tostring(os.time()), marker and (" " .. marker) or "", "\n")
+    return f:close() and wrote ~= nil
+end
+
+-- Keep a pause from running out (see stopRequest) while the window that
+-- asked for it is still at work: called between the steps of a long change,
+-- it writes the pause again
+local function keepPaused(P)
+    if stopRequest(P) == "pause" then
+        writeStopFile(P, "pause")
+    end
+end
+
+-- The Mac: whether no logger is alive. That is when its lock can be taken,
+-- whatever its heartbeat says, and this process then holds the lock until
+-- Core.letGo, so none can start either. (Without locks to ask, it is when
+-- there is no fresh heartbeat, as it was before there were locks.)
+local function loggerGone(P)
+    if Core.LOCKS then
+        return Core.claim(P)
+    end
+    return loggerState(P) == nil
 end
 
 -- Force-quit a logger that does not answer: it is stuck in a call. Its
@@ -1167,10 +1449,12 @@ end
 
 -- Ask a running logger to close its span and exit. The stop file is left
 -- in place; callers remove it once they are done.
--- Windows returns whether the logger is gone, and "gone" is when its mutex
--- can be taken: a heartbeat cannot tell a stuck logger from one that has
--- ended. A logger that stays is left alone. When this returns true the
--- window owns the mutex, and the caller lets go of it (WIN.letGo).
+-- Returns whether the logger is gone, and "gone" is when its lock can be
+-- taken: a heartbeat cannot tell a stuck logger from one that has ended.
+-- When this returns true the window holds the lock, and the caller lets go
+-- of it (Core.letGo). On Windows a logger that stays is left alone. On the
+-- Mac it is force-quit, and this is only false when even that did not free
+-- the lock.
 local function stopLogger(P)
     writeStopFile(P)
     if WIN then
@@ -1190,12 +1474,11 @@ local function stopLogger(P)
         end)
         return gone
     end
-    if not loggerState(P) then
-        return
+    if waitFor(CONFIG.POLL_S + 5, function() return loggerGone(P) end) then
+        return true
     end
-    if not waitFor(CONFIG.POLL_S + 5, function() return not loggerState(P) end) then
-        killLogger(P)
-    end
+    killLogger(P)
+    return waitFor(2, function() return loggerGone(P) end)
 end
 
 -- Ask the logger to step aside while the daily files change: it writes its
@@ -1205,13 +1488,23 @@ end
 --   "gone"    no logger is running now: there was none, it was one from
 --             before pauses were sat out (those exit instead), or it did
 --             not answer and was killed
---   "stuck"   Windows only, where no logger is ever killed: one is alive
---             and did not step aside. The pause is taken back, and the
---             caller must leave the daily files and the journal alone.
--- On Windows "gone" also means that the window owns the mutex from here on
--- (see WIN.claim), until the caller lets go of it.
+--   "stuck"   a logger is alive and did not step aside: on Windows, where
+--             no logger is ever killed, and on the Mac when its lock stays
+--             taken even after it was force-quit. The pause is taken back,
+--             and the caller must leave the daily files and the journal
+--             alone.
+--   "failed"  the pause could not be asked for: the stop file could not be
+--             written. Nothing was asked of the logger; the caller must
+--             leave the daily files and the journal alone.
+-- "gone" also means that the window holds the logger's lock from here on
+-- (see Core.claim), until the caller lets go of it: no logger can start
+-- meanwhile. A logger counts as gone by its lock, never by a heartbeat that
+-- has gone quiet: one that is alive and silent is stuck in a call, and
+-- reading its journal back while it lives would write its time twice.
 local function pauseLogger(P)
-    writeStopFile(P, "pause")
+    if not writeStopFile(P, "pause") then
+        return "failed"
+    end
     if WIN then
         -- A logger that was heard from lately gets the whole wait. One with
         -- no fresh heartbeat is stuck, only just starting or on its way
@@ -1243,19 +1536,28 @@ local function pauseLogger(P)
     end
     local answer = nil
     local answered = waitFor(CONFIG.POLL_S + 5, function()
-        local state = loggerState(P)
-        if state == "paused" then
-            answer = "paused"
-        elseif not state then
+        if loggerGone(P) then
             answer = "gone"
+        elseif loggerState(P) == "paused" then
+            answer = "paused"
         end
         return answer ~= nil
     end, CONFIG.PAUSE_CHECK_S)
     if not answered then
         killLogger(P)
-        answer = "gone"
+        if waitFor(2, function() return loggerGone(P) end) then
+            answer = "gone"
+        else
+            os.remove(P.stop)   -- whatever holds the lock was not ours to end: the pause is taken back
+            answer = "stuck"
+        end
     end
     return answer
+end
+
+-- Take a stop request away without starting anything
+local function clearStop(P)
+    if WIN then WIN.remove(P.stop) else os.remove(P.stop) end
 end
 
 -- End a pause that the logger sat out. True once it is logging again.
@@ -1270,14 +1572,15 @@ end
 -- Start a fresh logger now (enabling does not wait for the next launch)
 local function startLogger(P)
     local stopped = stopLogger(P)  -- a logger left running from before runs old code
-    if WIN then WIN.remove(P.stop) else os.remove(P.stop) end
+    clearStop(P)
+    if not stopped then
+        -- Alive and silent: with the stop request gone it goes on
+        -- logging when it comes back
+        local lead = "A logger from before is still running, so a new one was not started."
+        return nil, WIN and WIN.stuckText(P, lead) or lead
+    end
+    Core.letGo(P)   -- for the new logger to take
     if WIN then
-        if not stopped then
-            -- Alive and silent: with the stop request gone it goes on
-            -- logging when it comes back
-            return nil, WIN.stuckText(P, "A logger from before is still running, so a new one was not started.")
-        end
-        WIN.letGo(P)    -- for the new logger to take
         local fuscriptPath = WIN.fuscript()
         if not fuscriptPath or not WIN.start(WIN.loggerCommand(P, fuscriptPath) .. "10") then
             return nil, "Could not start the logger process."
@@ -1312,24 +1615,33 @@ local function installHook(P, hookPath)
     return true, nil
 end
 
--- Returns whether the hook is gone, and on Windows a second value when the
--- logger could not be stopped: what to tell the user.
+-- Returns whether the hook is gone; a second value when the logger could
+-- not be stopped: what to tell the user; and a third when
+-- logged time is not in the log folder yet: why (the folder could not be
+-- written to, so the rows wait, or the journal could not be read).
 local function uninstall(P, hookPath)
     os.remove(hookPath)  -- first, so a script run cannot restart the logger
     local stopped = stopLogger(P)
-    if WIN and not stopped then
+    if not stopped then
         -- Alive and silent. Its journal is its own, so nothing is replayed.
         -- The stop request stays: it exits by itself when it comes back.
-        return not utils.fileExists(hookPath),
-            WIN.stuckText(P, "Automatic logging is switched off, but the logger that was running has not stopped.")
+        local lead = "Automatic logging is switched off, but the logger that was running has not stopped."
+        return not utils.fileExists(hookPath), WIN and WIN.stuckText(P, lead) or lead
     end
-    recoverNow(P, openLog(P))  -- anything a killed logger left behind
-    if WIN then WIN.remove(P.stop) else os.remove(P.stop) end
+    local log = openLog(P)
+    local written, _, unread = recoverNow(P, log)  -- anything a killed logger left behind
+    log.close()
+    clearStop(P)
     if WIN then WIN.remove(P.heartbeat) else os.remove(P.heartbeat) end
-    if WIN then
-        WIN.letGo(P)
+    Core.letGo(P)
+    local waiting = nil
+    if not written then
+        waiting = unread == "journal"
+            and "The logger's journal could not be read. It was left in place, and its time is written out when it can be."
+            or "Some logged time could not be written to the log folder yet. It is kept, and written out the next "
+                .. "time logging is enabled."
     end
-    return not utils.fileExists(hookPath)
+    return not utils.fileExists(hookPath), nil, waiting
 end
 
 -- ============================================================================
@@ -1347,14 +1659,25 @@ return {
     loggerLine = loggerLine,
     installLine = installLine,
     pauseLogger = pauseLogger,
+    keepPaused = keepPaused,
+    clearStop = clearStop,
     resumeLogger = resumeLogger,
     startLogger = startLogger,
+    heldRows = heldRows,
+    readHeartbeat = readHeartbeat,
     installHook = installHook,
     uninstall = uninstall,
 
     -- For the self-test only
-    readHeartbeat = readHeartbeat,
     writeHeartbeat = writeHeartbeat,
+    readJournal = readJournal,
+    recoverJournal = recoverJournal,
+    writeOut = writeOut,
+    drainHeld = drainHeld,
+    newRenderTracker = newRenderTracker,
+    renderStep = renderStep,
+    closeRenders = closeRenders,
+    renderJournal = renderJournal,
     stopRequest = stopRequest,
     sitOutPause = sitOutPause,
     killCommand = killCommand,

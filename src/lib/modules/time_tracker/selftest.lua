@@ -37,9 +37,10 @@ end
 -- (Added to WIN from run: WIN is only known once the modules are handed over.)
 local function addHoldHelpers()
     -- Self-test: start the "holdlock" mode of this script as a process of its
-    -- own for a data folder. It owns that folder's mutex, as a logger does,
-    -- and keeps keepFile open when one is given. True once it is in place.
-    function WIN.testHold(dataDir, keepFile)
+    -- own for a data folder. It owns that folder's mutex, as a logger does
+    -- (which = "window": the window's mutex, as an open window does), and
+    -- keeps keepFile open when one is given. True once it is in place.
+    function WIN.testHold(dataDir, keepFile, which)
         local own = Core.buildPaths()
         local fuscriptPath = WIN.fuscript()
         if not own or not fuscriptPath then
@@ -48,7 +49,7 @@ local function addHoldHelpers()
         os.remove(dataDir .. "/time_tracker_release")
         WIN.setEnv("TIME_TRACKER_DATA_DIR", dataDir)
         local started = WIN.start('"' .. fuscriptPath .. '" "' .. (own.scriptPath:gsub("/", "\\")) .. '" holdlock'
-            .. (keepFile and (' "' .. keepFile .. '"') or ""))
+            .. (keepFile and (' "' .. keepFile .. '"') or "") .. (which == "window" and " window" or ""))
         WIN.setEnv("TIME_TRACKER_DATA_DIR", nil)
         if not started then
             return false
@@ -63,20 +64,83 @@ local function addHoldHelpers()
     end
 
     -- Self-test: end that process and wait until it has let go
-    function WIN.testRelease(dataDir)
+    function WIN.testRelease(dataDir, which)
         local release = io.open(dataDir .. "/time_tracker_release", "wb")
         if release then
             release:close()
         end
+        local P = { dataDir = dataDir }
         for _ = 1, 100 do
-            if not utils.fileExists(dataDir .. "/time_tracker_holding")
-                and not WIN.taken({ dataDir = dataDir }) then
-                break
+            if not utils.fileExists(dataDir .. "/time_tracker_holding") then
+                if which ~= "window" and not WIN.taken(P) then
+                    break
+                end
+                -- Nothing looks at the window's mutex without taking it
+                if which == "window" and WIN.claim(P, 0, "window") then
+                    WIN.letGo(P, "window")
+                    break
+                end
             end
             utils.sleep(0.1)
         end
         os.remove(dataDir .. "/time_tracker_release")
     end
+end
+
+-- A process that stands in for a logger that is alive: it holds the logger's
+-- lock for a data folder, whatever the heartbeat file there says. On Windows
+-- it is this script's "holdlock" mode (see addHoldHelpers); on the Mac a
+-- shell inside lockf, which is what the logger's own wrapper is. reach (the
+-- Mac only): its command line ends like the logger's, so the window's
+-- force-quit finds it; a plain one it leaves alone. Either ends by itself
+-- after a minute. True once the lock is held. P needs dataDir (and
+-- scriptPath, for reach). which: "window" for the window's lock in place of
+-- the logger's, as an open window holds it.
+local function holdLock(P, reach, which)
+    if WIN then
+        return WIN.testHold(P.dataDir, nil, which)
+    end
+    if not Core.LOCKS then
+        return true
+    end
+    local release = P.dataDir .. "/time_tracker_release"
+    os.remove(release)
+    local lockFile = P.dataDir .. (which == "window" and "/time_tracker_window.lock" or "/time_tracker.lock")
+    local wait = 'i=0; while [ ! -e "' .. release .. '" ] && [ $i -lt 600 ]; do /bin/sleep 0.1; i=$((i+1)); done'
+    os.execute("/usr/bin/lockf -k -s -t 5 " .. utils.shellQuote(lockFile)
+        .. " /bin/sh -c " .. utils.shellQuote(wait)
+        .. (reach and (" " .. utils.shellQuote(P.scriptPath) .. " run") or " stand-in")
+        .. " >/dev/null 2>&1 &")
+    for _ = 1, 50 do
+        utils.sleep(0.1)
+        if not Core.claim(P, which) then
+            return true
+        end
+        Core.letGo(P, which)
+    end
+    return false
+end
+
+-- End that process and wait until it has let go
+local function releaseLock(P, which)
+    if WIN then
+        return WIN.testRelease(P.dataDir, which)
+    end
+    if not Core.LOCKS then
+        return
+    end
+    local release = io.open(P.dataDir .. "/time_tracker_release", "wb")
+    if release then
+        release:close()
+    end
+    for _ = 1, 50 do
+        if Core.claim(P, which) then
+            Core.letGo(P, which)
+            break
+        end
+        utils.sleep(0.1)
+    end
+    os.remove(P.dataDir .. "/time_tracker_release")
 end
 
 -- The checks for pausing the logger in place, for the Hours table's column
@@ -113,13 +177,11 @@ local function checkPauseAndColumns(check)
     os.remove(paths.heartbeat)
     check("no logger running: the pause is asked for and nothing is waited for",
         Logger.pauseLogger(paths) == "gone" and Logger.stopRequest(paths) == "pause")
-    if WIN then
-        -- "gone" left the mutex with this process. From here a logger has to
-        -- be alive for the checks below, and on Windows that is a process
-        -- that owns the mutex, whatever the heartbeat file says.
-        WIN.letGo(paths)
-        check("Windows: a process stands in for the logger", WIN.testHold(scratch))
-    end
+    -- "gone" left the logger's lock with this process. From here a logger
+    -- has to be alive for the checks below, and that is a process that holds
+    -- the lock, whatever the heartbeat file says.
+    Core.letGo(paths)
+    check("a process stands in for the logger", holdLock(paths))
     Logger.writeHeartbeat(paths, "paused", "S1")
     check("a logger that stepped aside counts as paused", Logger.pauseLogger(paths) == "paused")
     Logger.writeHeartbeat(paths, "run", "S1")
@@ -146,10 +208,34 @@ local function checkPauseAndColumns(check)
         and timing.held == "paused" and not utils.fileExists(paths.stop), startErr)
     check("the waiting logger's journal is left alone",
         Core.readFile(paths.journal) == journalText and not utils.directoryExists(logs))
-    if WIN then
-        WIN.testRelease(scratch)
-        os.remove(paths.journal)    -- the stand-in's: with no logger left, an edit would replay it
+    if not WIN and Core.LOCKS then
+        -- The Mac: a logger behind a heartbeat that has gone quiet is alive
+        -- for as long as its lock is held. It is force-quit, and counts as
+        -- gone only once its lock is free. This stand-in is none of the
+        -- window's to end, so its lock stays taken and nothing is changed.
+        local wait = CONFIG.POLL_S
+        CONFIG.POLL_S = -4      -- pauseLogger waits POLL_S + 5 s for an answer: one second here
+        os.remove(paths.heartbeat)
+        local ranUnseen = false
+        local _, _, _, behind = Dialog.withLoggerPaused(paths, true, function()
+            ranUnseen = true
+            return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
+        end)
+        check("Mac: a logger alive behind a quiet heartbeat is not taken for gone, and nothing is changed",
+            behind.refused ~= nil and not ranUnseen and Core.readFile(paths.journal) == journalText
+            and not utils.fileExists(paths.stop) and not utils.directoryExists(logs), behind.refused)
+        releaseLock(paths)
+        -- One the force-quit reaches: gone, with its lock in the window's hand
+        check("Mac: a second stand-in, started like a logger", holdLock(paths, true))
+        local reply = Logger.pauseLogger(paths)
+        check("Mac: a logger that does not answer is force-quit and then counts as gone",
+            reply == "gone" and Core.claim(paths) == true, reply)
+        Core.letGo(paths)
+        os.remove(paths.stop)
+        CONFIG.POLL_S = wait
     end
+    releaseLock(paths)
+    os.remove(paths.journal)    -- the stand-in's: with no logger left, an edit would replay it
     os.remove(paths.heartbeat)
     local _, _, _, quiet = Dialog.withLoggerPaused(paths, false, function()
         return { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
@@ -582,11 +668,584 @@ local function checkPauseAndColumns(check)
             or Dialog.displayPath(home .. "/Documents/Time", 40) == "~/Documents/Time"),
         Dialog.displayPath("/Volumes/Work/Logs", 40))
 
-    for _, path in ipairs({ paths.settings, paths.journal, paths.heartbeat, paths.stop, paths.log }) do
+    for _, path in ipairs({ paths.settings, paths.journal, paths.heartbeat, paths.stop, paths.log,
+            utils.joinPath(scratch, "time_tracker.lock") }) do
         os.remove(path)
     end
     os.remove(scratch)
     check("the pause test folder is cleaned up", not utils.directoryExists(scratch))
+end
+
+-- The checks for the faults found in the review before 1.0.0: a row written
+-- once whatever interrupts its write, rows kept while the log folder is
+-- away, render jobs that are cut short, a README of the user's own, daily
+-- files and journals that cannot be read, idle time across midnight, and the
+-- locks. A function of their own for the same reason as the ones above.
+local function checkReleaseFixes(check)
+    local scratch = os.tmpname()
+    os.remove(scratch)
+    utils.createDirectory(scratch)
+    local logs = utils.joinPath(scratch, "logs")
+    local paths = {
+        dataDir = scratch, scriptPath = utils.joinPath(scratch, "no_such_script.lua"),
+        settings = utils.joinPath(scratch, "user_preferences.json"),
+        journal = utils.joinPath(scratch, "time_tracker_state.json"),
+        heartbeat = utils.joinPath(scratch, "time_tracker_heartbeat"),
+        stop = utils.joinPath(scratch, "time_tracker_stop"),
+        log = utils.joinPath(scratch, "time_tracker.log"),
+        held = utils.joinPath(scratch, "held"),
+    }
+    local function logInto(folder)
+        Core.writeFileAtomic(paths.settings, utils.encodeJSON({ [Core.SETTINGS_KEY] = { outputDir = folder } }))
+    end
+    logInto(logs)
+    local log = Logger.openLog(paths)
+    local base = os.time({ year = 2026, month = 3, day = 10, hour = 12, min = 0, sec = 0 })
+    local dayFile = utils.joinPath(logs, "2026-03-10_time.csv")
+    local nothing = { rows = 0, renderRows = 0, seconds = {}, files = 0 }
+
+    -- Rows of five seconds each, one after the other, as the logger queues them
+    local function rowsOf(count, from, project)
+        local entries = {}
+        for index = 1, count do
+            local start = (from or base) + (index - 1) * 5
+            entries[index] = Core.timeEntry({ start = start, finish = start + 5, state = "active",
+                project = project or "Alpha", timeline = "Cut " .. index, page = "edit", reason = "change" }, "S1")
+        end
+        return entries
+    end
+    local function textOf(entries, from, to)
+        local lines = {}
+        for index = from, to do
+            lines[#lines + 1] = entries[index].line
+        end
+        return table.concat(lines, "\n") .. "\n"
+    end
+    -- The data lines of a daily file, and the seconds a report would count in them
+    local function written(path)
+        local lines, seconds, isFirst = {}, 0, true
+        for line in (Core.readFile(path) or ""):gmatch("[^\r\n]+") do
+            if not (isFirst and line:sub(1, 5) == "date,") then
+                lines[#lines + 1] = line
+                local fields = Core.parseCsvLine(line)
+                if fields[5] and fields[5] ~= "" then
+                    seconds = seconds + (tonumber(fields[4]) or 0)
+                end
+            end
+            isFirst = false
+        end
+        return lines, seconds
+    end
+    -- Whether a file holds exactly these rows, each once
+    local function holdsOnce(path, entries, extra)
+        local lines, seconds = written(path)
+        local wanted, seen = {}, {}
+        for _, entry in ipairs(entries) do
+            wanted[entry.line] = true
+        end
+        for _, line in ipairs(lines) do
+            if seen[line] or not (wanted[line] or line == extra) then
+                return false, "a line twice or of no row: " .. line
+            end
+            seen[line] = true
+        end
+        local count = #entries + (extra and 1 or 0)
+        return #lines == count and seconds == #entries * 5, #lines .. " line(s), " .. seconds .. " s"
+    end
+    -- Remove a test folder: its files, the folders named (the deepest first), then itself
+    local function wipe(dir, folders)
+        for _, file in ipairs(utils.walkDirectory(dir, { recursive = true, skipDotDirs = false }) or {}) do
+            os.remove(file.path)
+        end
+        for _, folder in ipairs(folders or {}) do
+            os.remove(utils.joinPath(dir, folder))
+        end
+        os.remove(dir)
+    end
+
+    -- ------------------------------------------------------------------
+    -- A logger died with 200 rows in its journal (more than the last 8 KiB
+    -- of a daily file hold). Whatever part of them had reached the file,
+    -- recovery leaves each row there once, and so does a second recovery
+    -- from the same journal.
+    -- ------------------------------------------------------------------
+    local batch = rowsOf(200)
+    local function recovered(onDisk)
+        utils.createDirectory(logs)
+        os.remove(dayFile)
+        if onDisk then
+            Core.writeFileAtomic(dayFile, Core.TIME_HEADER .. "\n" .. onDisk)
+        end
+        for _ = 1, 2 do
+            Core.writeFileAtomic(paths.journal, utils.encodeJSON({ version = 1, session = "S1", pending = batch }))
+            Logger.recoverNow(paths, log)
+        end
+        return holdsOnce(dayFile, batch)
+    end
+    local before, beforeSaid = recovered(nil)
+    check("recovery, the logger died before the write: every row is written, once", before, beforeSaid)
+    local during, duringSaid = recovered(textOf(batch, 1, 120))
+    check("recovery, it died in the middle of the rows: the rest is written, none twice", during, duringSaid)
+    local after, afterSaid = recovered(textOf(batch, 1, 200))
+    check("recovery, it died after the write: 200 rows on disk stay 200", after, afterSaid)
+    local cutAt = batch[121].line:find(",active,", 1, true) + #",active"
+    local torn, tornSaid = recovered(textOf(batch, 1, 120) .. batch[121].line:sub(1, cutAt))
+    check("recovery, a row was cut short in its write: it is there once, and whole", torn, tornSaid)
+    local bare, bareSaid = recovered(textOf(batch, 1, 120) .. batch[121].line)
+    check("recovery, a row is whole but for its line break: not written a second time", bare, bareSaid)
+    utils.createDirectory(logs)
+    Core.writeFileAtomic(dayFile, Core.TIME_HEADER .. "\n" .. textOf(batch, 1, 2) .. "not a row of ours")
+    Core.writeFileAtomic(paths.journal, utils.encodeJSON({ version = 1, session = "S1", pending = batch }))
+    Logger.recoverNow(paths, log)
+    local kept, keptSaid = holdsOnce(dayFile, batch, "not a row of ours")
+    check("an unfinished line that is no row of the journal's is kept, on a line of its own", kept, keptSaid)
+    check("a journal that was written out is gone", not utils.fileExists(paths.journal))
+
+    -- ------------------------------------------------------------------
+    -- The log folder is away (its drive is not there): rows are held in the
+    -- data folder, more of them than a journal was ever allowed, and reach
+    -- the log folder once it is back. Meanwhile nothing may be deleted or
+    -- merged.
+    -- ------------------------------------------------------------------
+    local drive = utils.joinPath(scratch, "drive")      -- stands for a volume that is not mounted
+    local awayLogs = utils.joinPath(drive, "logs")
+    logInto(awayLogs)
+    local many = rowsOf(3000)
+    for _, entry in ipairs(rowsOf(2001, base + 86400)) do
+        many[#many + 1] = entry
+    end
+    local queue = {}
+    for index, entry in ipairs(many) do
+        queue[index] = { kind = entry.kind, date = entry.date, line = entry.line }
+    end
+    local wrote, wroteErr = Logger.writeOut(paths, queue, awayLogs)
+    check("the log folder is away: 5,001 rows are held, none is dropped and none stays queued",
+        wrote == false and wroteErr ~= nil and #queue == 0 and Logger.heldRows(paths)
+        and not utils.directoryExists(drive)
+        and #written(utils.joinPath(paths.held, "2026-03-10_time.csv")) == 3000
+        and #written(utils.joinPath(paths.held, "2026-03-11_time.csv")) == 2001, wroteErr)
+    check("the held rows have no guide beside them", not utils.fileExists(utils.joinPath(paths.held, "README.md")))
+    local ranHeld = false
+    local _, _, _, heldTiming = Dialog.withLoggerPaused(paths, false, function()
+        ranHeld = true
+        return nothing, nil
+    end)
+    check("while rows are held, nothing is deleted or merged, and the window says why",
+        not ranHeld and tostring(heldTiming.refused):find("has not reached the log folder", 1, true) ~= nil
+        and Logger.heldRows(paths), heldTiming.refused)
+    utils.createDirectory(drive)        -- the drive is back; a logger starts, or the window recovers
+    local back, backErr = Logger.recoverNow(paths, log)
+    local dayOne, dayOneSaid = holdsOnce(utils.joinPath(awayLogs, "2026-03-10_time.csv"), rowsOf(3000))
+    local dayTwo, dayTwoSaid = holdsOnce(utils.joinPath(awayLogs, "2026-03-11_time.csv"), rowsOf(2001, base + 86400))
+    check("the folder is back: every held row is in it, once, and nothing is held any more",
+        back == true and dayOne and dayTwo and not Logger.heldRows(paths) and not utils.directoryExists(paths.held),
+        tostring(backErr) .. " / " .. tostring(dayOneSaid) .. " / " .. tostring(dayTwoSaid))
+    local ranFree = false
+    Dialog.withLoggerPaused(paths, false, function()
+        ranFree = true
+        return nothing, nil
+    end)
+    check("with nothing held, a change runs again", ranFree)
+
+    -- A row cut short while it was being held is still in the journal of
+    -- that moment: it comes in by the journal, whole, and not by its piece
+    local three = rowsOf(3, base + 7200, "Beta")
+    utils.createDirectory(paths.held)
+    Core.writeFileAtomic(utils.joinPath(paths.held, "2026-03-10_time.csv"),
+        Core.TIME_HEADER .. "\n" .. three[1].line .. "\n" .. three[2].line:sub(1, 70))
+    Core.writeFileAtomic(paths.journal, utils.encodeJSON({ version = 1, session = "S1", pending = { three[2], three[3] } }))
+    -- Another log folder was chosen meanwhile: held rows go where the logs go now
+    local moved = utils.joinPath(scratch, "moved")
+    logInto(moved)
+    local settled = Logger.recoverNow(paths, log)
+    local movedOk, movedSaid = holdsOnce(utils.joinPath(moved, "2026-03-10_time.csv"), three)
+    check("held rows go to the log folder of the moment, and a row cut short while held comes in whole",
+        settled == true and movedOk and not Logger.heldRows(paths), movedSaid)
+    logInto(logs)
+
+    -- ------------------------------------------------------------------
+    -- Render jobs the logger does not see the end of
+    -- ------------------------------------------------------------------
+    local statuses, queueJobs = {}, {}
+    local project = {}
+    function project:GetRenderJobList()
+        return queueJobs
+    end
+    function project:GetRenderJobStatus(id)
+        return { JobStatus = statuses[id], TimeTakenToRenderInMs = statuses[id] == "Complete" and 20000 or nil }
+    end
+    local function sample(rendering)
+        return { projectHandle = project, project = "Alpha", timeline = "T1", rendering = rendering }
+    end
+    local function aJob(id, name)
+        return { JobId = id, RenderJobName = name, TimelineName = "T1", TargetDir = "/out", OutputFilename = id .. ".mov" }
+    end
+
+    queueJobs, statuses = { aJob("j1", "Job 1") }, { j1 = "Rendering" }
+    local RT = Logger.newRenderTracker()
+    local opened = Logger.renderStep(RT, base, sample(true), false)
+    local cutShort = Logger.closeRenders(RT, base + 30)
+    check("a job that is rendering when the logger leaves gets one row, as Interrupted",
+        #opened == 0 and #cutShort == 1 and cutShort[1].status == "Interrupted" and cutShort[1].jobName == "Job 1"
+        and cutShort[1].start == base and cutShort[1].finish == base + 30 and cutShort[1].project == "Alpha"
+        and RT.active == false and #Logger.closeRenders(RT, base + 40) == 0, #cutShort)
+
+    queueJobs, statuses = { aJob("j1", "Job 1"), aJob("j2", "Job 2") }, { j1 = "Rendering", j2 = "Ready" }
+    RT = Logger.newRenderTracker()
+    Logger.renderStep(RT, base, sample(true), false)
+    statuses.j1 = "Complete"
+    local done = Logger.renderStep(RT, base + 20, sample(true), false)
+    local leftOver = Logger.closeRenders(RT, base + 25)
+    check("a job that finished has its row already and gets no second one; a job that never started gets none",
+        #done == 1 and done[1].status == "Complete" and done[1].jobName == "Job 1" and #leftOver == 0, #leftOver)
+
+    queueJobs, statuses = {}, {}
+    RT = Logger.newRenderTracker()
+    Logger.renderStep(RT, base, sample(true), false)
+    local quickJournal = Logger.renderJournal(RT)
+    local quick = Logger.closeRenders(RT, base + 12)
+    check("a render with no job in the queue that is cut short: one Unlisted row, noted as interrupted",
+        #quick == 1 and quick[1].status == "Unlisted" and quick[1].note == "interrupted" and quick[1].timeline == "T1"
+        and quick[1].start == base and quick[1].finish == base + 12 and quickJournal.unlisted == "T1", #quick)
+    RT = Logger.newRenderTracker()
+    Logger.renderStep(RT, base, sample(true), false)
+    local wholeQuick = Logger.renderStep(RT, base + 12, sample(false), false)
+    check("the same render seen to its end is Unlisted without a note, as before",
+        #wholeQuick == 1 and wholeQuick[1].status == "Unlisted" and wholeQuick[1].note == nil
+        and #Logger.closeRenders(RT, base + 20) == 0)
+    check("a tracker with no render open has nothing to close", #Logger.closeRenders(Logger.newRenderTracker(), base) == 0)
+
+    -- The same from a journal, after a crash
+    local renderFile = utils.joinPath(logs, "2026-03-10_renders.csv")
+    os.remove(renderFile)
+    Core.writeFileAtomic(paths.journal, utils.encodeJSON({ version = 1, session = "S1", lastT = base + 12,
+        pending = {}, render = quickJournal }))
+    Logger.recoverNow(paths, log)
+    local renderLines = written(renderFile)
+    check("a crash during such a render: recovery writes the same one row",
+        #renderLines == 1 and renderLines[1]:find(",12,Unlisted,Alpha,T1,", 1, true) ~= nil
+        and renderLines[1]:find(",interrupted,S1", 1, true) ~= nil, renderLines[1])
+    os.remove(renderFile)
+    Core.writeFileAtomic(paths.journal, utils.encodeJSON({ version = 1, session = "S1", lastT = base + 12,
+        pending = {}, render = { start = base, project = "Alpha", jobs = {} } }))
+    Logger.recoverNow(paths, log)
+    check("a journal from before that mark writes no render row for a render without jobs",
+        not utils.fileExists(renderFile))
+
+    -- ------------------------------------------------------------------
+    -- The guide, and a README of the user's own
+    -- ------------------------------------------------------------------
+    local own = utils.joinPath(scratch, "own")
+    utils.createDirectory(own)
+    local theirs = "# My project\n\nNotes of my own.\n"
+    local ownReadme, ownGuide = utils.joinPath(own, "README.md"), utils.joinPath(own, CONFIG.OWN_README)
+    Core.writeFileAtomic(ownReadme, theirs)
+    local guided = Core.ensureReadme(own)
+    Core.flushPending(rowsOf(1), own)       -- the logger's way in
+    check("a README of the user's own stays byte for byte, and the guide goes beside it under its own name",
+        guided == true and Core.readFile(ownReadme) == theirs and Core.readFile(ownGuide) == Core.README_TEXT)
+    local ours = utils.joinPath(scratch, "ours")
+    utils.createDirectory(ours)
+    Core.writeFileAtomic(utils.joinPath(ours, "README.md"), Core.README_TEXT:match("^[^\n]*") .. "\n\nAn older guide.\n")
+    Core.ensureReadme(ours)
+    local fresh = utils.joinPath(scratch, "fresh")
+    utils.createDirectory(fresh)
+    Core.ensureReadme(fresh)
+    check("the guide of an earlier version is brought up to date, and a folder without one gets README.md",
+        Core.readFile(utils.joinPath(ours, "README.md")) == Core.README_TEXT
+        and not utils.fileExists(utils.joinPath(ours, CONFIG.OWN_README))
+        and Core.readFile(utils.joinPath(fresh, "README.md")) == Core.README_TEXT
+        and not utils.fileExists(utils.joinPath(fresh, CONFIG.OWN_README)))
+
+    -- ------------------------------------------------------------------
+    -- A daily file that cannot be read is never taken for an empty one
+    -- ------------------------------------------------------------------
+    local days = utils.joinPath(scratch, "days")
+    utils.createDirectory(days)
+    local firstDay, secondDay = utils.joinPath(days, "2026-03-10_time.csv"), utils.joinPath(days, "2026-03-11_time.csv")
+    Core.flushPending(rowsOf(120), days)                        -- 600 s of Alpha on the 10th
+    Core.flushPending(rowsOf(60, base + 86400, "Beta"), days)   -- 300 s of Beta on the 11th
+    local firstText = Core.readFile(firstDay)
+    local exportDir = utils.joinPath(scratch, "exported")
+    local good = Report.runExport(days, exportDir, nil, nil)
+    local exportedRows = utils.joinPath(exportDir, "time_rows_all.csv")
+    local goodText = Core.readFile(exportedRows)
+
+    local realRead = Core.readFile
+    local function unreadable(path)
+        Core.readFile = function(asked)
+            if asked == path then
+                return nil, "Permission denied", 13
+            end
+            return realRead(asked)
+        end
+    end
+    unreadable(secondDay)
+    local short = Report.loadReport(days, nil, nil, nil)
+    check("a report says which day it could not read, and counts the others",
+        short ~= nil and short.total.active == 600 and #short.unread == 1 and short.unread[1].date == "2026-03-11"
+        and tostring(short.unread[1].error):find("2026-03-11_time.csv", 1, true) ~= nil, short and #short.unread)
+    local noPreview, previewErr, previewKind = Report.exportPreview(days, nil, nil)
+    check("the Export window is told the period cannot be exported, and which file is why",
+        noPreview == nil and previewKind == "unreadable" and tostring(previewErr):find("2026-03-11_time.csv", 1, true) ~= nil,
+        previewErr)
+    local badExport, badExportErr = Report.runExport(days, exportDir, nil, nil)
+    check("an export with an unreadable day writes nothing: the earlier export stays as it was",
+        good ~= nil and badExport == nil and tostring(badExportErr):find("2026-03-11_time.csv", 1, true) ~= nil
+        and realRead(exportedRows) == goodText, badExportErr)
+    local noDelete, noDeleteErr = Report.deleteLoggedTime(days, nil, nil, { projects = { Alpha = true }, timelines = {} })
+    check("a delete with an unreadable day in its range changes no file at all",
+        noDelete.files == 0 and noDelete.rows == 0 and noDeleteErr ~= nil and realRead(firstDay) == firstText
+        and not utils.directoryExists(Report.deletedDir(days)), noDeleteErr)
+    Core.readFile = realRead
+
+    -- The list of render files cannot be had
+    local realWalk, walks = utils.walkDirectory, 0
+    utils.walkDirectory = function(dir, opts)
+        walks = walks + 1
+        if walks == 2 then
+            return nil, "Could not list directory: " .. tostring(dir)
+        end
+        return realWalk(dir, opts)
+    end
+    local noList, noListErr = Report.exportPreview(days, nil, nil)
+    utils.walkDirectory = realWalk
+    check("render files that cannot be listed stop an export too, where they were left out without a word",
+        noList == nil and tostring(noListErr):find("Could not list directory", 1, true) ~= nil, noListErr)
+
+    -- ------------------------------------------------------------------
+    -- The journal of the logger before: none, damaged, unreadable
+    -- ------------------------------------------------------------------
+    os.remove(paths.journal)
+    local noJournal, noState = Logger.readJournal(paths)
+    check("no journal: nothing to recover, and that is no fault",
+        noJournal == nil and noState == "none" and Logger.recoverNow(paths, log) == true)
+    local cutJournal = '{"version":1,"session":"S1","pending":[{"kind":"time","date":"2026-03-10","li'
+    Core.writeFileAtomic(paths.journal, cutJournal)
+    local damagedOk = Logger.recoverNow(paths, log)
+    local aside = nil
+    for _, file in ipairs(utils.walkDirectory(scratch, { recursive = false, skipDotDirs = false }) or {}) do
+        if file.name:find("time_tracker_state.damaged-", 1, true) == 1 then
+            aside = file.path
+        end
+    end
+    check("a damaged journal is set aside under another name, whole, and not removed",
+        damagedOk == true and not utils.fileExists(paths.journal) and aside ~= nil and Core.readFile(aside) == cutJournal,
+        aside)
+
+    local two = rowsOf(2, base + 10800, "Gamma")
+    local goodJournal = utils.encodeJSON({ version = 1, session = "S1", pending = two })
+    Core.writeFileAtomic(paths.journal, goodJournal)
+    unreadable(paths.journal)
+    local pendingNow = {}
+    local firstTry = Logger.recoverJournal(paths, pendingNow, log)
+    local windowTry, _, windowWhy = Logger.recoverNow(paths, log)
+    local ranUnread = false
+    local _, _, _, unreadTiming = Dialog.withLoggerPaused(paths, false, function()
+        ranUnread = true
+        return nothing, nil
+    end)
+    check("a journal that cannot be read is left where it is, and nothing is taken from it or changed around it",
+        firstTry == "unreadable" and #pendingNow == 0 and windowTry == false and windowWhy == "journal"
+        and realRead(paths.journal) == goodJournal and not ranUnread
+        and tostring(unreadTiming.refused):find("journal could not be read", 1, true) ~= nil, unreadTiming.refused)
+    Core.readFile = realRead
+    local secondTry = Logger.recoverJournal(paths, pendingNow, log)
+    check("the same journal, readable again, gives its rows: a failed read is tried again, not given up on",
+        secondTry == "ok" and #pendingNow == 2 and pendingNow[1].line == two[1].line and pendingNow[1].recovered == true,
+        secondTry)
+    os.remove(paths.journal)
+
+    -- ------------------------------------------------------------------
+    -- Idle time across midnight, and a clock that is set back
+    -- ------------------------------------------------------------------
+    local cfg = { idleSeconds = 300, trackFocus = true, checkpointSeconds = 900, gapSeconds = 120 }
+    local night = os.time({ year = 2026, month = 3, day = 10, hour = 23, min = 50, sec = 0 })
+    local lastInput = night + 480           -- 23:58:00
+    local midnight = Core.nextMidnight(night)
+    -- Samples every five seconds until endT, the last input at 23:58 and,
+    -- when given, input again from resumeT on. Returns the seconds per day
+    -- and state, and whether every row lies inside one day.
+    local function overMidnight(endT, resumeT)
+        local E, rows = Core.newEngine(), {}
+        local function take(list)
+            for _, row in ipairs(list) do
+                rows[#rows + 1] = row
+            end
+        end
+        for t = night, endT, 5 do
+            local idle = 0
+            if t > lastInput and not (resumeT and t >= resumeT) then
+                idle = t - lastInput
+            end
+            take(Core.engineStep(E, { t = t, front = true, idle = idle, project = "Alpha", timeline = "T",
+                page = "edit" }, cfg))
+        end
+        take(Core.engineClose(E, endT, "stopped"))
+        local sums, oneDay = {}, true
+        for _, row in ipairs(rows) do
+            local key = Core.dayOf(row.start) .. " " .. row.state
+            sums[key] = (sums[key] or 0) + (row.finish - row.start)
+            oneDay = oneDay and Core.dayOf(row.start) == Core.dayOf(row.finish - 1)
+        end
+        return sums, oneDay
+    end
+    local idleSums, idleOneDay = overMidnight(midnight + 180)
+    check("idle that starts before midnight is idle on both days: 120 s on the first, 180 s on the second",
+        idleSums["2026-03-10 active"] == 480 and idleSums["2026-03-10 idle"] == 120
+        and idleSums["2026-03-11 idle"] == 180 and idleSums["2026-03-11 active"] == nil and idleOneDay,
+        tostring(idleSums["2026-03-10 active"]) .. " / " .. tostring(idleSums["2026-03-10 idle"]))
+    local workSums, workOneDay = overMidnight(midnight + 120, midnight + 60)
+    check("work that goes on after midnight is active on both days, and no row crosses midnight",
+        workSums["2026-03-10 active"] == 600 and workSums["2026-03-11 active"] == 120
+        and workSums["2026-03-10 idle"] == nil and workSums["2026-03-11 idle"] == nil and workOneDay,
+        tostring(workSums["2026-03-10 active"]) .. " / " .. tostring(workSums["2026-03-11 active"]))
+
+    -- The window's open span, while it still reaches back over midnight
+    local empty = utils.joinPath(scratch, "empty")
+    utils.createDirectory(empty)
+    local openJournal = { lastT = midnight + 100,
+        span = { start = midnight - 50, state = "active", project = "Alpha", timeline = "T", page = "edit" } }
+    local openReport = Report.loadReport(empty, nil, nil, openJournal)
+    local secondOnly = Report.loadReport(empty, "2026-03-11", "2026-03-11", openJournal)
+    local perDay = {}
+    for _, cell in ipairs(openReport.cells) do
+        perDay[cell.date] = cell.seconds.active
+    end
+    check("an open span that reaches back over midnight counts on each day for its part",
+        perDay["2026-03-10"] == 50 and perDay["2026-03-11"] == 100 and openReport.openSeconds == 150
+        and openReport.firstDay == "2026-03-10" and openReport.lastDay == "2026-03-11"
+        and secondOnly.total.active == 100 and secondOnly.openSeconds == 100, perDay["2026-03-10"])
+
+    -- The clock is set back 30 s while logging: the rows before and after
+    -- can share clock time (the one exception to "rows never overlap"), and
+    -- their seconds are the time that was sampled, no more
+    local E, clockRows = Core.newEngine(), {}
+    local function tick(t)
+        for _, row in ipairs(Core.engineStep(E, { t = t, front = true, idle = 0, project = "Alpha", timeline = "T",
+            page = "edit" }, cfg)) do
+            clockRows[#clockRows + 1] = row
+        end
+    end
+    tick(base)
+    tick(base + 5)
+    for t = base - 25, base + 10, 5 do
+        tick(t)
+    end
+    for _, row in ipairs(Core.engineClose(E, base + 10, "stopped")) do
+        clockRows[#clockRows + 1] = row
+    end
+    check("a clock set back: the span ends as a gap, a new one starts, and the seconds are the time sampled",
+        #clockRows == 2 and clockRows[1].reason == "gap" and clockRows[1].finish - clockRows[1].start == 5
+        and clockRows[2].start == base - 25 and clockRows[2].finish - clockRows[2].start == 35, #clockRows)
+
+    -- ------------------------------------------------------------------
+    -- What the window says
+    -- ------------------------------------------------------------------
+    local function plain(html)
+        return (html:gsub("<[^>]+>", ""):gsub("&nbsp;", " "))
+    end
+    local goodColor = Dialog.statusLine({ installed = true, running = true })
+    local folderColor, folderFilled, folderText = Dialog.statusLine({ installed = true, running = true, outputError = "x" })
+    local _, _, journalText = Dialog.statusLine({ installed = true, running = true, journalError = "x" })
+    local _, _, apiText = Dialog.statusLine({ installed = true, waiting = true, apiDown = true })
+    check("a logger that runs with something in its way is not shown as well: an amber ring and what it is",
+        folderColor ~= goodColor and folderFilled == false and plain(folderText) == "Logging on  log folder unavailable"
+        and plain(journalText) == "Logging on  journal not saved" and plain(apiText) == "Logging on  Resolve not answering",
+        plain(folderText))
+    check("the Export window tells time that is still being recorded, and a file it cannot read, from no time at all",
+        Dialog.exportCardHtml("week", nil, nil, "open"):find("Nothing to export yet", 1, true) ~= nil
+        and Dialog.exportCardHtml("week", nil, nil, "open"):find("within 15 minutes", 1, true) ~= nil
+        and Dialog.exportCardHtml("week", nil, "Could not read x.csv.", "unreadable")
+            :find("This period cannot be exported", 1, true) ~= nil
+        and Dialog.exportCardHtml("week", nil, nil, nil):find("Nothing to export<", 1, true) ~= nil)
+
+    -- Names in other scripts than the Latin one: three bytes a character here
+    local a, i = "\227\129\130", "\227\129\132"
+    local thirty = string.rep(a, 30)
+    local forty = string.rep(a, 20) .. string.rep(i, 20)
+    check("a long name is cut between characters, never inside one, and counted in characters",
+        Core.shortenMiddle(thirty, 32) == thirty
+        and Core.shortenMiddle(forty, 32) == string.rep(a, 14) .. "..." .. string.rep(i, 14)
+        and Core.shortenMiddle("abcdefghij", 7) == "ab...ij" and Core.shortenMiddle("abc", 7) == "abc",
+        Core.shortenMiddle(forty, 32))
+
+    -- ------------------------------------------------------------------
+    -- A pause that is kept alive, and the locks
+    -- ------------------------------------------------------------------
+    local function pauseStamp()
+        return tonumber((Core.readFile(paths.stop) or ""):match("^(%d+) pause"))
+    end
+    Core.writeFileAtomic(paths.stop, (os.time() - 60) .. " pause\n")
+    Logger.keepPaused(paths)
+    local keptStamp = pauseStamp()
+    Core.writeFileAtomic(paths.stop, "100\n")
+    Logger.keepPaused(paths)
+    local stopText = Core.readFile(paths.stop)
+    os.remove(paths.stop)
+    Logger.keepPaused(paths)
+    check("a pause is written again while its window is at work; a stop stays a stop, and none stays none",
+        keptStamp ~= nil and os.time() - keptStamp <= 2 and stopText == "100\n" and not utils.fileExists(paths.stop),
+        keptStamp)
+
+    check("a process stands in for the logger again", holdLock(paths))
+    local refreshEvery = CONFIG.PAUSE_REFRESH_S
+    CONFIG.PAUSE_REFRESH_S = 0
+    Logger.writeHeartbeat(paths, "paused", "S1")
+    local stampInside = nil
+    Dialog.withLoggerPaused(paths, true, function(keep)
+        Core.writeFileAtomic(paths.stop, (os.time() - 100) .. " pause\n")  -- the pause, grown old under a long change
+        keep()
+        stampInside = pauseStamp()
+        Logger.writeHeartbeat(paths, "run", "S1")
+        return nothing, nil
+    end)
+    CONFIG.PAUSE_REFRESH_S = refreshEvery
+    check("a long change keeps its pause from running out",
+        stampInside ~= nil and os.time() - stampInside <= 2 and not utils.fileExists(paths.stop), stampInside)
+    releaseLock(paths)
+    os.remove(paths.heartbeat)
+
+    if Core.LOCKS then
+        local mine = Core.claim(paths, "window")
+        local again = Core.claim(paths, "window")
+        local other = Core.claim(paths)     -- the logger's lock is another one
+        Core.letGo(paths)
+        Core.letGo(paths, "window")
+        check("the window's lock: taken once per process, and apart from the logger's",
+            mine == true and again == true and other == true)
+    end
+    if Core.LOCKS then
+        check("a process stands in for an open window", holdLock(paths, false, "window"))
+        local second, secondWhy = Core.claim(paths, "window")
+        local waited = Core.claim(paths, "window", 0.3)
+        local loggers = Core.claim(paths)   -- an open window does not stand in a logger's way
+        Core.letGo(paths)
+        check("while another process has the window's lock, a second window does not get it",
+            second == false and secondWhy == (not WIN and "taken" or nil) and waited == false and loggers == true,
+            secondWhy)
+        releaseLock(paths, "window")
+        check("once that process is gone the lock is free", Core.claim(paths, "window") == true)
+        if not WIN then
+            local _, noFolder = Core.claim({ dataDir = utils.joinPath(scratch, "no_such_folder") }, "window")
+            check("Mac: a lock that cannot be had at all is told apart from one that is taken", noFolder == "unavailable",
+                noFolder)
+            -- A program started while the lock is held must not carry it on:
+            -- the logger is started from the window and outlives it
+            os.execute("/bin/sleep 3 >/dev/null 2>&1 &")
+            Core.letGo(paths, "window")
+            local free = os.execute("/usr/bin/lockf -k -s -t 0 " .. utils.shellQuote(utils.joinPath(scratch,
+                "time_tracker_window.lock")) .. " /usr/bin/true")
+            check("Mac: a program started from the window does not hold the window's lock after it",
+                Core.execSucceeded(free))
+        end
+        Core.letGo(paths, "window")
+    end
+
+    log.close()     -- Windows removes no file that is open
+    wipe(scratch, { "logs", "drive/logs", "drive", "moved", "own", "ours", "fresh",
+        "days/" .. CONFIG.DELETED_FOLDER, "days", "exported", "empty", "held" })
+    check("the release test folder is cleaned up", not utils.directoryExists(scratch))
 end
 
 -- The checks for page names, for time that was logged without a page and
@@ -1841,6 +2500,7 @@ local function runSelfTest()
         journal = runFolder .. "_data/time_tracker_state.json", stop = runFolder .. "_data/time_tracker_stop",
         log = runFolder .. "_window.log",
     }
+    utils.createDirectory(noLogger.dataDir)     -- the logger's lock is a file in there on the Mac
     local runHook = runFolder .. "_hook"
     local junkPlaced = { { row = { key = "Junk", label = "Junk", seconds = { active = 1240, idle = 100 },
         children = {} }, rowIndex = 1 } }
@@ -1896,6 +2556,8 @@ local function runSelfTest()
             ~= nil, windowLog)
     Dialog.logFromWindow({}, "no log file named: nothing written, nothing raised")
     os.remove(noLogger.log)
+    os.remove(utils.joinPath(noLogger.dataDir, "time_tracker.lock"))
+    os.remove(noLogger.dataDir)
     os.remove(runHook)
     os.remove(otherData)
     os.remove(utils.joinPath(Report.deletedDir(runFolder), "2026-03-10_time.csv"))
@@ -1903,7 +2565,8 @@ local function runSelfTest()
     os.remove(runDay)
     os.remove(runFolder)
     check("the delete run folders are cleaned up", not utils.directoryExists(runFolder)
-        and not utils.directoryExists(otherData) and not utils.fileExists(runHook))
+        and not utils.directoryExists(otherData) and not utils.fileExists(runHook)
+        and not utils.directoryExists(noLogger.dataDir))
 
     -- Merging: rows take one project name, the rows as they were are kept
     local quotedOld = 'Old, "Name" 2'   -- an old name that needs quoting
@@ -1972,6 +2635,7 @@ local function runSelfTest()
         journal = mergeFolder .. "_data/time_tracker_state.json", stop = mergeFolder .. "_data/time_tracker_stop",
         log = mergeFolder .. "_window.log",
     }
+    utils.createDirectory(mergePaths.dataDir)
     local mergeHook = mergeFolder .. "_hook"
     local function projectPlace(name, index)
         return { row = { key = name, label = name, seconds = {}, children = {} }, rowIndex = index }
@@ -2020,6 +2684,8 @@ local function runSelfTest()
         and mergeLog:find("  Window: merge refused, logging runs from another copy: ", 1, true) ~= nil, mergeLog)
 
     os.remove(mergePaths.log)
+    os.remove(utils.joinPath(mergePaths.dataDir, "time_tracker.lock"))
+    os.remove(mergePaths.dataDir)
     os.remove(mergeHook)
     os.remove(mergeOther)
     for _, name in ipairs({ "2026-02-27_time.csv", "2026-03-10_time.csv", "2026-03-10_renders.csv" }) do
@@ -2029,7 +2695,8 @@ local function runSelfTest()
     os.remove(mergeKept)
     os.remove(mergeFolder)
     check("the merge test folders are cleaned up", not utils.directoryExists(mergeFolder)
-        and not utils.directoryExists(mergeOther) and not utils.fileExists(mergeHook))
+        and not utils.directoryExists(mergeOther) and not utils.fileExists(mergeHook)
+        and not utils.directoryExists(mergePaths.dataDir))
 
     -- The stop file: a stop stays, a pause runs out
     local stopFile = os.tmpname()
@@ -2050,6 +2717,9 @@ local function runSelfTest()
     checkPauseAndColumns(check)
     checkPagesAndShares(check)
     checkMainWindow(check)
+    -- An error in these would end the run without a word: it is a failed check
+    local ranToEnd, problem = pcall(checkReleaseFixes, check)
+    check("the checks of the review's findings ran to their end", ranToEnd, problem)
     if WIN then
         WIN.selfTest(check)
     end
@@ -2081,11 +2751,14 @@ end
 -- The "holdlock" argument, Windows only: stands in for a logger that is
 -- alive and says nothing. Takes the mutex, keeps the file named by the
 -- second argument open if there is one, and stays until time_tracker_release
--- appears in the data folder (a minute at most). P: the entry script's paths.
+-- appears in the data folder (a minute at most). With "window" as its last
+-- argument it stands in for an open window instead and takes that mutex.
+-- P: the entry script's paths.
 function SelfTest.holdLock(parts, P)
     adopt(parts)
-    if WIN and P and WIN.claim(P, 0) then
-        local kept = type(arg[2]) == "string" and arg[2] ~= "" and io.open(arg[2], "rb") or nil
+    local which = (arg[2] == "window" or arg[3] == "window") and "window" or nil
+    if WIN and P and WIN.claim(P, 0, which) then
+        local kept = type(arg[2]) == "string" and arg[2] ~= "" and arg[2] ~= "window" and io.open(arg[2], "rb") or nil
         local holding = io.open(P.dataDir .. "/time_tracker_holding", "wb")
         if holding then
             holding:close()

@@ -344,22 +344,55 @@ local function listLogFiles(outputDir, kind, fromDay, toDay)
     return files, nil
 end
 
+-- Read daily files into memory (file.text), for a job that must know it has
+-- all of them before it writes or changes anything. Returns true, or nil and
+-- an error that names the first file that could not be read.
+local function readLogFiles(files)
+    for _, file in ipairs(files) do
+        if not file.text then
+            local text, readErr = Core.readFile(file.path)
+            if not text then
+                return nil, "Could not read " .. file.path .. ": " .. tostring(readErr)
+            end
+            file.text = text
+        end
+    end
+    return true, nil
+end
+
 -- Every data line of daily files, oldest file first. Each daily file opens
 -- with its own header line, which is skipped. Returns the number of lines.
-local function eachLogRow(files, onLine)
+-- A file that cannot be read is never taken for an empty one: it stops the
+-- pass, which returns nil and an error naming the file. With unread (a
+-- list), the pass goes on instead and the file is noted there, as
+-- { date, path, error }. A file read before (file.text, see readLogFiles)
+-- is not read again.
+local function eachLogRow(files, onLine, unread)
     local count = 0
     for _, file in ipairs(files) do
-        local isFirstLine = true
-        for line in (Core.readFile(file.path) or ""):gmatch("[^\r\n]+") do
-            local isHeader = isFirstLine and line:sub(1, 5) == "date,"
-            isFirstLine = false
-            if not isHeader then
-                count = count + 1
-                onLine(line)
+        local text, readErr = file.text, nil
+        if not text then
+            text, readErr = Core.readFile(file.path)
+        end
+        if not text then
+            local problem = "Could not read " .. file.path .. ": " .. tostring(readErr)
+            if not unread then
+                return nil, problem
+            end
+            unread[#unread + 1] = { date = file.date, path = file.path, error = problem }
+        else
+            local isFirstLine = true
+            for line in text:gmatch("[^\r\n]+") do
+                local isHeader = isFirstLine and line:sub(1, 5) == "date,"
+                isFirstLine = false
+                if not isHeader then
+                    count = count + 1
+                    onLine(line)
+                end
             end
         end
     end
-    return count
+    return count, nil
 end
 
 -- A report holds seconds per state in one cell per day, project, timeline
@@ -370,6 +403,7 @@ local function newReport()
         cells = {}, byKey = {}, total = {},
         rows = 0,           -- time rows added
         days = 0,           -- daily files read
+        unread = {},        -- daily files that could not be read: their time is missing (see eachLogRow)
         openSeconds = 0,    -- part of the total that is not in a daily file yet
         firstDay = nil,     -- the first and the last day with logged time (loadReport)
         lastDay = nil,
@@ -420,8 +454,9 @@ local function pageCarrier()
 end
 
 -- The span a running logger still has open, from its journal: time that is
--- not in a daily file yet. The engine splits spans at midnight, so the span
--- lies inside one day. Returns nil when there is none.
+-- not in a daily file yet. Returns nil when there is none. start and finish
+-- are its two ends: it lies inside one day but for an active span shortly
+-- after midnight, which can reach back over it (see engineStep, step 6).
 local function openSpan(journal)
     if type(journal) ~= "table" or type(journal.span) ~= "table" then
         return nil
@@ -434,13 +469,16 @@ local function openSpan(journal)
     return {
         date = Core.dayOf(start), seconds = lastT - start, state = span.state,
         project = span.project or "", timeline = span.timeline or "", page = span.page or "",
+        start = start, finish = lastT,
     }
 end
 
 -- Add up the daily time files of a range of days (nil, nil: all of them),
--- plus the span still open when it falls inside the range. A log folder
--- that does not exist yet gives an empty report. Returns the report or
--- nil, error.
+-- plus the span still open, each day's part of it when that day falls
+-- inside the range. A log folder that does not exist yet gives an empty
+-- report. Returns the report or nil, error. Daily files that could not be
+-- read are left out and listed in report.unread: the report is then short
+-- of their time, and whoever shows it has to say so.
 local function loadReport(outputDir, fromDay, toDay, journal)
     local report = newReport()
     if utils.directoryExists(outputDir) then
@@ -455,18 +493,24 @@ local function loadReport(outputDir, fromDay, toDay, journal)
         local carryPage = pageCarrier()
         eachLogRow(files, function(line)
             addToReport(report, carryPage(Core.parseCsvLine(line)))
-        end)
+        end, report.unread)
     end
     local open = openSpan(journal)
-    if open and (not fromDay or open.date >= fromDay) and (not toDay or open.date <= toDay) then
-        addSeconds(report, open.date, open.project, open.timeline, open.page, open.state, open.seconds)
-        report.openSeconds = open.seconds
-        if not report.firstDay or open.date < report.firstDay then
-            report.firstDay = open.date
+    local from = open and open.start
+    while open and from < open.finish do
+        local to = math.min(open.finish, Core.nextMidnight(from))
+        local date = Core.dayOf(from)
+        if (not fromDay or date >= fromDay) and (not toDay or date <= toDay) then
+            addSeconds(report, date, open.project, open.timeline, open.page, open.state, to - from)
+            report.openSeconds = report.openSeconds + (to - from)
+            if not report.firstDay or date < report.firstDay then
+                report.firstDay = date
+            end
+            if not report.lastDay or date > report.lastDay then
+                report.lastDay = date
+            end
         end
-        if not report.lastDay or open.date > report.lastDay then
-            report.lastDay = open.date
-        end
+        from = to
     end
     return report, nil
 end
@@ -500,7 +544,7 @@ local function projectStartDays(outputDir)
                 worked[project] = date
             end
         end
-    end)
+    end, {})    -- a file that cannot be read is passed over: these days are a guide, the hours are not read here
     for project, date in pairs(seen) do
         worked[project] = worked[project] or date
     end
@@ -907,22 +951,38 @@ end
 -- with only its header would still count as a logged day.
 -- Nothing else may write to the daily files meanwhile; the window pauses the
 -- logger around this call.
+-- Every daily file of the range is read before the first one changes: a
+-- file that cannot be read would otherwise be passed over as if it held no
+-- such rows, and the change would look done. onFile, when given, is called
+-- before each file is worked on (the window keeps its pause alive with it).
 -- Returns { rows, renderRows, seconds = { state = seconds }, files, dir },
 -- and an error as second value when it had to stop early: the counts then
 -- say how far it got.
-local function rewriteLoggedTime(outputDir, fromDay, toDay, targets, change)
+local function rewriteLoggedTime(outputDir, fromDay, toDay, targets, change, onFile)
     local result = { rows = 0, renderRows = 0, seconds = {}, files = 0,
         dir = utils.joinPath(outputDir, change.folder) }
+    local kinds = {}
     for _, kind in ipairs({ "time", "renders" }) do
         local files, listErr = listLogFiles(outputDir, kind, fromDay, toDay)
         if not files then
             return result, listErr
         end
-        for _, file in ipairs(files) do
+        local read, readErr = readLogFiles(files)
+        if not read then
+            return result, readErr
+        end
+        kinds[#kinds + 1] = { kind = kind, files = files }
+    end
+    for _, set in ipairs(kinds) do
+        local kind = set.kind
+        for _, file in ipairs(set.files) do
+            if onFile then
+                onFile()
+            end
             local header = kind == "time" and Core.TIME_HEADER or Core.RENDER_HEADER
             local lines, taken, takenSeconds = {}, {}, {}
             local isFirstLine = true
-            for line in (Core.readFile(file.path) or ""):gmatch("[^\r\n]+") do
+            for line in file.text:gmatch("[^\r\n]+") do
                 if isFirstLine and line:sub(1, 5) == "date," then
                     header = line   -- the file's own header goes back as it was
                 else
@@ -979,21 +1039,21 @@ end
 
 -- Take rows out of the daily files of a range of days. They are kept in the
 -- Deleted folder.
-local function deleteLoggedTime(outputDir, fromDay, toDay, targets)
-    return rewriteLoggedTime(outputDir, fromDay, toDay, targets, { folder = CONFIG.DELETED_FOLDER })
+local function deleteLoggedTime(outputDir, fromDay, toDay, targets, onFile)
+    return rewriteLoggedTime(outputDir, fromDay, toDay, targets, { folder = CONFIG.DELETED_FOLDER }, onFile)
 end
 
 -- Put every row of some projects under one project name, in all daily
 -- files. Rows that already carry the name are left alone; the others are
 -- kept, as they were, in the Merged folder.
-local function mergeLoggedTime(outputDir, projects, name)
+local function mergeLoggedTime(outputDir, projects, name, onFile)
     local targets = { projects = {}, timelines = {} }
     for _, project in ipairs(projects) do
         if project ~= name then
             targets.projects[project] = true
         end
     end
-    return rewriteLoggedTime(outputDir, nil, nil, targets, { folder = CONFIG.MERGED_FOLDER, project = name })
+    return rewriteLoggedTime(outputDir, nil, nil, targets, { folder = CONFIG.MERGED_FOLDER, project = name }, onFile)
 end
 
 -- Of some project names, the one that was logged last: the project the
@@ -1018,7 +1078,7 @@ local function latestProject(outputDir, projects, journal)
             if fields[1] and fields[1] ~= "" and wanted[project] then
                 latest = project
             end
-        end)
+        end, {})    -- a file that cannot be read is passed over: this only fills in a name to start from
     end
     return latest or projects[1]
 end
@@ -1070,25 +1130,31 @@ local function exportSources(outputDir, fromDay, toDay)
     if #timeFiles == 0 then
         return nil, "No time was logged in that period."
     end
-    return {
-        fromDay = fromDay, toDay = toDay, time = timeFiles,
-        renders = listLogFiles(outputDir, "renders", fromDay, toDay) or {},
-    }, nil
+    local renderFiles, renderErr = listLogFiles(outputDir, "renders", fromDay, toDay)
+    if not renderFiles then
+        return nil, renderErr
+    end
+    return { fromDay = fromDay, toDay = toDay, time = timeFiles, renders = renderFiles }, nil
 end
 
 -- What an export of a range of days would hold, for the Export dialog:
 -- { from, to, days, projects, total = { state = seconds }, renders = <daily
 -- render files> }, or nil, error when there is nothing to export. Read from
 -- the daily files only, as the export is, so it matches the exported files.
+-- A daily file that cannot be read gives nil, the error and "unreadable":
+-- there is time, and it cannot be exported as things are.
 local function exportPreview(outputDir, fromDay, toDay)
     local sources, err = exportSources(outputDir, fromDay, toDay)
     if not sources then
         return nil, err
     end
     local report = newReport()
-    eachLogRow(sources.time, function(line)
+    local rows, readErr = eachLogRow(sources.time, function(line)
         addToReport(report, Core.parseCsvLine(line))
     end)
+    if not rows then
+        return nil, readErr, "unreadable"
+    end
     local projects, count = {}, 0
     for _, cell in ipairs(report.cells) do
         if not projects[cell.project] then
@@ -1129,6 +1195,18 @@ local function runExport(outputDir, exportDir, fromDay, toDay, files)
     local writeRenders = wanted.renderRows and #renderFiles > 0
     if not (wanted.summary or wanted.timeRows or writeRenders) then
         return nil, "No file was chosen to export."
+    end
+
+    -- Every daily file is read before anything is written. One that cannot
+    -- be read stops the export here, with the file named and an earlier
+    -- export of the period still whole: an export short of a day would look
+    -- like any other.
+    local read, readErr = readLogFiles(timeFiles)
+    if read and writeRenders then
+        read, readErr = readLogFiles(renderFiles)
+    end
+    if not read then
+        return nil, readErr
     end
 
     utils.createDirectory(exportDir)
@@ -1246,6 +1324,7 @@ return {
     openSpan = openSpan,
     loadReport = loadReport,
     hasLoggedTime = hasLoggedTime,
+    listLogFiles = listLogFiles,
     projectStartDays = projectStartDays,
     workSeconds = workSeconds,
     hideSmallProjects = hideSmallProjects,
