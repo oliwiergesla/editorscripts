@@ -386,15 +386,11 @@ local function loggerState(P)
     return nil, nil
 end
 
--- What the stop file asks for: "stop" (logging is switched off), "pause"
--- (the window wants the daily files to itself for a moment, to delete rows)
--- or nil when there is none. The file's one line is the time it was written,
--- then the word "pause" for a pause. Either one makes a running logger close
--- its span and write it; on a stop it then exits, on a pause it waits (see
--- sitOutPause). A pause older than PAUSE_EXPIRES_S was left behind by a
--- window that died before it could end it: it is cleared here, because
--- nothing else would ever switch logging back on.
-local function stopRequest(P)
+-- The stop file as it stands: "stop" (logging is switched off), "pause" (the
+-- window wants the daily files to itself for a moment, to delete rows) or
+-- nil when there is none, and for a pause the time it was written. The
+-- file's one line is that time, then the word "pause" for a pause.
+local function readStop(P)
     local text = Core.readFile(P.stop)
     if not text then
         return nil
@@ -403,7 +399,38 @@ local function stopRequest(P)
     if kind ~= "pause" then
         return "stop"
     end
-    if os.time() - tonumber(stamp) > CONFIG.PAUSE_EXPIRES_S then
+    return "pause", tonumber(stamp)
+end
+
+-- Whether a window is changing the daily files right now. It holds the edit
+-- lock from before it asks for the pause until its change is done (see
+-- withLoggerPaused in dialog.lua), and the system takes that lock back
+-- should the window end any other way. The lock is asked by taking it, so
+-- this is for the logger only: a window that asked would let go of its own.
+-- Where no lock can be asked there is no telling, and the answer is no.
+local function editRunning(P)
+    local mine, why = Core.claim(P, "edit")
+    if mine then
+        Core.letGo(P, "edit")
+        return false
+    end
+    return why ~= "unavailable"
+end
+
+-- What the stop file asks of the logger: "stop", "pause" or nil. Either one
+-- makes a running logger close its span and write it; on a stop it then
+-- exits, on a pause it waits (see sitOutPause). A pause older than
+-- PAUSE_EXPIRES_S whose window is no longer at work was left behind by one
+-- that died before it could end it: it is cleared here, because nothing else
+-- would ever switch logging back on. While the window is still at work the
+-- pause stands, however long that takes: a logger that went on would write
+-- into files the window is about to replace.
+local function stopRequest(P)
+    local kind, stamp = readStop(P)
+    if kind ~= "pause" then
+        return kind
+    end
+    if os.time() - stamp > CONFIG.PAUSE_EXPIRES_S and not editRunning(P) then
         os.remove(P.stop)
         return nil
     end
@@ -837,7 +864,11 @@ end
 -- held, and the list is empty afterwards (unless the data folder takes
 -- nothing either). Returns whether everything is in the log folder now, and
 -- why not.
-local function writeOut(P, pending, outputDir)
+-- limit (the running logger's): how many rows may stay in the list when
+-- neither folder took them. The oldest beyond it are dropped, and only here,
+-- after both folders were tried: however many rows a journal handed over,
+-- each gets its turn at the files first. The third value is how many went.
+local function writeOut(P, pending, outputDir, limit)
     local ok, err = drainHeld(P, outputDir)
     if ok then
         ok, err = Core.flushPending(pending, outputDir)
@@ -845,7 +876,12 @@ local function writeOut(P, pending, outputDir)
     if not ok then
         Core.flushPending(pending, heldDir(P), true)
     end
-    return ok, err
+    local dropped = 0
+    while limit and #pending > limit do
+        table.remove(pending, 1)
+        dropped = dropped + 1
+    end
+    return ok, err, dropped
 end
 
 -- Whether rows are waiting for the log folder: time that was logged and is
@@ -1080,16 +1116,6 @@ local function runLogger(P)
     -- says so once, and the heartbeat carries it to the window.
     local journalError, dropping = nil, false
     local function journalNow(t)
-        -- Rows only pile up here when the data folder takes nothing either
-        -- (the log folder's are held there, see writeOut). Then the oldest
-        -- go, and the log says so.
-        while #pending > CONFIG.MAX_PENDING_ROWS do
-            table.remove(pending, 1)
-            if not dropping then
-                dropping = true
-                log.write("Rows are being dropped: neither the log folder nor the data folder can be written to")
-            end
-        end
         if unread then
             -- Once the old journal can be read, its rows go in ahead of
             -- this logger's own
@@ -1132,12 +1158,18 @@ local function runLogger(P)
     -- the journal, and recovery skips it if it already reached the CSV.
     -- Rows that were held go out first, and what the log folder does not
     -- take now is held (see writeOut), so nothing queues up in the journal.
+    -- Rows only stay queued when the data folder takes nothing either. Then
+    -- the oldest go once there are too many, and the log says so.
     local function commit(t)
         if #pending > 0 then
             journalNow(t)
         end
         local hadRows = #pending > 0
-        local ok, err = writeOut(P, pending, Core.logDir(settings))
+        local ok, err, dropped = writeOut(P, pending, Core.logDir(settings), CONFIG.MAX_PENDING_ROWS)
+        if dropped > 0 and not dropping then
+            dropping = true
+            log.write("Rows are being dropped: neither the log folder nor the data folder can be written to")
+        end
         if ok and lastFlushError and not hadRows then
             -- Nothing was there to write, so the folder that stood as
             -- unwritable has not been tried: look at it as at the start
@@ -1419,13 +1451,21 @@ local function writeStopFile(P, marker)
     return f:close() and wrote ~= nil
 end
 
--- Keep a pause from running out (see stopRequest) while the window that
--- asked for it is still at work: called between the steps of a long change,
--- it writes the pause again
+-- The window's side of a pause while it is at work, called between the
+-- steps of a long change. Whether the pause it asked for still stands; one
+-- that is PAUSE_REFRESH_S old is written again, which keeps it from running
+-- out where the logger has no lock to tell a long change by (see
+-- stopRequest). False when the pause is gone or has become a stop: the
+-- logger may be writing again, and the files are no longer the window's own.
 local function keepPaused(P)
-    if stopRequest(P) == "pause" then
-        writeStopFile(P, "pause")
+    local kind, stamp = readStop(P)
+    if kind ~= "pause" then
+        return false
     end
+    if os.time() - stamp >= CONFIG.PAUSE_REFRESH_S then
+        return writeStopFile(P, "pause")
+    end
+    return true
 end
 
 -- The Mac: whether no logger is alive. That is when its lock can be taken,

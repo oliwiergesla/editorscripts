@@ -714,7 +714,14 @@ end
 -- for a logger that outlived a Disable. A logger that is alive and does not
 -- step aside is force-quit on the Mac and never ended on Windows.
 --
+-- A running logger is kept out for as long as the change takes. It lets a
+-- pause run out by itself, which is how logging comes back after a window
+-- that died, so the window holds the edit lock from before it asks until it
+-- is done: with that lock taken, the logger waits however long the change
+-- lasts (see stopRequest in logger.lua).
+--
 -- Nothing is changed, and timing.refused carries what to tell the user,
+--   - while another process holds the edit lock: a change is running there
 --   - while a logger is alive and does not step aside (Windows; on the Mac
 --     only when its lock stays taken after it was force-quit)
 --   - when the pause could not be asked for
@@ -723,13 +730,20 @@ end
 --     or a logger that cannot save its journal. Changed now, the daily
 --     files would get that time afterwards, under the names it was logged
 --     with: deleted time would be back, and merged projects apart again.
--- change gets one more argument after its own: a function to call between
--- its steps, which keeps the pause from running out under a long change.
+-- change gets one more argument after its own: a function to call before
+-- each of its steps. It returns false once the daily files are no longer the
+-- window's alone (the pause it asked for is gone), and the change must then
+-- stop before it writes anything more.
 local function withLoggerPaused(P, logging, change, ...)
     local timing = { pause = 0, change = 0, back = 0 }
     local mark = Core.clockNow()
+    -- A lock that cannot be had at all (no data folder to keep it in)
+    -- holds nothing up: the pause then lasts as long as it is kept alive
+    local editing, whyNot = Core.claim(P, "edit")
     local held, asked = nil, false      -- asked: a pause file was written
-    if logging then
+    if not editing and whyNot ~= "unavailable" then
+        held = "busy"
+    elseif logging then
         held, asked = Logger.pauseLogger(P), true
     elseif Core.LOCKS then
         -- No logger is expected. Its lock says whether that is so.
@@ -743,7 +757,9 @@ local function withLoggerPaused(P, logging, change, ...)
     end
 
     local refused = nil
-    if held == "stuck" then
+    if held == "busy" then
+        refused = "The log files are being changed from another Time Tracker window. Nothing was changed."
+    elseif held == "stuck" then
         refused = WIN and WIN.stuckText(P, "Nothing was changed.")
             or "Nothing was changed. The logger is not responding and could not be stopped."
     elseif held == "failed" then
@@ -775,15 +791,13 @@ local function withLoggerPaused(P, logging, change, ...)
 
     local ran, result, changeErr = true, { rows = 0, renderRows = 0, seconds = {}, files = 0 }, nil
     if not refused then
-        local stamped = os.time()
-        local function keepPause()
-            if asked and os.time() - stamped >= CONFIG.PAUSE_REFRESH_S then
-                Logger.keepPaused(P)
-                stamped = os.time()
-            end
+        -- With the logger's lock in hand no logger is alive. One that sits
+        -- a pause out is only kept away for as long as the pause stands.
+        local function stillPaused()
+            return held ~= "paused" or Logger.keepPaused(P)
         end
         local count, args = select("#", ...), { ... }
-        args[count + 1] = keepPause
+        args[count + 1] = stillPaused
         ran, result, changeErr = pcall(change, unpack(args, 1, count + 1))
     end
     timing.change, mark = Core.clockNow() - mark, Core.clockNow()
@@ -802,6 +816,9 @@ local function withLoggerPaused(P, logging, change, ...)
         else
             Logger.clearStop(P)     -- one that ran without a hook: logging is off, and stays off
         end
+    end
+    if editing then
+        Core.letGo(P, "edit")
     end
     timing.back = Core.clockNow() - mark
     timing.refused = refused

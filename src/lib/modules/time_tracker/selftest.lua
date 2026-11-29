@@ -38,7 +38,8 @@ end
 local function addHoldHelpers()
     -- Self-test: start the "holdlock" mode of this script as a process of its
     -- own for a data folder. It owns that folder's mutex, as a logger does
-    -- (which = "window": the window's mutex, as an open window does), and
+    -- (which = "window": the window's mutex, as an open window does; "edit":
+    -- the edit mutex, as a window at work on the daily files does), and
     -- keeps keepFile open when one is given. True once it is in place.
     function WIN.testHold(dataDir, keepFile, which)
         local own = Core.buildPaths()
@@ -49,7 +50,7 @@ local function addHoldHelpers()
         os.remove(dataDir .. "/time_tracker_release")
         WIN.setEnv("TIME_TRACKER_DATA_DIR", dataDir)
         local started = WIN.start('"' .. fuscriptPath .. '" "' .. (own.scriptPath:gsub("/", "\\")) .. '" holdlock'
-            .. (keepFile and (' "' .. keepFile .. '"') or "") .. (which == "window" and " window" or ""))
+            .. (keepFile and (' "' .. keepFile .. '"') or "") .. (which and (" " .. which) or ""))
         WIN.setEnv("TIME_TRACKER_DATA_DIR", nil)
         if not started then
             return false
@@ -72,12 +73,12 @@ local function addHoldHelpers()
         local P = { dataDir = dataDir }
         for _ = 1, 100 do
             if not utils.fileExists(dataDir .. "/time_tracker_holding") then
-                if which ~= "window" and not WIN.taken(P) then
+                if not which and not WIN.taken(P) then
                     break
                 end
-                -- Nothing looks at the window's mutex without taking it
-                if which == "window" and WIN.claim(P, 0, "window") then
-                    WIN.letGo(P, "window")
+                -- Nothing looks at the other mutexes without taking them
+                if which and WIN.claim(P, 0, which) then
+                    WIN.letGo(P, which)
                     break
                 end
             end
@@ -95,7 +96,8 @@ end
 -- force-quit finds it; a plain one it leaves alone. Either ends by itself
 -- after a minute. True once the lock is held. P needs dataDir (and
 -- scriptPath, for reach). which: "window" for the window's lock in place of
--- the logger's, as an open window holds it.
+-- the logger's, as an open window holds it; "edit" for the edit lock, as a
+-- window at work on the daily files holds it.
 local function holdLock(P, reach, which)
     if WIN then
         return WIN.testHold(P.dataDir, nil, which)
@@ -105,7 +107,8 @@ local function holdLock(P, reach, which)
     end
     local release = P.dataDir .. "/time_tracker_release"
     os.remove(release)
-    local lockFile = P.dataDir .. (which == "window" and "/time_tracker_window.lock" or "/time_tracker.lock")
+    local lockFile = P.dataDir .. (which == "window" and "/time_tracker_window.lock"
+        or which == "edit" and "/time_tracker_edit.lock" or "/time_tracker.lock")
     local wait = 'i=0; while [ ! -e "' .. release .. '" ] && [ $i -lt 600 ]; do /bin/sleep 0.1; i=$((i+1)); done'
     os.execute("/usr/bin/lockf -k -s -t 5 " .. utils.shellQuote(lockFile)
         .. " /bin/sh -c " .. utils.shellQuote(wait)
@@ -669,7 +672,7 @@ local function checkPauseAndColumns(check)
         Dialog.displayPath("/Volumes/Work/Logs", 40))
 
     for _, path in ipairs({ paths.settings, paths.journal, paths.heartbeat, paths.stop, paths.log,
-            utils.joinPath(scratch, "time_tracker.lock") }) do
+            utils.joinPath(scratch, "time_tracker.lock"), utils.joinPath(scratch, "time_tracker_edit.lock") }) do
         os.remove(path)
     end
     os.remove(scratch)
@@ -1246,6 +1249,329 @@ local function checkReleaseFixes(check)
     wipe(scratch, { "logs", "drive/logs", "drive", "moved", "own", "ours", "fresh",
         "days/" .. CONFIG.DELETED_FOLDER, "days", "exported", "empty", "held" })
     check("the release test folder is cleaned up", not utils.directoryExists(scratch))
+end
+
+-- The checks for the findings of the second release review: a change to the
+-- daily files that the logger writes into, rows handed over by a journal
+-- beyond the queue's limit, and a README of the user's own that looks like
+-- the guide. A function of their own, run through pcall like the one above.
+local function checkSecondReview(check)
+    local scratch = os.tmpname()
+    os.remove(scratch)
+    utils.createDirectory(scratch)
+    local paths = {
+        dataDir = scratch, scriptPath = utils.joinPath(scratch, "no_such_script.lua"),
+        settings = utils.joinPath(scratch, "user_preferences.json"),
+        journal = utils.joinPath(scratch, "time_tracker_state.json"),
+        heartbeat = utils.joinPath(scratch, "time_tracker_heartbeat"),
+        stop = utils.joinPath(scratch, "time_tracker_stop"),
+        log = utils.joinPath(scratch, "time_tracker.log"),
+        held = utils.joinPath(scratch, "held"),
+    }
+    local noHook = utils.joinPath(scratch, "no_hook.scriptlib")
+    Core.writeFileAtomic(paths.settings, utils.encodeJSON({ [Core.SETTINGS_KEY] = { outputDir = utils.joinPath(scratch, "logs") } }))
+    local base = os.time({ year = 2026, month = 3, day = 10, hour = 12, min = 0, sec = 0 })
+    local nothing = { rows = 0, renderRows = 0, seconds = {}, files = 0 }
+    local folders = {}      -- every folder made in here, for the cleanup at the end
+
+    -- The n-th five-second row of a day (0: the 10th of March, 1: the 11th)
+    local function rowOf(day, n, project)
+        local start = base + day * 86400 + (n - 1) * 5
+        return Core.timeEntry({ start = start, finish = start + 5, state = "active", project = project,
+            timeline = "Cut", page = "edit", reason = "change" }, "S1")
+    end
+    local function lineOf(day, n, project)
+        return rowOf(day, n, project).line
+    end
+    -- A log folder with two days in it: Alpha, Beta, Alpha on the first and
+    -- Alpha, Beta on the second
+    local function twoDays(name)
+        local folder = utils.joinPath(scratch, name)
+        utils.createDirectory(folder)
+        folders[#folders + 1] = name
+        Core.flushPending({ rowOf(0, 1, "Alpha"), rowOf(0, 2, "Beta"), rowOf(0, 3, "Alpha"),
+            rowOf(1, 1, "Alpha"), rowOf(1, 2, "Beta") }, folder)
+        return folder, utils.joinPath(folder, "2026-03-10_time.csv"), utils.joinPath(folder, "2026-03-11_time.csv")
+    end
+    -- The data lines of a file, as one text
+    local function rowsIn(path)
+        local lines, isFirst = {}, true
+        for line in (Core.readFile(path) or ""):gmatch("[^\r\n]+") do
+            if not (isFirst and line:sub(1, 5) == "date,") then
+                lines[#lines + 1] = line
+            end
+            isFirst = false
+        end
+        return table.concat(lines, "\n")
+    end
+    local function lines(...)
+        return table.concat({ ... }, "\n")
+    end
+    -- The logger, back at work while a change is still running, writes five
+    -- seconds of a project that the change has nothing to do with
+    local function loggerWrites(folder)
+        Core.flushPending({ rowOf(1, 3, "Gamma") }, folder)
+    end
+    -- What a change is given to call before each file. This one lets the
+    -- logger write just before the second file is worked on: after that file
+    -- was read, before it is replaced.
+    local function writesBeforeSecondFile(folder, still)
+        local calls = 0
+        return function()
+            calls = calls + 1
+            if calls == 2 then
+                loggerWrites(folder)
+            end
+            if still then
+                return still()
+            end
+        end
+    end
+    local alphaOnly = { projects = { Alpha = true }, timelines = {} }
+    local changedText = " was changed by something else in the meantime"
+
+    -- ------------------------------------------------------------------
+    -- Delete: the logger wrote into a file after it was read
+    -- ------------------------------------------------------------------
+    local delFolder, delOne, delTwo = twoDays("del")
+    folders[#folders + 1] = "del/" .. CONFIG.DELETED_FOLDER
+    local cut, cutErr = Report.deleteLoggedTime(delFolder, nil, nil, alphaOnly, writesBeforeSecondFile(delFolder))
+    check("delete: a file the logger wrote into since it was read is not replaced, and the delete stops there",
+        cut.files == 1 and cut.rows == 2 and tostring(cutErr) == delTwo .. changedText, cutErr)
+    check("delete: the logger's row is in that file, once, beside every row that was there",
+        rowsIn(delTwo) == lines(lineOf(1, 1, "Alpha"), lineOf(1, 2, "Beta"), lineOf(1, 3, "Gamma")), rowsIn(delTwo))
+    check("delete: the file before it was changed, and only its rows are in the Deleted folder",
+        rowsIn(delOne) == lineOf(0, 2, "Beta")
+        and rowsIn(utils.joinPath(Report.deletedDir(delFolder), "2026-03-10_time.csv"))
+            == lines(lineOf(0, 1, "Alpha"), lineOf(0, 3, "Alpha"))
+        and not utils.fileExists(utils.joinPath(Report.deletedDir(delFolder), "2026-03-11_time.csv")), rowsIn(delOne))
+    local again, againErr = Report.deleteLoggedTime(delFolder, nil, nil, alphaOnly)
+    check("delete: asked again with the logger out of the way, the rest goes and the logger's row stays, once",
+        againErr == nil and again.files == 1 and again.rows == 1
+        and rowsIn(delTwo) == lines(lineOf(1, 2, "Beta"), lineOf(1, 3, "Gamma")), rowsIn(delTwo))
+
+    -- ------------------------------------------------------------------
+    -- Merge: the same
+    -- ------------------------------------------------------------------
+    local mergeFolder, mergeOne, mergeTwo = twoDays("mrg")
+    local mergeKept = utils.joinPath(mergeFolder, CONFIG.MERGED_FOLDER)
+    folders[#folders + 1] = "mrg/" .. CONFIG.MERGED_FOLDER
+    local joined, joinedErr = Report.mergeLoggedTime(mergeFolder, { "Alpha", "Beta" }, "Alpha",
+        writesBeforeSecondFile(mergeFolder))
+    check("merge: a file the logger wrote into since it was read is not replaced, and the merge stops there",
+        joined.files == 1 and joined.rows == 1 and tostring(joinedErr) == mergeTwo .. changedText, joinedErr)
+    check("merge: the logger's row is in that file, once, and the rows there keep their names",
+        rowsIn(mergeTwo) == lines(lineOf(1, 1, "Alpha"), lineOf(1, 2, "Beta"), lineOf(1, 3, "Gamma")), rowsIn(mergeTwo))
+    check("merge: the file before it was merged, and only its row is in the Merged folder",
+        rowsIn(mergeOne) == lines(lineOf(0, 1, "Alpha"), lineOf(0, 2, "Alpha"), lineOf(0, 3, "Alpha"))
+        and rowsIn(utils.joinPath(mergeKept, "2026-03-10_time.csv")) == lineOf(0, 2, "Beta")
+        and not utils.fileExists(utils.joinPath(mergeKept, "2026-03-11_time.csv")), rowsIn(mergeOne))
+    local rejoined, rejoinedErr = Report.mergeLoggedTime(mergeFolder, { "Alpha", "Beta" }, "Alpha")
+    check("merge: asked again with the logger out of the way, the rest is merged and the logger's row stays, once",
+        rejoinedErr == nil and rejoined.files == 1 and rejoined.rows == 1
+        and rowsIn(mergeTwo) == lines(lineOf(1, 1, "Alpha"), lineOf(1, 2, "Alpha"), lineOf(1, 3, "Gamma")),
+        rowsIn(mergeTwo))
+
+    -- ------------------------------------------------------------------
+    -- The window says what happened, for a delete and for a merge
+    -- ------------------------------------------------------------------
+    local function placeOf(name, index)
+        return { row = { key = name, label = name, seconds = { active = 15 }, children = {} }, rowIndex = index }
+    end
+    local winFolder, _, winTwo = twoDays("win")
+    folders[#folders + 1] = "win/" .. CONFIG.DELETED_FOLDER
+    local realDelete = Report.deleteLoggedTime
+    Report.deleteLoggedTime = function(dir, fromDay, toDay, targets, still)
+        return realDelete(dir, fromDay, toDay, targets, writesBeforeSecondFile(dir, still))
+    end
+    local ranDelete, deleteRun = pcall(Dialog.deletePlaced, paths, noHook, winFolder, nil, nil, "All time",
+        { placeOf("Alpha", 1) }, function() return true end)
+    Report.deleteLoggedTime = realDelete
+    local said = ranDelete and deleteRun.problems and deleteRun.problems[1] or tostring(deleteRun)
+    check("the window says that the delete stopped early, at which file and why, and what was deleted before",
+        ranDelete and deleteRun.changed == true and deleteRun.note == nil and #deleteRun.problems == 1
+        and said == "The delete stopped early: " .. winTwo .. changedText .. ". under 1m was deleted before that."
+        and rowsIn(winTwo) == lines(lineOf(1, 1, "Alpha"), lineOf(1, 2, "Beta"), lineOf(1, 3, "Gamma")), said)
+
+    local win2Folder, _, win2Two = twoDays("win2")
+    folders[#folders + 1] = "win2/" .. CONFIG.MERGED_FOLDER
+    local realMerge = Report.mergeLoggedTime
+    Report.mergeLoggedTime = function(dir, projects, name, still)
+        return realMerge(dir, projects, name, writesBeforeSecondFile(dir, still))
+    end
+    local ranMerge, mergeRun = pcall(Dialog.mergePlaced, paths, noHook, win2Folder,
+        { placeOf("Alpha", 1), placeOf("Beta", 2) }, function() return "Alpha" end)
+    Report.mergeLoggedTime = realMerge
+    local mergeSaid = ranMerge and mergeRun.problems and mergeRun.problems[1] or tostring(mergeRun)
+    check("the window says that the merge stopped early, at which file and why, and what was renamed before",
+        ranMerge and mergeRun.changed == true and mergeRun.note == nil and #mergeRun.problems == 1
+        and mergeSaid == "The merge stopped early: " .. win2Two .. changedText .. ". 1 row(s) were renamed before that."
+        and rowsIn(win2Two) == lines(lineOf(1, 1, "Alpha"), lineOf(1, 2, "Beta"), lineOf(1, 3, "Gamma")), mergeSaid)
+
+    -- ------------------------------------------------------------------
+    -- The pause the window asked for is gone before the change is done
+    -- ------------------------------------------------------------------
+    local lostFolder, lostOne, lostTwo = twoDays("lost")
+    local lostBefore = Core.readFile(lostOne) .. Core.readFile(lostTwo)
+    local lost, lostErr = Report.deleteLoggedTime(lostFolder, nil, nil, alphaOnly, function() return false end)
+    check("a change that is told the files are no longer its own writes nothing, and says why",
+        lost.files == 0 and lost.rows == 0 and lostErr == "the logger went back to logging before the change was done"
+        and Core.readFile(lostOne) .. Core.readFile(lostTwo) == lostBefore
+        and not utils.directoryExists(Report.deletedDir(lostFolder)), lostErr)
+
+    check("a process stands in for a logger that steps aside", holdLock(paths))
+    Logger.writeHeartbeat(paths, "paused", "S1")
+    local stoodBefore, stoodAfter, lockedInside = nil, nil, nil
+    Dialog.withLoggerPaused(paths, true, function(still)
+        stoodBefore = still()
+        if not WIN and Core.LOCKS then
+            -- What another process sees of the edit lock meanwhile
+            lockedInside = not Core.execSucceeded(os.execute("/usr/bin/lockf -k -s -t 0 "
+                .. utils.shellQuote(utils.joinPath(scratch, "time_tracker_edit.lock")) .. " /usr/bin/true"))
+        end
+        os.remove(paths.stop)       -- the pause ran out: a logger with no lock to ask by lets it
+        stoodAfter = still()
+        Logger.writeHeartbeat(paths, "run", "S1")
+        return nothing, nil
+    end)
+    check("the window knows whether its pause still stands: before each file it asks, and is told once it is gone",
+        stoodBefore == true and stoodAfter == false, tostring(stoodBefore) .. " / " .. tostring(stoodAfter))
+    releaseLock(paths)
+    os.remove(paths.heartbeat)
+    if not WIN and Core.LOCKS then
+        local freeAfter = Core.execSucceeded(os.execute("/usr/bin/lockf -k -s -t 0 "
+            .. utils.shellQuote(utils.joinPath(scratch, "time_tracker_edit.lock")) .. " /usr/bin/true"))
+        check("Mac: the window holds the edit lock for as long as its change runs, and no longer",
+            lockedInside == true and freeAfter, tostring(lockedInside) .. " / " .. tostring(freeAfter))
+    end
+
+    -- ------------------------------------------------------------------
+    -- The logger's side: a pause does not run out under a change that is
+    -- still running, however old it is
+    -- ------------------------------------------------------------------
+    if Core.LOCKS then
+        check("a process stands in for a window at work on the daily files", holdLock(paths, false, "edit"))
+        Core.writeFileAtomic(paths.stop, (os.time() - CONFIG.PAUSE_EXPIRES_S - 5) .. " pause\n")
+        local during = Logger.stopRequest(paths)
+        local keptFile = utils.fileExists(paths.stop)
+        local ranBusy = false
+        local _, _, _, busy = Dialog.withLoggerPaused(paths, false, function()
+            ranBusy = true
+            return nothing, nil
+        end)
+        local stillHeld = Logger.stopRequest(paths)     -- the refusal let go of nothing that was not its own
+        releaseLock(paths, "edit")
+        local after = Logger.stopRequest(paths)
+        check("a pause past its time stands for as long as a window is at work on the files",
+            during == "pause" and keptFile and stillHeld == "pause", tostring(during) .. " / " .. tostring(stillHeld))
+        check("and runs out once that window is done, or gone", after == nil and not utils.fileExists(paths.stop), after)
+        check("a second change is refused while one is running, and nothing is touched",
+            not ranBusy and tostring(busy.refused):find("being changed from another Time Tracker window", 1, true) ~= nil,
+            busy.refused)
+    end
+    os.remove(paths.stop)
+
+    -- ------------------------------------------------------------------
+    -- The queue's limit: the oldest rows go only once neither folder took
+    -- them. A limit of three here, where the logger's is MAX_PENDING_ROWS.
+    -- ------------------------------------------------------------------
+    local function fiveRows()
+        local rows = {}
+        for n = 1, 5 do
+            rows[n] = rowOf(0, n, "Alpha")
+            rows[n].recovered = true    -- as a journal hands them over
+        end
+        return rows
+    end
+    local queueLogs = utils.joinPath(scratch, "queue")
+    utils.createDirectory(queueLogs)
+    folders[#folders + 1] = "queue"
+    local queue = fiveRows()
+    local wrote, wroteErr, dropped = Logger.writeOut(paths, queue, queueLogs, 3)
+    local five = fiveRows()
+    check("more rows than the limit, and a log folder that takes them: every row is written, the oldest too",
+        wrote == true and dropped == 0 and #queue == 0
+        and rowsIn(utils.joinPath(queueLogs, "2026-03-10_time.csv"))
+            == lines(five[1].line, five[2].line, five[3].line, five[4].line, five[5].line), wroteErr)
+    local awayLogs = utils.joinPath(utils.joinPath(scratch, "no_drive"), "logs")    -- a drive that is not there
+    queue = fiveRows()
+    local heldOk, _, heldDropped = Logger.writeOut(paths, queue, awayLogs, 3)
+    local heldFile = utils.joinPath(paths.held, "2026-03-10_time.csv")
+    check("the log folder is away: every row is held, the oldest too, and none is dropped",
+        heldOk == false and heldDropped == 0 and #queue == 0
+        and rowsIn(heldFile) == lines(five[1].line, five[2].line, five[3].line, five[4].line, five[5].line),
+        rowsIn(heldFile))
+    os.remove(heldFile)
+    os.remove(paths.held)
+    Core.writeFileAtomic(paths.held, "a file where the folder of held rows would go\n")
+    queue = fiveRows()
+    local stuckOk, _, stuckDropped = Logger.writeOut(paths, queue, awayLogs, 3)
+    check("neither folder takes rows: only then do the oldest go, down to the limit",
+        stuckOk == false and stuckDropped == 2 and #queue == 3
+        and queue[1].line == five[3].line and queue[3].line == five[5].line, stuckDropped)
+    queue = fiveRows()
+    local _, _, noneDropped = Logger.writeOut(paths, queue, awayLogs)
+    check("and without a limit (what the window writes out for a logger that is gone) none goes",
+        noneDropped == 0 and #queue == 5, noneDropped)
+    os.remove(paths.held)
+
+    -- ------------------------------------------------------------------
+    -- A README of the user's own whose heading begins like the guide's, and
+    -- a file of the user's own under the guide's other name
+    -- ------------------------------------------------------------------
+    local heading = Core.README_TEXT:match("^[^\n]*")
+    local function folderWith(name, readme, guide)
+        local folder = utils.joinPath(scratch, name)
+        utils.createDirectory(folder)
+        folders[#folders + 1] = name
+        if readme then
+            Core.writeFileAtomic(utils.joinPath(folder, "README.md"), readme)
+        end
+        if guide then
+            Core.writeFileAtomic(utils.joinPath(folder, CONFIG.OWN_README), guide)
+        end
+        return folder, utils.joinPath(folder, "README.md"), utils.joinPath(folder, CONFIG.OWN_README)
+    end
+    local teamText = heading .. " for our team\n\nWho logs where, and what the projects are called.\n"
+    local ownText = "Our own notes, under the name the guide would take.\n"
+
+    local team, teamReadme, teamGuide = folderWith("team", teamText, ownText)
+    local teamOk = Core.ensureReadme(team)      -- the logger's start, on first enable and after Change Folder
+    Core.flushPending({ rowOf(0, 1, "Alpha") }, team)   -- and every write of rows
+    local teamFiles = {}
+    for _, file in ipairs(utils.walkDirectory(team, { recursive = true, skipDotDirs = false }) or {}) do
+        teamFiles[#teamFiles + 1] = file.name
+    end
+    table.sort(teamFiles)
+    check("a README whose heading only begins like the guide's, and a file of the user's own under the guide's "
+        .. "other name: both stay byte for byte, the folder gets no guide and still takes rows",
+        teamOk == true and Core.readFile(teamReadme) == teamText and Core.readFile(teamGuide) == ownText
+        and table.concat(teamFiles, ", ") == "2026-03-10_time.csv, README.md, " .. CONFIG.OWN_README,
+        table.concat(teamFiles, ", "))
+
+    local alone, aloneReadme, aloneGuide = folderWith("alone", teamText, nil)
+    Core.ensureReadme(alone)
+    check("that README alone: it stays byte for byte, and the guide goes beside it",
+        Core.readFile(aloneReadme) == teamText and Core.readFile(aloneGuide) == Core.README_TEXT)
+
+    local older = heading .. "\r\n\r\nThe guide of an earlier version, with other line ends.\r\n"
+    local earlier, earlierReadme, earlierGuide = folderWith("earlier", older, nil)
+    Core.ensureReadme(earlier)
+    local beside, besideReadme, besideGuide = folderWith("beside", "# Our project\n", heading .. "\n\nAn older guide.\n")
+    Core.ensureReadme(beside)
+    check("the guide of an earlier version is still brought up to date, under either name",
+        Core.readFile(earlierReadme) == Core.README_TEXT and not utils.fileExists(earlierGuide)
+        and Core.readFile(besideReadme) == "# Our project\n" and Core.readFile(besideGuide) == Core.README_TEXT)
+
+    for _, file in ipairs(utils.walkDirectory(scratch, { recursive = true, skipDotDirs = false }) or {}) do
+        os.remove(file.path)
+    end
+    table.sort(folders, function(a, b) return #a > #b end)     -- a folder inside another goes first
+    for _, folder in ipairs(folders) do
+        os.remove(utils.joinPath(scratch, folder))
+    end
+    os.remove(scratch)
+    check("the second review's test folder is cleaned up", not utils.directoryExists(scratch))
 end
 
 -- The checks for page names, for time that was logged without a page and
@@ -2557,6 +2883,7 @@ local function runSelfTest()
     Dialog.logFromWindow({}, "no log file named: nothing written, nothing raised")
     os.remove(noLogger.log)
     os.remove(utils.joinPath(noLogger.dataDir, "time_tracker.lock"))
+    os.remove(utils.joinPath(noLogger.dataDir, "time_tracker_edit.lock"))
     os.remove(noLogger.dataDir)
     os.remove(runHook)
     os.remove(otherData)
@@ -2685,6 +3012,7 @@ local function runSelfTest()
 
     os.remove(mergePaths.log)
     os.remove(utils.joinPath(mergePaths.dataDir, "time_tracker.lock"))
+    os.remove(utils.joinPath(mergePaths.dataDir, "time_tracker_edit.lock"))
     os.remove(mergePaths.dataDir)
     os.remove(mergeHook)
     os.remove(mergeOther)
@@ -2700,7 +3028,7 @@ local function runSelfTest()
 
     -- The stop file: a stop stays, a pause runs out
     local stopFile = os.tmpname()
-    local stopPaths = { stop = stopFile }
+    local stopPaths = { stop = stopFile, dataDir = stopFile .. "_no_such_folder" }
     local function stopFileWith(text)
         Core.writeFileAtomic(stopFile, text)
         return Logger.stopRequest(stopPaths)
@@ -2720,6 +3048,8 @@ local function runSelfTest()
     -- An error in these would end the run without a word: it is a failed check
     local ranToEnd, problem = pcall(checkReleaseFixes, check)
     check("the checks of the review's findings ran to their end", ranToEnd, problem)
+    ranToEnd, problem = pcall(checkSecondReview, check)
+    check("the checks of the second review's findings ran to their end", ranToEnd, problem)
     if WIN then
         WIN.selfTest(check)
     end
@@ -2752,13 +3082,19 @@ end
 -- alive and says nothing. Takes the mutex, keeps the file named by the
 -- second argument open if there is one, and stays until time_tracker_release
 -- appears in the data folder (a minute at most). With "window" as its last
--- argument it stands in for an open window instead and takes that mutex.
+-- argument it stands in for an open window instead and takes that mutex,
+-- with "edit" for a window at work on the daily files.
 -- P: the entry script's paths.
 function SelfTest.holdLock(parts, P)
     adopt(parts)
-    local which = (arg[2] == "window" or arg[3] == "window") and "window" or nil
+    local which = nil
+    for _, word in ipairs({ "window", "edit" }) do
+        if arg[2] == word or arg[3] == word then
+            which = word
+        end
+    end
     if WIN and P and WIN.claim(P, 0, which) then
-        local kept = type(arg[2]) == "string" and arg[2] ~= "" and arg[2] ~= "window" and io.open(arg[2], "rb") or nil
+        local kept = type(arg[2]) == "string" and arg[2] ~= "" and arg[2] ~= which and io.open(arg[2], "rb") or nil
         local holding = io.open(P.dataDir .. "/time_tracker_holding", "wb")
         if holding then
             holding:close()

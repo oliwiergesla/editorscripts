@@ -68,10 +68,10 @@ local CONFIG = {
     QUIET_S = 15,                   -- no API calls this long after a project closes or a quit begins
     HEARTBEAT_FRESH_S = 20,         -- heartbeat younger than this = logger alive
     HUNG_AFTER_S = 90,              -- heartbeat older than this = kill before respawn
-    PAUSE_EXPIRES_S = 120,          -- a pause older than this was left by a window that died
-    PAUSE_REFRESH_S = 30,           -- ...so a window still at work writes its pause again this often
+    PAUSE_EXPIRES_S = 120,          -- a pause older than this, with no window at work on the files, was left by one that died
+    PAUSE_REFRESH_S = 30,           -- a window still at work writes its pause again this often
     LOG_MAX_BYTES = 262144,
-    MAX_PENDING_ROWS = 5000,        -- rows kept in memory when neither the log folder nor the data folder takes them
+    MAX_PENDING_ROWS = 5000,        -- rows kept in memory once neither the log folder nor the data folder took them
     LOG_SCAN_BYTES = 262144,        -- most of Resolve's log read per poll
 
     DEFAULT_IDLE_MINUTES = 5,
@@ -311,6 +311,7 @@ local function buildPaths()
         heartbeat = dataDir .. "/time_tracker_heartbeat",
         lock = dataDir .. "/time_tracker.lock",
         windowLock = dataDir .. "/time_tracker_window.lock",
+        editLock = dataDir .. "/time_tracker_edit.lock",
         held = dataDir .. "/held",
         stop = dataDir .. "/time_tracker_stop",
         log = dataDir .. "/time_tracker.log",
@@ -539,13 +540,15 @@ if detectOS() == "windows" then
         -- file per data folder, so two copies of the script never block each
         -- other. "Local\": for this Windows session only.
         -- which: nil for the logger's mutex, "window" for the one that keeps
-        -- this copy to a single window (see the locks further down).
+        -- this copy to a single window, "edit" for the one a window holds
+        -- while it changes the daily files (see the locks further down).
         function WIN.mutexName(P, which)
             local text, hash = P.dataDir:lower():gsub("\\", "/"), 5381
             for i = 1, #text do
                 hash = (hash * 33 + text:byte(i)) % 4294967296
             end
-            return string.format("Local\\EditorScripts.TimeTracker.%s%08x", which == "window" and "Window." or "", hash)
+            local kind = which == "window" and "Window." or which == "edit" and "Edit." or ""
+            return string.format("Local\\EditorScripts.TimeTracker.%s%08x", kind, hash)
         end
 
         local owned = {}    -- mutex name -> its handle, while this process owns it
@@ -730,13 +733,17 @@ end
 
 -- ============================================================================
 -- LOCKS
--- Who may write. A copy of the script has two locks: the logger's, held by
--- the logger for as long as it runs and by the window while it changes the
--- daily files or the journal, and the window's, which keeps the copy to one
--- window. On Windows they are the named mutexes above. On the Mac they are
--- files locked with flock, which is also what the lockf around the logger
--- takes (see spawnCommand in logger.lua), so the two see each other. Either
--- kind is let go of by the system when its process ends, however it ends.
+-- Who may write. A copy of the script has three locks: the logger's, held
+-- by the logger for as long as it runs and by the window while it changes
+-- the daily files or the journal with no logger alive; the window's, which
+-- keeps the copy to one window; and the edit lock, which a window holds from
+-- before it asks a running logger to step aside until its change to the
+-- daily files is done, so that the logger can tell a change that takes long
+-- from a pause that was left behind (see stopRequest in logger.lua). On
+-- Windows they are the named mutexes above. On the Mac they are files locked
+-- with flock, which is also what the lockf around the logger takes (see
+-- spawnCommand in logger.lua), so the two see each other. Either kind is let
+-- go of by the system when its process ends, however it ends.
 -- ============================================================================
 
 -- The Mac's side: nil elsewhere, and where LuaJIT's ffi is not to be had
@@ -782,8 +789,19 @@ end
 -- logger counts as gone when its heartbeat is old, and a second window opens.
 local LOCKS = WIN ~= nil or macLock ~= nil
 
+-- The Mac's lock file for a lock of this copy (which: as for claim)
+local function lockFile(P, which)
+    if which == "window" then
+        return P.windowLock or (P.dataDir .. "/time_tracker_window.lock")
+    elseif which == "edit" then
+        return P.editLock or (P.dataDir .. "/time_tracker_edit.lock")
+    end
+    return P.lock or (P.dataDir .. "/time_tracker.lock")
+end
+
 -- Take a lock of this copy, waiting up to waitSeconds for it (not at all
--- when left out). which: nil for the logger's, "window" for the window's.
+-- when left out). which: nil for the logger's, "window" for the window's,
+-- "edit" for the edit lock.
 -- True when this process holds it afterwards, until letGo: for the logger's
 -- lock, no logger is alive then and none can start. False when it does not,
 -- with "unavailable" as a second value when that is not because another
@@ -796,8 +814,7 @@ local function claim(P, which, waitSeconds)
     if not macLock then
         return true
     end
-    local path = which == "window" and (P.windowLock or (P.dataDir .. "/time_tracker_window.lock"))
-        or (P.lock or (P.dataDir .. "/time_tracker.lock"))
+    local path = lockFile(P, which)
     local waited = 0
     while true do
         local mine, why = macLock.claim(path)
@@ -816,8 +833,7 @@ local function letGo(P, which)
     if WIN then
         WIN.letGo(P, which)
     elseif macLock then
-        macLock.letGo(which == "window" and (P.windowLock or (P.dataDir .. "/time_tracker_window.lock"))
-            or (P.lock or (P.dataDir .. "/time_tracker.lock")))
+        macLock.letGo(lockFile(P, which))
     end
 end
 
@@ -1318,29 +1334,39 @@ local function appendCsv(path, header, line)
     return true, nil
 end
 
+-- Whether a README in a log folder is the guide this script wrote: its
+-- first line is the guide's heading and nothing more, or the file is empty
+-- (the guide's first write got no further). A heading that only begins like
+-- the guide's ("# Resolve time logs for our team") is somebody else's.
+local function isOwnGuide(text)
+    return text == "" or text:match("^[^\r\n]*") == README_TEXT:match("^[^\n]*")
+end
+
 -- Keep the guide to the files in step with this version of the script. It
--- is README.md where the folder has none, or has ours (which starts with our
--- heading). Any folder can be chosen as the log folder, one with a README of
--- its own too: that file is never opened for writing, and the guide goes
--- beside it under a name of its own. Opening the guide for append first
--- proves the folder is writable. Returns true or nil, error.
+-- is README.md where the folder has none, or has ours (see isOwnGuide). Any
+-- folder can be chosen as the log folder, one with a README of its own too:
+-- that file is never opened for writing, and the guide goes beside it under
+-- a name of its own. A file of that name which is not ours is left alone
+-- just the same: the folder then gets no guide, and both files stay as they
+-- are. A file that is there and cannot be read is not known to be ours.
+-- Opening the guide for append first proves the folder is writable. Returns
+-- true or nil, error.
 local function ensureReadme(dir)
-    local path = utils.joinPath(dir, "README.md")
-    local heading = README_TEXT:match("^[^\n]*")
-    local existing, _, code = readFile(path)
-    local none = existing == nil and code == 2
-    local ours = existing ~= nil and (existing == "" or existing:sub(1, #heading) == heading)
-    if not none and not ours then
-        path = utils.joinPath(dir, CONFIG.OWN_README)   -- the user's own, or one that could not be read
-    end
-    local f = io.open(path, "ab")
-    if not f then
-        return nil, "Cannot write to the log folder: " .. dir
-    end
-    f:close()
-    local _, err = writeFileIfChanged(path, README_TEXT)
-    if err then
-        return nil, "Cannot write to the log folder: " .. dir
+    for _, name in ipairs({ "README.md", CONFIG.OWN_README }) do
+        local path = utils.joinPath(dir, name)
+        local existing, _, code = readFile(path)
+        if (existing == nil and code == 2) or (existing ~= nil and isOwnGuide(existing)) then
+            local f = io.open(path, "ab")
+            if not f then
+                return nil, "Cannot write to the log folder: " .. dir
+            end
+            f:close()
+            local _, err = writeFileIfChanged(path, README_TEXT)
+            if err then
+                return nil, "Cannot write to the log folder: " .. dir
+            end
+            return true, nil
+        end
     end
     return true, nil
 end

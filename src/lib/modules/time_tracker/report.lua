@@ -953,8 +953,13 @@ end
 -- logger around this call.
 -- Every daily file of the range is read before the first one changes: a
 -- file that cannot be read would otherwise be passed over as if it held no
--- such rows, and the change would look done. onFile, when given, is called
--- before each file is worked on (the window keeps its pause alive with it).
+-- such rows, and the change would look done. A file is then written from
+-- what was read of it, so a row that reached it since would be lost. Two
+-- things stop the change before that can happen: onFile, when given, is
+-- called before each file is worked on and returns false once the files are
+-- no longer the caller's alone (the window's pause has ended, see
+-- withLoggerPaused in dialog.lua); and a file that no longer reads as it did
+-- is left as it is.
 -- Returns { rows, renderRows, seconds = { state = seconds }, files, dir },
 -- and an error as second value when it had to stop early: the counts then
 -- say how far it got.
@@ -973,11 +978,17 @@ local function rewriteLoggedTime(outputDir, fromDay, toDay, targets, change, onF
         end
         kinds[#kinds + 1] = { kind = kind, files = files }
     end
+    local function unchanged(file)
+        if Core.readFile(file.path) == file.text then
+            return true, nil
+        end
+        return false, file.path .. " was changed by something else in the meantime"
+    end
     for _, set in ipairs(kinds) do
         local kind = set.kind
         for _, file in ipairs(set.files) do
-            if onFile then
-                onFile()
+            if onFile and onFile() == false then
+                return result, "the logger went back to logging before the change was done"
             end
             local header = kind == "time" and Core.TIME_HEADER or Core.RENDER_HEADER
             local lines, taken, takenSeconds = {}, {}, {}
@@ -1002,11 +1013,21 @@ local function rewriteLoggedTime(outputDir, fromDay, toDay, targets, change, onF
             end
 
             if #taken > 0 then
+                -- Asked twice: before anything of this file is touched, and
+                -- again right before it is replaced
+                local same, changedErr = unchanged(file)
+                if not same then
+                    return result, changedErr
+                end
                 utils.createDirectory(result.dir)
                 local keptPath = utils.joinPath(result.dir, file.date .. "_" .. kind .. ".csv")
                 local copied, copyErr = Core.appendCsv(keptPath, header, table.concat(taken, "\n"))
                 if not copied then
                     return result, copyErr
+                end
+                same, changedErr = unchanged(file)
+                if not same then
+                    return result, changedErr
                 end
                 local rewritten, rewriteErr
                 if #lines == 0 then

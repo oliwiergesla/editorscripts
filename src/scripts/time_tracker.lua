@@ -96,9 +96,9 @@ local SCRIPT_INFO = {
           is one file
         - Internal state lives in .data/ next to this script
           (time_tracker_state.json, _heartbeat, _session, .lock,
-          _window.lock, .log, _boot.log, and a held folder for rows the
-          log folder did not take yet). The lock files are the Mac's; on
-          Windows named mutexes do their job
+          _window.lock, _edit.lock, .log, _boot.log, and a held folder for
+          rows the log folder did not take yet). The lock files are the
+          Mac's; on Windows named mutexes do their job
 
     Limitations:
         - macOS and Windows. Linux is not supported
@@ -198,8 +198,8 @@ if mode == "run" then
     return
 end
 
--- For the self-test on Windows only: a stand-in for a silent logger (see
--- holdLock in selftest.lua)
+-- For the self-test on Windows only: a stand-in for a silent logger, an open
+-- window or a window at work on the daily files (see holdLock in selftest.lua)
 if mode == "holdlock" then
     local selfTest = loadSelfTest()
     if selfTest then
