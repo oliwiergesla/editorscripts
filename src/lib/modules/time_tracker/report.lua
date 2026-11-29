@@ -71,6 +71,93 @@ local REPORT_SORTS = {
 -- The sort each grouping opens with
 local DEFAULT_SORT = { project = "work", day = "newest", page = "work" }
 
+-- How the Dashboard's table is sorted, which a click on a column heading
+-- changes: the column, named by what it shows, and whether the largest
+-- comes first. The settings keep it as text, "work:desc", one per grouping.
+local TABLE_SORT_COLUMNS = {
+    name = true, started = true, work = true, active = true, render = true, idle = true, away = true,
+}
+-- The sort each grouping opens with. The names of the Day grouping are its days.
+local DEFAULT_TABLE_SORT = { project = "work:desc", day = "name:desc", page = "work:desc" }
+-- What the settings held while the sort was picked from a menu (REPORT_SORTS IDs)
+local MENU_TABLE_SORT = { work = "work:desc", newest = "started:desc", oldest = "started:asc", name = "name:asc" }
+
+local function tableSortText(column, descending)
+    return column .. ":" .. (descending and "desc" or "asc")
+end
+
+-- The table's columns left to right, each named by what it shows, with
+-- its heading. The names come first, under the grouping's own heading.
+local TABLE_COLUMN_ORDER = {
+    { id = "name" }, { id = "started", label = "Started" }, { id = "work", label = "Work" },
+    { id = "active", label = "Active" }, { id = "render", label = "Render" },
+    { id = "idle", label = "Idle" }, { id = "away", label = "Away" },
+}
+-- The columns that can be left out of the table, which the Settings page
+-- has a box for each of: all but the names and Work
+local OPTIONAL_COLUMNS = {}
+for _, column in ipairs(TABLE_COLUMN_ORDER) do
+    if column.id ~= "name" and column.id ~= "work" then
+        OPTIONAL_COLUMNS[#OPTIONAL_COLUMNS + 1] = column
+    end
+end
+
+-- The columns the table has, left to right, and the headings over them.
+-- shown says which of OPTIONAL_COLUMNS are wanted, by ID (the settings'
+-- showColumns). Started is there only withStarted as well: for a grouping
+-- whose rows have a first day.
+local function tableColumns(nameHeading, withStarted, shown)
+    shown = shown or {}
+    local columns, headings = {}, {}
+    for _, column in ipairs(TABLE_COLUMN_ORDER) do
+        local there = column.id == "name" or column.id == "work" or shown[column.id] == true
+        if column.id == "started" and not withStarted then
+            there = false
+        end
+        if there then
+            columns[#columns + 1] = column.id
+            headings[#headings + 1] = column.label or nameHeading
+        end
+    end
+    return columns, headings
+end
+
+-- A saved sort as its column and whether the largest comes first; the
+-- grouping's own when nothing usable is saved. Only projects have a Started
+-- column: a day started on the day it is, so there it is the name, and a
+-- page has no start. columns, when given, are the ones the table has (see
+-- tableColumns): a sort by one it has not is not usable.
+local function tableSort(saved, groupId, columns)
+    local function read(text)
+        text = MENU_TABLE_SORT[text] or text
+        local column, order = tostring(text or ""):match("^(%a+):(%a+)$")
+        if not TABLE_SORT_COLUMNS[column] or (order ~= "asc" and order ~= "desc") then
+            return nil
+        end
+        if column == "started" and groupId ~= "project" then
+            if groupId ~= "day" then
+                return nil
+            end
+            column = "name"
+        end
+        if columns then
+            local there = false
+            for _, shown in ipairs(columns) do
+                there = there or shown == column
+            end
+            if not there then
+                return nil
+            end
+        end
+        return column, order == "desc"
+    end
+    local column, descending = read(saved)
+    if not column then
+        column, descending = read(DEFAULT_TABLE_SORT[groupId] or DEFAULT_TABLE_SORT.project)
+    end
+    return column, descending
+end
+
 -- Position of an entry in PERIODS, PERIOD_UNITS or REPORT_GROUPS; nil for an
 -- unknown ID
 local function indexOfId(list, id)
@@ -444,13 +531,14 @@ local function hideSmallProjects(report, minSeconds)
     return shown, hidden
 end
 
--- "2026-11-23" as "Mon 23 Nov 2026"
+-- "2026-11-23" as "2026-11-23  Mon": the name of a day in the Dashboard's
+-- table, which sorts by text, so the day is written the way that sorts
 local function dayLabel(date)
     local year, month, day = date:match("^(%d+)-(%d+)-(%d+)$")
     if not year then
         return date
     end
-    return os.date("%a %d %b %Y", os.time({
+    return date .. "  " .. os.date("%a", os.time({
         year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 12,
     }))
 end
@@ -619,6 +707,44 @@ local function foldRows(rows, maxRows, restLabel)
     end
     kept[#kept + 1] = rest
     return kept
+end
+
+-- Rows in the order the table will sort them into, by a column of
+-- TABLE_SORT_COLUMNS. The table is given its rows that way round, so that
+-- it never shows them in another order first. Rows that are level keep the
+-- order they came in, which is what the table does with them too. The
+-- table compares what its cells say, so two times are level when they
+-- read the same: cellText gives the text of a time in seconds. Names are
+-- compared without their case, which comes close to how the table compares
+-- them. Returns a new list.
+local function sortedForTable(rows, column, descending, cellText)
+    local keyed = {}
+    for index, row in ipairs(rows) do
+        local key, level
+        if column == "name" then
+            key = tostring(row.label or ""):lower()
+        elseif column == "started" then
+            key = tostring(row.started or "")
+        else
+            key = column == "work" and workSeconds(row.seconds) or row.seconds[column] or 0
+            level = cellText and cellText(key)
+        end
+        keyed[index] = { row = row, key = key, level = level or key, index = index }
+    end
+    table.sort(keyed, function(a, b)
+        if a.level ~= b.level then
+            if descending then
+                return a.key > b.key
+            end
+            return a.key < b.key
+        end
+        return a.index < b.index
+    end)
+    local sorted = {}
+    for index, entry in ipairs(keyed) do
+        sorted[index] = entry.row
+    end
+    return sorted
 end
 
 -- The working time of a report by where it was spent, for the Dashboard's
@@ -1071,6 +1197,10 @@ return {
     DEFAULT_GROUP = DEFAULT_GROUP,
     REPORT_SORTS = REPORT_SORTS,
     DEFAULT_SORT = DEFAULT_SORT,
+    tableSort = tableSort,
+    tableSortText = tableSortText,
+    tableColumns = tableColumns,
+    OPTIONAL_COLUMNS = OPTIONAL_COLUMNS,
     indexOfId = indexOfId,
     periodRange = periodRange,
     unitRange = unitRange,
@@ -1088,6 +1218,7 @@ return {
     shortDayLabel = shortDayLabel,
     reportView = reportView,
     foldRows = foldRows,
+    sortedForTable = sortedForTable,
     pageBreakdown = pageBreakdown,
     deleteLoggedTime = deleteLoggedTime,
     mergeLoggedTime = mergeLoggedTime,

@@ -179,8 +179,15 @@ local function checkPauseAndColumns(check)
     end
     local edge, startedWidth = CONFIG.REPORT_EDGE_WIDTH, CONFIG.REPORT_STARTED_WIDTH
     local hours = CONFIG.REPORT_COLUMN_WIDTHS
-    local plainLabels = { "Project", "Work", "Active", "Render", "Idle", "Away" }
-    local startedLabels = { "Project", "Started", "Work", "Active", "Render", "Idle", "Away" }
+    local every = { started = true, active = true, render = true, idle = true, away = true }
+    local plainColumns, plainLabels = Report.tableColumns("Project", false, every)
+    local startedColumns, startedLabels = Report.tableColumns("Project", true, every)
+    check("the table's columns with every one asked for, for a grouping without and with a Started column",
+        table.concat(plainColumns, ",") == "name,work,active,render,idle,away"
+        and table.concat(plainLabels, ",") == "Project,Work,Active,Render,Idle,Away"
+        and table.concat(startedColumns, ",") == "name,started,work,active,render,idle,away"
+        and table.concat(startedLabels, ",") == "Project,Started,Work,Active,Render,Idle,Away",
+        table.concat(startedLabels, ","))
     -- What lies right of the names: the five hours columns and the table's edge
     local after = edge + hours.work + hours.active + hours.render + hours.idle + hours.away
     local tree = fakeTree(700)
@@ -188,12 +195,12 @@ local function checkPauseAndColumns(check)
     local columns = Dialog.reportLayout(tree, nil, paths)
     columns.capture()   -- nothing is set yet: nothing to read, nothing to resize
     columns.resized()
-    columns.apply(false, plainLabels)
+    columns.apply(plainColumns, plainLabels)
     check("columns open at their normal widths, the names taking what the others leave",
         w[0] == 700 - after and w[1] == hours.work and w[4] == hours.idle and w[5] == hours.away and w[6] == nil
         and #tree.labels == 6, w[0])
     columns.capture()
-    columns.apply(true, startedLabels)
+    columns.apply(startedColumns, startedLabels)
     check("the Started column takes its width from the names",
         w[0] == 700 - after - startedWidth and w[1] == startedWidth and w[2] == hours.work
         and w[6] == hours.away and #tree.labels == 7, w[0])
@@ -206,11 +213,11 @@ local function checkPauseAndColumns(check)
 
     w[0], w[2] = 300, 100   -- the name column and Work, dragged wider than the table has room for
     columns.capture()
-    columns.apply(true, startedLabels)
+    columns.apply(startedColumns, startedLabels)
     check("columns dragged out past the table's edge: Work keeps its width and the names give way",
         w[0] == 700 - after - startedWidth - (100 - hours.work) and w[2] == 100 and w[3] == hours.active, w[0])
     columns.capture()
-    columns.apply(false, plainLabels)
+    columns.apply(plainColumns, plainLabels)
     check("when the Started column goes the names take its room, the hours staying at the table's edge",
         w[0] == 700 - after - (100 - hours.work) and w[1] == 100 and w[2] == hours.active and tree.ColumnCount == 6
         and #tree.labels == 6, w[0])
@@ -264,14 +271,94 @@ local function checkPauseAndColumns(check)
         and kept.idle == 0 and kept.started == 0, kept.name)
     local reopened = fakeTree(800)
     Dialog.reportLayout(reopened, Core.normalizeSettings({ columnWidths = kept }).columnWidths, paths)
-        .apply(false, plainLabels)
+        .apply(plainColumns, plainLabels)
     check("the next window opens with the columns as they were left",
         reopened.ColumnWidth[0] == 240 and reopened.ColumnWidth[1] == 100 and reopened.ColumnWidth[2] == hours.active
         and reopened.ColumnWidth[5] == 90 and reopened.ColumnWidth[6] == 1, reopened.ColumnWidth[0])
     local narrow = fakeTree(400)
-    Dialog.reportLayout(narrow, { work = 500 }, paths).apply(true, startedLabels)
+    Dialog.reportLayout(narrow, { work = 500 }, paths).apply(startedColumns, startedLabels)
     check("the name column never gets less than its minimum",
         narrow.ColumnWidth[0] == CONFIG.REPORT_NAME_MIN_WIDTH, narrow.ColumnWidth[0])
+
+    -- Every column but the names and Work can be left out. As shipped,
+    -- Idle and Away are.
+    local shipped = Core.normalizeSettings(nil).showColumns
+    local shortColumns, shortLabels = Report.tableColumns("Day", false, shipped)
+    local shippedColumns = Report.tableColumns("Project", true, shipped)
+    local idleColumns, idleLabels = Report.tableColumns("Project", true,
+        { started = true, active = true, render = true, idle = true })
+    local awayColumns = Report.tableColumns("Page", false, { active = true, render = true, away = true })
+    check("as shipped the table has neither Idle nor Away, and each can be asked for by itself",
+        table.concat(shortColumns, ",") == "name,work,active,render" and table.concat(shortLabels, ",") == "Day,Work,Active,Render"
+        and table.concat(shippedColumns, ",") == "name,started,work,active,render"
+        and table.concat(idleColumns, ",") == "name,started,work,active,render,idle"
+        and table.concat(idleLabels, ",") == "Project,Started,Work,Active,Render,Idle"
+        and table.concat(awayColumns, ",") == "name,work,active,render,away",
+        table.concat(shortColumns, ",") .. " / " .. table.concat(idleColumns, ",") .. " / " .. table.concat(awayColumns, ","))
+    local bareColumns, bareLabels = Report.tableColumns("Project", true, {})
+    local optional = {}
+    for index, column in ipairs(Report.OPTIONAL_COLUMNS) do
+        optional[index] = column.id .. "=" .. column.label
+    end
+    check("every column but the names and Work can be left out, Started for itself too",
+        table.concat(bareColumns, ",") == "name,work" and table.concat(bareLabels, ",") == "Project,Work"
+        and table.concat((Report.tableColumns("Project", true)), ",") == "name,work"
+        and table.concat((Report.tableColumns("Project", true, { started = true })), ",") == "name,started,work"
+        and table.concat((Report.tableColumns("Day", false, { started = true, render = true })), ",") == "name,work,render"
+        and table.concat((Report.tableColumns("Project", true, { active = true, away = true, work = false, name = false })), ",")
+            == "name,work,active,away"
+        and table.concat(optional, ",") == "started=Started,active=Active,render=Render,idle=Idle,away=Away",
+        table.concat(bareColumns, ",") .. " / " .. table.concat(optional, ","))
+    local someColumns = Core.normalizeSettings({ showColumns = { started = false, active = "no", render = false,
+        idle = true, away = 1, work = false } }).showColumns
+    check("the settings: Started, Active and Render are there unless switched off, Idle and Away only when switched on",
+        shipped.started == true and shipped.active == true and shipped.render == true and shipped.idle == false
+        and shipped.away == false and shipped.work == nil and shipped.name == nil
+        and someColumns.started == false and someColumns.active == true and someColumns.render == false
+        and someColumns.idle == true and someColumns.away == false and someColumns.work == nil
+        and Core.normalizeSettings({ showColumns = "all" }).showColumns.idle == false
+        and Core.normalizeSettings({ showIdle = true }).showColumns.idle == false)
+    local short = fakeTree(700)
+    local sw = short.ColumnWidth
+    local shortAfter = edge + hours.work + hours.active + hours.render
+    local shortLayout = Dialog.reportLayout(short, { idle = 120 }, paths)
+    shortLayout.apply(shortColumns, shortLabels)
+    check("without Idle and Away the names take their room, and Render is the column at the table's edge",
+        sw[0] == 700 - shortAfter and sw[1] == hours.work and sw[3] == hours.render and sw[4] == nil
+        and #short.labels == 4, sw[0])
+    sw[3] = 400             -- Render, the last column now, dragged out past the table's edge
+    shortLayout.resized()
+    check("the last column is brought back to the edge whichever column it is",
+        sw[3] == hours.render and sw[0] == 700 - shortAfter, sw[3])
+    sw[0] = 200             -- the names dragged narrower: the table ends in the empty column
+    shortLayout.resized()
+    check("the empty column follows the last column the table has",
+        sw[0] == 200 and sw[4] == 1 and #short.labels == 5 and short.labels[5] == "", sw[4])
+    sw[3] = 90              -- Render has an edge of its own there, and is dragged wider
+    shortLayout.capture()
+    shortLayout.apply(plainColumns, plainLabels)
+    check("Idle and Away come back at the widths they were left with, the others as they were dragged",
+        sw[3] == 90 and sw[4] == 120 and sw[5] == hours.away and short.labels[5] == "Idle" and short.labels[6] == "Away",
+        tostring(sw[4]))
+    shortLayout.capture()
+    shortLayout.apply(shortColumns, shortLabels)
+    local shortKept = shortLayout.saved()
+    check("when they go again their widths are kept for the next time",
+        sw[3] == 90 and short.labels[4] == "Render" and (short.labels[5] == nil or short.labels[5] == "")
+        and shortKept.idle == 120 and shortKept.render == 90 and shortKept.away == 0 and shortKept.work == 0,
+        tostring(shortKept.idle) .. " " .. tostring(shortKept.render))
+    local bare = fakeTree(700)
+    local bw = bare.ColumnWidth
+    local bareLayout = Dialog.reportLayout(bare, nil, paths)
+    bareLayout.apply(bareColumns, bareLabels)
+    check("with nothing but the names and Work, Work is the column at the table's edge",
+        bw[0] == 700 - edge - hours.work and bw[1] == hours.work and bw[2] == nil and #bare.labels == 2, bw[0])
+    bw[1] = 300             -- Work, the last column, dragged out past the edge
+    bareLayout.resized()
+    bw[0] = 250             -- and the names dragged narrower
+    bareLayout.resized()
+    check("and it follows the same rule: brought back to the edge, then an empty column after it",
+        bw[1] == hours.work and bw[0] == 250 and bw[2] == 1 and bare.labels[3] == "", tostring(bw[1]) .. " " .. tostring(bw[2]))
 
     -- A table that takes widths but does not give them back
     local written = {}
@@ -286,85 +373,151 @@ local function checkPauseAndColumns(check)
     end
     os.remove(paths.log)
     local muted = Dialog.reportLayout(mute, nil, paths)
-    muted.apply(false, plainLabels)
+    muted.apply(plainColumns, plainLabels)
     muted.capture()
     muted.resized()
-    muted.apply(false, plainLabels)
+    muted.apply(plainColumns, plainLabels)
     local muteLog = Core.readFile(paths.log) or ""
     local _, notes = muteLog:gsub("does not give its column widths", "")
     check("a table that does not give its widths back keeps the normal ones, and the log says so once",
         written[0] == 700 - after and written[1] == hours.work and muted.saved().name == 0
         and muted.saved().work == 0 and notes == 1, muteLog)
 
-    -- The empty rows under the list, against a stand-in that keeps its rows
-    local function rowTree(height, refusesHiding)
-        local fake = { ColumnWidth = {}, height = height, rows = {} }
-        function fake:Size()
-            return { 700, self.height }
+    -- The times in the table's cells: the table sorts by their text
+    local function timeTexts(list)
+        local out = {}
+        for index, seconds in ipairs(list) do
+            out[index] = Dialog.cellDuration(seconds)
         end
-        function fake:SetHeaderLabels()
-        end
-        function fake:NewItem()
-            if refusesHiding then
-                return setmetatable({}, { __newindex = function() error("no such property", 0) end })
-            end
-            return {}
-        end
-        function fake:AddTopLevelItem(item)
-            self.rows[#self.rows + 1] = item
-        end
-        function fake:shown()
-            local count = 0
-            for _, item in ipairs(self.rows) do
-                if not item.Hidden then
-                    count = count + 1
-                end
-            end
-            return count
-        end
-        return fake
+        return out
     end
-    local rowHeight = CONFIG.REPORT_ROW_HEIGHT
-    local room = math.floor((300 - CONFIG.REPORT_FRAME_SIZE - CONFIG.REPORT_HEADER_HEIGHT) / rowHeight)
-    local short = rowTree(300)
-    local shortLayout = Dialog.reportLayout(short, nil, paths)
-    shortLayout.lines(4)    -- before the columns are set the table's size is not known: nothing yet
-    local early = #short.rows
-    shortLayout.apply(false, plainLabels)
-    shortLayout.lines(4)
-    check("a short list is filled up with empty rows, as many as the table has room for",
-        early == 0 and room > 8 and #short.rows == room - 4 and short:shown() == room - 4, #short.rows)
-    shortLayout.lines(4 + 3)    -- a row with three lines under it is opened
-    check("an opened row takes its room from the empty rows, which are hidden and not removed",
-        #short.rows == room - 4 and short:shown() == room - 7, short:shown())
-    shortLayout.lines(4)
-    check("the empty rows are shown again once the row is closed", short:shown() == room - 4, short:shown())
-    short.height = 300 + 3 * rowHeight
-    shortLayout.resized()
-    check("a taller table gets more empty rows",
-        #short.rows == room - 4 + 3 and short:shown() == room - 4 + 3, #short.rows)
-    short.height = 300
-    shortLayout.resized()
-    check("a lower table hides the ones it has no room for", short:shown() == room - 4, short:shown())
-    shortLayout.lines(room + 20)
-    check("a list that fills the table keeps one empty row at its end", short:shown() == 1, short:shown())
-    shortLayout.cleared()
-    short.rows = {}
-    shortLayout.lines(2)
-    check("an emptied table starts over", #short.rows == room - 2 and short:shown() == room - 2, #short.rows)
+    local dash, pad = Core.GLYPHS.DASH, Core.GLYPHS.TIME_PAD
+    local function pads(count)
+        return string.rep(pad, count)
+    end
+    local times = timeTexts({ 0, 30, 60, 300, 3000, 3780, 31560, 37560, 3599940 })
+    check("a time in a cell is written as before, with padding in front for every level it is short of the largest",
+        times[1] == pads(6) .. dash and times[2] == pads(5) .. "<1m" and times[3] == pads(5) .. "1m"
+        and times[4] == pads(5) .. "5m" and times[5] == pads(4) .. "50m" and times[6] == pads(3) .. "1h 03m"
+        and times[7] == pads(3) .. "8h 46m" and times[8] == pads(2) .. "10h 26m" and times[9] == pads(1) .. "999h 59m"
+        and Dialog.cellDuration(nil) == times[1], table.concat(times, "|"))
+    check("in a column it is padded up to that column's largest time only, which stands at the very left",
+        Dialog.cellDuration(3780, 3) == "1h 03m" and Dialog.cellDuration(3000, 3) == pads(1) .. "50m"
+        and Dialog.cellDuration(300, 3) == pads(2) .. "5m" and Dialog.cellDuration(30, 3) == pads(2) .. "<1m"
+        and Dialog.cellDuration(0, 3) == pads(3) .. dash and Dialog.cellDuration(3000, 2) == "50m"
+        and Dialog.cellDuration(0, 0) == dash and Dialog.cellDuration(37560, 3) == "10h 26m",
+        Dialog.cellDuration(300, 3))
+    local tops = Dialog.timeTops({
+        { seconds = { active = 3000, render = 600, idle = 30 }, children = {
+            { seconds = { active = 2400, render = 600, away = 36000 } }, { seconds = { active = 600 } } } },
+        { seconds = { active = 300 }, children = {} },
+    })
+    check("a column's largest time is looked for in the rows and in the lines under them",
+        tops.work == 3 and tops.active == 2 and tops.render == 2 and tops.idle == 1 and tops.away == 4
+        and Dialog.timeTops({}).work == 0, tops.work .. " " .. tops.active .. " " .. tops.away)
+    check("the padding is one thin space on a Mac and a plain one elsewhere",
+        pad == (utils.IS_MACOS and "\226\128\138" or " "), #pad)
+    -- As a table compares texts: a space before a sign, a sign before a digit, a digit before a letter
+    local function textKey(text)
+        return (text:gsub(pad, " "):gsub(dash, "-"):gsub(".", function(letter)
+            if letter == " " then
+                return "\1"
+            elseif letter:match("%d") then
+                return string.char(0x40 + tonumber(letter))
+            elseif letter:match("%a") then
+                return letter
+            end
+            return "\2"
+        end))
+    end
+    local inOrder = true
+    for index = 2, #times do
+        inOrder = inOrder and textKey(times[index - 1]) < textKey(times[index])
+    end
+    check("the texts of the times sort the way the times do", inOrder, table.concat(times, "|"))
+    -- ...and so they do padded for a column, whatever its largest time
+    local rising = { 0, 30, 60, 300, 599, 600, 3000, 3599, 3600, 3780, 31560, 36000, 37560, 3599940, 3600000 }
+    local columnsInOrder, wrongAt = true, ""
+    for top = 0, 6 do
+        local before = nil
+        for _, seconds in ipairs(rising) do
+            -- only the times such a column can hold: none larger than its largest
+            if Dialog.timeTops({ { seconds = { active = seconds } } }).active <= top then
+                local key = textKey(Dialog.cellDuration(seconds, top))
+                if before and key < before then
+                    columnsInOrder, wrongAt = false, top .. ": " .. Dialog.cellDuration(seconds, top)
+                end
+                before = key
+            end
+        end
+    end
+    check("padded for a column they sort the way the times do too, whatever the column's largest", columnsInOrder, wrongAt)
 
-    local stubborn = rowTree(300, true)
-    os.remove(paths.log)
-    local stubbornLayout = Dialog.reportLayout(stubborn, nil, paths)
-    stubbornLayout.apply(false, plainLabels)
-    stubbornLayout.lines(4)
-    stubbornLayout.lines(7)
-    stubbornLayout.lines(4)
-    local _, hideNotes = (Core.readFile(paths.log) or ""):gsub("does not hide a row", "")
-    check("a table that will not hide a row keeps its empty rows, and the log says so once",
-        #stubborn.rows == room - 4 and hideNotes == 1, hideNotes)
+    -- How the table is sorted, as the settings keep it
+    local function sortOf(saved, groupId)
+        local column, descending = Report.tableSort(saved, groupId)
+        return Report.tableSortText(column, descending)
+    end
+    check("a grouping opens sorted its own way: most worked first, days newest first",
+        sortOf(nil, "project") == "work:desc" and sortOf("", "day") == "name:desc" and sortOf(nil, "page") == "work:desc"
+        and sortOf("nonsense", "project") == "work:desc" and sortOf("work:sideways", "page") == "work:desc")
+    check("a saved sort is taken as it is", sortOf("away:asc", "project") == "away:asc"
+        and sortOf("started:desc", "project") == "started:desc" and sortOf("name:asc", "day") == "name:asc")
+    check("only projects have a Started column: a day's start is its name, a page has none",
+        sortOf("started:asc", "day") == "name:asc" and sortOf("started:asc", "page") == "work:desc")
+    local function sortAmong(saved, groupId, shown)
+        local column, descending = Report.tableSort(saved, groupId,
+            (Report.tableColumns("x", groupId == "project" and shown.started, shown)))
+        return Report.tableSortText(column, descending)
+    end
+    local asShipped = Core.normalizeSettings(nil).showColumns
+    check("a sort by a column the table no longer has gives way to the one the grouping opens with",
+        sortAmong("away:asc", "project", asShipped) == "work:desc"
+        and sortAmong("idle:desc", "day", { active = true, render = true, away = true }) == "name:desc"
+        and sortAmong("idle:asc", "page", asShipped) == "work:desc"
+        and sortAmong("away:asc", "project", { started = true, away = true }) == "away:asc"
+        and sortAmong("idle:desc", "day", { idle = true }) == "idle:desc"
+        and sortAmong("render:asc", "page", asShipped) == "render:asc"
+        and sortAmong("render:asc", "page", { active = true }) == "work:desc"
+        and sortAmong("active:desc", "day", {}) == "name:desc"
+        and sortAmong("started:desc", "project", asShipped) == "started:desc"
+        and sortAmong("started:desc", "project", { active = true, render = true }) == "work:desc"
+        and sortAmong("work:asc", "project", {}) == "work:asc"
+        and sortAmong("name:asc", "day", {}) == "name:asc", sortAmong("away:asc", "project", asShipped))
+    check("a sort saved while it was picked from the menu still counts",
+        sortOf("work", "project") == "work:desc" and sortOf("newest", "project") == "started:desc"
+        and sortOf("oldest", "project") == "started:asc" and sortOf("name", "page") == "name:asc"
+        and sortOf("newest", "day") == "name:desc" and sortOf("oldest", "day") == "name:asc")
 
-    local tidied = Core.normalizeSettings({ columnWidths = { work = "100.7", idle = 5, active = 99999, started = -3,
+    -- The rows are given to the table in the order it will sort them into
+    local function tableRow(label, active, render, started)
+        return { label = label, started = started, seconds = { active = active, render = render }, children = {} }
+    end
+    local given = { tableRow("beta", 3600, 0, "2026-03-02"), tableRow("Alpha", 60, 600, "2026-03-09"),
+        tableRow("Gamma", 3600, 0, nil), tableRow("delta", 0, 0, "2026-01-05") }
+    local function givenAs(column, descending, rows)
+        local names = {}
+        for index, row in ipairs(Report.sortedForTable(rows or given, column, descending, Dialog.cellDuration)) do
+            names[index] = row.label
+        end
+        return table.concat(names, ",")
+    end
+    -- 61 and 100 seconds both read 1m, 20 and 50 both <1m: level in the table, so level here
+    local close = { tableRow("one", 100, 0), tableRow("two", 61, 0), tableRow("three", 50, 0),
+        tableRow("four", 20, 0), tableRow("five", 120, 0) }
+    check("times that read the same count as level, whichever way round",
+        givenAs("active", false, close) == "three,four,one,two,five"
+        and givenAs("active", true, close) == "five,one,two,three,four", givenAs("active", false, close))
+    check("rows go to the table by the sorted column, level ones in the order they came",
+        givenAs("work", true) == "beta,Gamma,Alpha,delta" and givenAs("work", false) == "delta,Alpha,beta,Gamma"
+        and givenAs("render", true) == "Alpha,beta,Gamma,delta" and givenAs("render", false) == "beta,Gamma,delta,Alpha"
+        and givenAs("idle", false) == "beta,Alpha,Gamma,delta", givenAs("work", true))
+    check("by name they go without regard to case, by start with the row that has none first",
+        givenAs("name", false) == "Alpha,beta,delta,Gamma" and givenAs("name", true) == "Gamma,delta,beta,Alpha"
+        and givenAs("started", false) == "Gamma,delta,beta,Alpha" and givenAs("started", true) == "Alpha,beta,delta,Gamma"
+        and given[1].label == "beta" and Report.sortedForTable(given, "work", true) ~= given, givenAs("name", false))
+
+    local tidied =Core.normalizeSettings({ columnWidths = { work = "100.7", idle = 5, active = 99999, started = -3,
         name = "x", afterName = 300 } }).columnWidths
     check("remembered column widths: none by default, whole pixels, within their limits",
         Core.normalizeSettings(nil).columnWidths.work == 0 and Core.normalizeSettings({ columnWidths = 7 }).columnWidths.idle == 0
@@ -525,8 +678,8 @@ local function checkPagesAndShares(check)
         CONFIG.DIALOG_WIDTH == 580 and CONFIG.DIALOG_MIN_HEIGHT == 660
         and CONFIG.DIALOG_WIDTH + CONFIG.DIALOG_MAX_EXTRA_WIDTH == 1200
         and CONFIG.COLUMN_WIDTH == CONFIG.DIALOG_WIDTH - 2 * CONFIG.DIALOG_PADDING)
-    check("a cell's alignment stays untouched until it has been seen to work in Resolve",
-        CONFIG.ALIGN_HOURS == false)
+    check("the settings no longer name an alignment for the hours: every cell stays at the left of its column",
+        CONFIG.ALIGN_HOURS == nil and CONFIG.REPORT_TIME_LENGTH == nil)
 
     for _, name in ipairs(exported and exported.files or {}) do
         os.remove(utils.joinPath(exportDir, name))
@@ -1215,8 +1368,9 @@ local function runSelfTest()
         byProject.rows[2].children[1].label)
 
     local byDay = Report.reportView(report, "day")
-    check("by day: newest first, projects underneath", #byDay.rows == 2 and byDay.rows[1].key == "2026-03-11"
-        and byDay.rows[1].label:match("^%a+ 11 %a+ 2026$") ~= nil and #byDay.rows[2].children == 1
+    check("by day: newest first, named so that the names sort by the day, projects underneath",
+        #byDay.rows == 2 and byDay.rows[1].key == "2026-03-11"
+        and byDay.rows[1].label:match("^2026%-03%-11  %a+$") ~= nil and #byDay.rows[2].children == 1
         and byDay.rows[2].children[1].label == "Acme, Spring", byDay.rows[1].label)
 
     local byPage = Report.reportView(report, "page")

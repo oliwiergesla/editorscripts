@@ -201,15 +201,65 @@ local function dotStyle(color, filled)
         filled and color or "transparent", color)
 end
 
--- A table cell: "3h 12m", "45m", "<1m", or a dash for nothing
-local function cellDuration(seconds)
+-- How large a time is, by how it is written: 0 for nothing (a dash), 1 for
+-- under ten minutes ("<1m", "5m"), 2 for under an hour ("45m"), then one
+-- more for every digit of its hours ("3h 12m" is 3, "10h 26m" is 4).
+local TIME_LEVELS = 6   -- the level of "9999h 59m": what a time is padded up to when no column is named
+local function timeLevel(seconds)
     seconds = seconds or 0
     if seconds <= 0 then
-        return Core.GLYPHS.DASH
-    elseif seconds < 60 then
-        return "<1m"
+        return 0
     end
-    return Core.formatDuration(seconds)
+    local minutes = math.floor(seconds / 60)
+    if minutes < 10 then
+        return 1
+    elseif minutes < 60 then
+        return 2
+    end
+    return 2 + #tostring(math.floor(minutes / 60))
+end
+
+-- A table cell: "3h 12m", "45m", "<1m", or a dash for nothing.
+-- The table sorts itself by the TEXT of its cells, and as text "10h 26m"
+-- comes before "9h 05m". So a time gets padding in front, one for every
+-- level it is short of the largest time in its column (top, see
+-- timeTops): a padding comes before every digit, which puts a smaller
+-- time before a larger one. Times of one level are of one length, or a
+-- "<" against a digit, and sort as they read.
+-- The padding is in front, where it pushes the text to the right, and a
+-- cell cannot be set at the right of its column to hide that (the table
+-- takes `TextAlignment` and changes nothing). Hence as little of it as
+-- sorts, and as thin as there is (Core.GLYPHS.TIME_PAD).
+local function cellDuration(seconds, top)
+    seconds = seconds or 0
+    local text = Core.GLYPHS.DASH
+    if seconds >= 60 then
+        text = Core.formatDuration(seconds)
+    elseif seconds > 0 then
+        text = "<1m"
+    end
+    return string.rep(Core.GLYPHS.TIME_PAD, math.max(0, (top or TIME_LEVELS) - timeLevel(seconds))) .. text
+end
+
+-- The largest level among the times of each column, for the rows of a
+-- table and the lines under them: what cellDuration pads up to. One for the
+-- whole column, so that a time reads the same wherever it stands in it.
+-- Returns { work, active, render, idle, away }.
+local function timeTops(rows)
+    local tops = { work = 0, active = 0, render = 0, idle = 0, away = 0 }
+    local function take(row)
+        tops.work = math.max(tops.work, timeLevel(Report.workSeconds(row.seconds)))
+        for _, state in ipairs({ "active", "render", "idle", "away" }) do
+            tops[state] = math.max(tops[state], timeLevel(row.seconds[state]))
+        end
+    end
+    for _, row in ipairs(rows) do
+        take(row)
+        for _, child in ipairs(row.children or {}) do
+            take(child)
+        end
+    end
+    return tops
 end
 
 -- The working time of a period in words, for the box of the Export dialog
@@ -1049,7 +1099,6 @@ local function dashboardPage(ui)
             Weight = 0,
             Spacing = 14,
             menuWithLabel(ui, "Group by", "GroupCombo", 100),
-            menuWithLabel(ui, "Sort by", "SortCombo", 118),
             -- What the lines under a row show. Only a grouping with details
             -- has the choice (see REPORT_GROUPS), and the menu shows only
             -- then: it is the last one so that the others stay where they
@@ -1081,12 +1130,11 @@ local function dashboardPage(ui)
         ui:Tree{
             ID = "ReportTree",
             Weight = 1,              -- the page's stretch element: the table grows with the window
-            SortingEnabled = false,  -- rows are sorted before they are added: Tree sorting compares text
+            SortingEnabled = false,  -- on once the rows are in: a click on a heading sorts (see fillReportTree)
             Font = ui:Font{ PixelSize = FONT.BODY },
             MinimumSize = {300, CONFIG.REPORT_TREE_MIN_HEIGHT},
-            -- Rows and headings of a set height, so that the script can
-            -- work out how many rows the table has room for (see
-            -- reportLayout). The heights are for the text alone: the
+            -- Rows and headings of a set height, the same on every
+            -- system. The heights are for the text alone: the
             -- padding and the border that STYLES.TREE gives a row (3 px
             -- above and below) and a heading (4 px above and below, 1 px
             -- line) come on top.
@@ -1094,9 +1142,7 @@ local function dashboardPage(ui)
                 " QTreeWidget::item { height: %dpx; } QHeaderView::section { min-height: %dpx; }",
                 CONFIG.REPORT_ROW_HEIGHT - 6, CONFIG.REPORT_HEADER_HEIGHT - 9),
             Events = {
-                ItemExpanded = true,
-                ItemCollapsed = true,           -- the empty rows under the list make room, and take it back
-                ItemClicked = true,             -- an empty row under the list lets go of the selection
+                ItemExpanded = true,            -- the lines under a row are added when it is first opened
                 ItemSelectionChanged = true,    -- the bar over the table follows what is selected
             },
         },
@@ -1171,6 +1217,12 @@ local function firstRunPage(ui, prefs)
     }
 end
 
+-- The ID of the Settings page's box for a column that can be left out of
+-- the Dashboard's table (one of Report.OPTIONAL_COLUMNS)
+local function columnCheckId(column)
+    return "Column" .. column.label .. "Check"
+end
+
 local function settingsPage(ui, prefs)
     local function minutesEdit(id, value)
         return ui:LineEdit{
@@ -1190,6 +1242,20 @@ local function settingsPage(ui, prefs)
             Weight = weight,
         }
     end
+    -- Which columns the Dashboard's table has beside the names and Work: a
+    -- box for each, with the column's heading as its text
+    local columnRow = { Weight = 0, Spacing = 12, words("Dashboard Column Visibility", 0) }
+    for _, column in ipairs(Report.OPTIONAL_COLUMNS) do
+        columnRow[#columnRow + 1] = ui:CheckBox{
+            ID = columnCheckId(column),
+            Text = column.label,
+            Checked = prefs.showColumns[column.id],
+            Font = ui:Font{ PixelSize = FONT.BODY },
+            Weight = 0,
+        }
+    end
+    columnRow[#columnRow + 1] = ui:HGap(0, 1)
+
     return {
         sectionLabel(ui, "Automatic Logging"),
 
@@ -1258,6 +1324,10 @@ local function settingsPage(ui, prefs)
             minutesEdit("HideEdit", prefs.hideUnderMinutes),
             words("minutes of work on the Dashboard", 1),
         },
+
+        ui:VGap(10),
+
+        ui:HGroup(columnRow),
 
         ui:VGap(10),
 
@@ -1385,8 +1455,8 @@ local function mainContent(ui, prefs)
     }
 end
 
--- What the script keeps in hand of the table's layout: the widths of
--- its columns, and the empty rows under its list.
+-- What the script keeps in hand of the table's layout: the widths of its
+-- columns.
 --
 -- Column widths. They follow the rule of a Finder list. Every column has a
 -- width of its own, which the user drags. A window wider than the columns
@@ -1399,42 +1469,30 @@ end
 --
 -- Nothing tells the script about a drag, so the widths are read back from
 -- the table before they are next needed. They are held by what a column
--- shows and not by where it sits, because the Started column comes and
--- goes: name, started, work, active, render, idle, away. saved holds the
--- widths the table was left with last time (prefs.columnWidths; 0 or
--- missing: the normal width).
+-- shows and not by where it sits, because columns come and go (Started
+-- with the grouping, and every one but the names and Work with the
+-- settings): name, started, work, active, render, idle, away. A column
+-- that is not there keeps its width for when it is back. saved holds the widths the table was left
+-- with last time (prefs.columnWidths; 0 or missing: the normal width).
 --
 -- The table stretches its last column to its own edge whatever the script
 -- asks, and never makes that column narrower than it was last set or
 -- dragged to. So:
 --   - while there is empty space to show, the table ends in one column
---     more, with no heading and nothing in it, which takes that space. Away
---     then has an edge of its own to drag.
---   - otherwise Away is the last column, and takes what the others leave:
---     the room a scroll bar is not using, and space too narrow for a column
---     of its own. Its own width cannot be read back then, and stays as it
---     was.
+--     more, with no heading and nothing in it, which takes that space. The
+--     last of the hours then has an edge of its own to drag.
+--   - otherwise the last of the hours is the table's last column, and takes
+--     what the others leave: the room a scroll bar is not using, and space
+--     too narrow for a column of its own. Its own width cannot be read back
+--     then, and stays as it was.
 --   - a last column dragged out past the table's edge stays out until it is
 --     given its width again. A resize does that when it finds the columns
 --     wider than the table, and every fill does.
 --
--- Empty rows. A click on the table's own blank space never reaches a
--- script, and with alternating row colors that space is striped like rows.
--- So the list ends in real empty rows, to click on to let go of a
--- selection: as many as the table has room for under the list, and one when
--- the list fills it. lines(count) says how many lines the list shows, and
--- is called again when that changes (a row opened or closed); a resize
--- refits them too. A row that is one too many is hidden, not removed, and
--- shown again when there is room for it. cleared() is for after the table
--- was emptied.
---
--- P is for the log. measure, when given, returns the table's width and
--- height in place of the table's own Size(), which is out of date while the
--- table's page is not the one in front, and for a moment after anything
--- above the table came or went; either of the two can be nil, for "ask the
--- table".
--- Returns { capture(), apply(startedShown, headings), resized(), saved(),
--- cleared(), lines(count) }.
+-- P is for the log. measure, when given, returns the table's width in place
+-- of the table's own Size(), which is out of date while the table's page is
+-- not the one in front.
+-- Returns { capture(), apply(columns, headings), resized(), saved() }.
 local function reportLayout(tree, saved, P, measure)
     local hours = CONFIG.REPORT_COLUMN_WIDTHS
     local normal = {
@@ -1448,77 +1506,27 @@ local function reportLayout(tree, saved, P, measure)
         widths[role] = kept > 0 and kept or width
     end
 
-    local layout = nil      -- what the columns show now, left to right: "name" first, "away" last
+    local layout = nil      -- what the columns show now, left to right: "name" first, then the hours
     local headings = nil    -- the headings over them
     local spare = false     -- the table ends in the empty column now
     local columnCount = nil -- how many columns the table was last given
     local keepsColumns = false
     local nameSet = nil     -- the width the name column was last given or found with
     local foundTotal = nil  -- the columns' widths together as they were last read, nil when one of them was not
-    local tableWidth = nil  -- the table's size when the columns were last set
-    local tableHeight = nil
+    local tableWidth = nil  -- the table's width when the columns were last set
     local unreadable = false
 
-    local blanks = {}       -- the empty rows under the list, top to bottom: { item, hidden }
-    local listLines = 0     -- the lines the list shows now
-    local cannotHide = false
-
-    -- The table's width and height now; the size it opens with while it
-    -- is not laid out yet
-    local function readTableSize()
-        local width, height = nil, nil
-        if measure then
-            width, height = measure()
-        end
-        if not width or not height then
+    -- The table's width now; the one it opens with while it is not laid out yet
+    local function readTableWidth()
+        local width = measure and measure() or nil
+        if not width then
             local ok, size = pcall(function() return tree:Size() end)
-            width = width or (ok and type(size) == "table" and tonumber(size[1]) or nil)
-            height = height or (ok and type(size) == "table" and tonumber(size[2]) or nil)
+            width = ok and type(size) == "table" and tonumber(size[1]) or nil
         end
         if not width or width < 300 then
             width = CONFIG.DIALOG_WIDTH - 2 * PAD
         end
-        if not height or height < CONFIG.REPORT_TREE_MIN_HEIGHT then
-            height = CONFIG.REPORT_TREE_HEIGHT
-        end
-        return width, height
-    end
-
-    -- Make the empty rows fit: what the table has room for under the list,
-    -- and never fewer than one
-    local function fitBlanks()
-        local room = math.floor((tableHeight - CONFIG.REPORT_FRAME_SIZE - CONFIG.REPORT_HEADER_HEIGHT)
-            / CONFIG.REPORT_ROW_HEIGHT)
-        local wanted = math.max(1, room - listLines)
-        for index = #blanks + 1, wanted do
-            local item = tree:NewItem()
-            tree:AddTopLevelItem(item)
-            blanks[index] = { item = item, hidden = false }
-        end
-        for index, blank in ipairs(blanks) do
-            local hide = index > wanted
-            if hide ~= blank.hidden and not cannotHide then
-                local ok, err = pcall(function() blank.item.Hidden = hide end)
-                if ok then
-                    blank.hidden = hide
-                else
-                    cannotHide = true
-                    logFromWindow(P, "the table does not hide a row (" .. tostring(err)
-                        .. "); empty rows may run on below the table's edge")
-                end
-            end
-        end
-    end
-
-    local function cleared()
-        blanks = {}
-    end
-
-    local function lines(count)
-        listLines = count
-        if tableHeight then
-            fitBlanks()
-        end
+        return width
     end
 
     -- The width a column has in the table now; nil when the table does not say
@@ -1542,8 +1550,8 @@ local function reportLayout(tree, saved, P, measure)
         if not layout then
             return
         end
-        local away = #layout - 1                    -- the column Away is in
-        local last = spare and away + 1 or away     -- the table's last column, which the table stretches
+        local final = #layout - 1                   -- the column the last of the hours is in
+        local last = spare and final + 1 or final   -- the table's last column, which the table stretches
         local found, total = {}, 0
         for column = 0, last do
             found[column] = readWidth(column)
@@ -1601,7 +1609,7 @@ local function reportLayout(tree, saved, P, measure)
         end
         local name = math.max(CONFIG.REPORT_NAME_MIN_WIDTH, math.min(widths.name, room))
         local wantSpare = room - widths.name >= CONFIG.REPORT_SPARE_MIN_WIDTH
-        local away = #layout - 1
+        local final = #layout - 1   -- the column the last of the hours is in
 
         local ending = all or wantSpare ~= spare    -- the table's last column is not the one it was
         if ending then
@@ -1609,7 +1617,7 @@ local function reportLayout(tree, saved, P, measure)
             setHeadings()
         end
         if all then
-            for column = 1, away - 1 do
+            for column = 1, final - 1 do
                 tree.ColumnWidth[column] = widths[layout[column + 1]]
             end
         end
@@ -1621,39 +1629,35 @@ local function reportLayout(tree, saved, P, measure)
         -- and when the columns were found wider than the table: it was
         -- dragged out past the edge, or the window has just become narrower
         if ending or (foundTotal and foundTotal > tableWidth - CONFIG.REPORT_FRAME_SIZE) then
-            tree.ColumnWidth[away] = widths.away
+            tree.ColumnWidth[final] = widths[layout[#layout]]
             if spare then
                 -- as narrow as the table lets a column be: it is stretched from there
-                tree.ColumnWidth[away + 1] = 1
+                tree.ColumnWidth[final + 1] = 1
             end
         end
         foundTotal = nil
     end
 
-    -- Set the table up for a fill: headings are the texts over the columns,
-    -- the names' first, then Started's when startedShown, then the five of
-    -- the hours.
-    local function apply(startedShown, labels)
-        layout = startedShown and { "name", "started", "work", "active", "render", "idle", "away" }
-            or { "name", "work", "active", "render", "idle", "away" }
+    -- Set the table up for a fill. columns says what each column shows,
+    -- left to right, the names first (see Report.tableColumns); labels are
+    -- the headings over them.
+    local function apply(columns, labels)
+        layout = columns
         headings = labels
-        tableWidth, tableHeight = readTableSize()
+        tableWidth = readTableWidth()
         foundTotal = nil
         place(true)
     end
 
     -- The window was resized: the columns follow the change in width by the
-    -- rule above, and the empty rows the change in height
+    -- rule above
     local function resized()
         if not layout then
             return
         end
         capture()   -- a column dragged since the last time stays as it was dragged
-        tableWidth, tableHeight = readTableSize()
+        tableWidth = readTableWidth()
         place(false)
-        if #blanks > 0 then
-            fitBlanks()
-        end
     end
 
     -- The widths for the preferences. A column at its normal width is saved
@@ -1668,63 +1672,37 @@ local function reportLayout(tree, saved, P, measure)
         return out
     end
 
-    return { capture = capture, apply = apply, resized = resized, saved = savedWidths,
-        cleared = cleared, lines = lines }
+    return { capture = capture, apply = apply, resized = resized, saved = savedWidths }
 end
 
--- How the table looks beyond its texts: the hours at the right of their
--- columns, the Work column standing out, idle and away held back, and a
--- line's whole name as its tip, for a name the column cuts short. P is for
--- the log.
--- A cell's alignment and the table's heading line are only touched with
--- CONFIG.ALIGN_HOURS on. They are then tried once and left alone when the
--- table does not take them: the hours stay at the left of their columns. A
--- line is written to the log before the first try of each, so that a
--- failure there names itself.
--- Returns { line(item, firstHours, isUnder, name), heading(firstHours) }.
-local function tableLook(tree, P)
+-- How the table looks beyond its texts: the Work column standing out, idle
+-- and away held back, and a line's whole name as its tip, for a name the
+-- column cuts short. P is for the log.
+-- Every cell stays at the left of its column, as its heading does: the
+-- table does not give out its heading line (tree:HeaderItem() comes back
+-- empty), and a cell's `TextAlignment` is taken without an error and moves
+-- nothing.
+-- Returns { line(item, at, isUnder, name) }.
+local function tableLook(P)
     local strong, plain, quiet = treeColor(STRONG_COLOR), treeColor(COLORS.textPrimary), treeColor(QUIET_COLOR)
-    local headingColor = treeColor(COLORS.textBody)
-    -- Right and centered in its height: Qt's flags by name, then as their number
-    local RIGHT = { { AlignRight = true, AlignVCenter = true }, 130 }
-    local alignWith, cannotAlign = nil, not CONFIG.ALIGN_HOURS
-    local cannotTip, headingTried, cannotHead = false, false, not CONFIG.ALIGN_HOURS
+    local cannotTip = false
 
-    local function alignCell(item, column)
-        if cannotAlign then
-            return
-        end
-        if alignWith then
-            pcall(function() item.TextAlignment[column] = alignWith end)
-            return
-        end
-        logFromWindow(P, "[TRY] item.TextAlignment[column], to put the hours at the right of their columns")
-        for _, value in ipairs(RIGHT) do
-            if pcall(function() item.TextAlignment[column] = value end) then
-                alignWith = value
-                logFromWindow(P, "the table took a cell's alignment as "
-                    .. (type(value) == "table" and "a table of flags" or ("the number " .. value)))
-                return
-            end
-        end
-        cannotAlign = true
-        logFromWindow(P, "the table does not align a cell; the hours stay at the left of their columns")
-    end
-
-    -- firstHours is the column Work is in; isUnder says the line sits under
-    -- a row. Call once the line has joined the table.
-    local function line(item, firstHours, isUnder, name)
+    -- at says which column shows what: at.work, at.idle and at.away, the
+    -- last two only while the table has them. isUnder says the line sits
+    -- under a row. Call once the line has joined the table.
+    local function line(item, at, isUnder, name)
         local work = isUnder and plain or strong
-        if work then
-            item.TextColor[firstHours] = work
+        if work and at.work then
+            item.TextColor[at.work] = work
         end
         if quiet then
             -- Idle and away are not working time
-            item.TextColor[firstHours + 3] = quiet
-            item.TextColor[firstHours + 4] = quiet
-        end
-        for column = firstHours, firstHours + 4 do
-            alignCell(item, column)
+            if at.idle then
+                item.TextColor[at.idle] = quiet
+            end
+            if at.away then
+                item.TextColor[at.away] = quiet
+            end
         end
         if name and not cannotTip and not pcall(function() item.ToolTip[0] = name end) then
             cannotTip = true
@@ -1732,35 +1710,7 @@ local function tableLook(tree, P)
         end
     end
 
-    -- The headings over the hours, once a fill has set them: at the right
-    -- like their cells, and Work a little brighter than the others
-    local function heading(firstHours)
-        if cannotHead then
-            return
-        end
-        if not headingTried then
-            headingTried = true
-            logFromWindow(P, "[TRY] tree:HeaderItem(), to align the headings over the hours")
-        end
-        local ok, err = pcall(function()
-            local item = tree:HeaderItem()
-            if alignWith then
-                for column = firstHours, firstHours + 4 do
-                    item.TextAlignment[column] = alignWith
-                end
-            end
-            if headingColor then
-                item.TextColor[firstHours] = headingColor
-            end
-        end)
-        if not ok then
-            cannotHead = true
-            logFromWindow(P, "the table does not give its heading line (" .. tostring(err)
-                .. "); the headings stay as they are")
-        end
-    end
-
-    return { line = line, heading = heading }
+    return { line = line }
 end
 
 -- The Dashboard above its table: the days of the period between the two
@@ -2080,71 +2030,48 @@ local function wireRowActions(d)
     local deleteButton = dialog:Find("DeleteButton")
     local mergeButton = dialog:Find("MergeButton")
 
-    local BLANK = {}    -- stands for one of the empty rows under the list
+    local BLANK = {}    -- stands for a line without a name, which is none of the list's
 
-    -- The row a top-level line of the table stands for and its position;
-    -- BLANK for an empty row under the list; nil for a line underneath a
-    -- row. Raises when the line cannot be placed.
-    local function rowOfItem(item)
-        local index = tonumber(tree:IndexOfTopLevelItem(item))
-        if not index then
-            error("the table gave no position for a line", 0)
-        end
-        if index < 0 then
-            return nil, nil
-        end
-        local rows = d.rows()
-        if index >= #rows then
-            return BLANK, nil
-        end
-        local row = rows[index + 1]  -- the table counts from 0
-        if tostring(item.Text[0]) ~= row.label then
-            error("a line is not the row the table says it is", 0)
-        end
-        return row, index + 1
+    -- The numbers a line of the table carries (see addReportLine): its
+    -- row's, and for a line under a row its own among that row's. nil, nil
+    -- for a line that carries none.
+    local function lineNumbers(item)
+        local rowIndex, childIndex = tostring(item:GetData(0, "UserRole")):match("^(%d+)/?(%d*)$")
+        return tonumber(rowIndex), tonumber(childIndex)
     end
 
     -- One selected line as { row, rowIndex, child, childIndex }; child is
-    -- nil for a project; BLANK for an empty row. A timeline is told from a
-    -- project by where it sits and never by its name: a timeline is often
-    -- named like its project.
+    -- nil for a project. The table sorts its lines itself, so a line is
+    -- known by the numbers it carries and never by where it sits. Its name
+    -- has to be that of the row, or of the line under it, that the numbers
+    -- lead to. Raises when the line cannot be placed.
     local function placeItem(item)
-        local row, rowIndex = rowOfItem(item)
-        if row == BLANK then
-            return BLANK
-        elseif row then
+        local rowIndex, childIndex = lineNumbers(item)
+        local row = rowIndex and d.rows()[rowIndex]
+        if not row then
+            error("a line does not say which row it is", 0)
+        end
+        local label = tostring(item.Text[0])
+        if not childIndex then
+            if label ~= row.label then
+                error("a line is not the row it says it is", 0)
+            end
             return { row = row, rowIndex = rowIndex }
         end
-        local parent = item:Parent()
-        if not parent then
-            error("a line has no row above it", 0)
-        end
-        row, rowIndex = rowOfItem(parent)
-        if not row or row == BLANK then
-            error("a line sits deeper than a timeline", 0)
-        end
-        local label, child, childIndex = tostring(item.Text[0]), nil, nil
-        for index, candidate in ipairs(row.children) do
-            if candidate.label == label then
-                if child then
-                    error("two timelines of one project share a name", 0)
-                end
-                child, childIndex = candidate, index
-            end
-        end
-        if not child then
-            error("a timeline is not under its project", 0)
+        local child = row.children[childIndex]
+        if not child or child.label ~= label then
+            error("a line is not the line under its row that it says it is", 0)
         end
         return { row = row, rowIndex = rowIndex, child = child, childIndex = childIndex }
     end
 
-    -- The same without asking the table where a line sits: by its name,
+    -- The same without the numbers a line carries: by its name,
     -- and where several lines carry that name, by which of them the selected
     -- line is. Raises when that leaves no line, or more than one.
     local function placeItemByName(item)
         local text, matches = item.Text[0], {}
         if text == nil or tostring(text) == "" then
-            return BLANK    -- only the empty rows have no name
+            return BLANK
         end
         local label = tostring(text)
         local rows, lines = d.rows()
@@ -2195,8 +2122,8 @@ local function wireRowActions(d)
         return items
     end
 
-    -- Where each selected line sits, the empty rows left out: asked of the
-    -- table first, worked out from the names when the table cannot say.
+    -- Which row or line under a row each selected line is: by the numbers
+    -- it carries first, worked out from the names when it gives none.
     -- One line that cannot be placed for certain stops everything, because
     -- a guess here would change the wrong time. Returns the places, or nil
     -- and why.
@@ -2220,7 +2147,7 @@ local function wireRowActions(d)
                 placed[#placed + 1] = place
             end
         end
-        logFromWindow(d.P, string.format("lines placed: %d by position, %d by name", byPosition, byName))
+        logFromWindow(d.P, string.format("lines placed: %d by number, %d by name", byPosition, byName))
         return placed, nil
     end
 
@@ -2233,28 +2160,27 @@ local function wireRowActions(d)
     -- What is selected, for the bar over the table: how many projects, how
     -- many lines under a project (timelines, or pages when the Show menu has
     -- put those there), and how many rows that stand for several projects.
-    -- An empty row that a range swept up is let go of again.
+    -- A line that is none of the list's is let go of again.
     local function countSelected()
         local rows = d.rows()
         local counts = { projects = 0, timelines = 0, pages = 0, other = 0, lines = 0 }
         for _, item in ipairs(selectedItems() or {}) do
-            local ok, index = pcall(function() return tonumber(tree:IndexOfTopLevelItem(item)) end)
-            if ok and index and index >= 0 then
-                local row = rows[index + 1]
-                if not row then
-                    pcall(function() item.Selected = false end)
-                elseif row.key ~= nil then
-                    counts.projects = counts.projects + 1
-                else
-                    counts.other = counts.other + 1
-                end
-            elseif ok and index then
-                -- a line underneath a row
+            local ok, rowIndex, childIndex = pcall(lineNumbers, item)
+            local row = ok and rowIndex and rows[rowIndex] or nil
+            if not ok then
+                counts.other = counts.other + 1     -- the line would not say: nothing is done with it
+            elseif not row then
+                pcall(function() item.Selected = false end)
+            elseif childIndex then
                 if d.shown.detail == "page" then
                     counts.pages = counts.pages + 1
                 else
                     counts.timelines = counts.timelines + 1
                 end
+            elseif row.key ~= nil then
+                counts.projects = counts.projects + 1
+            else
+                counts.other = counts.other + 1
             end
         end
         counts.lines = counts.projects + counts.timelines + counts.pages + counts.other
@@ -2438,23 +2364,11 @@ local function wireRowActions(d)
     -- A click on the window itself (its background or its plain text) lets
     -- go of the selected rows. Clicks on rows, buttons and menus are taken
     -- by those and never get here, and neither is a click on the table's
-    -- own blank space, which is why the list ends in empty rows.
+    -- own blank space: there Clear in the bar over the table lets go, or a
+    -- Command-click on the line.
     function dialog.On.TimeTrackerDialog.MousePress(ev)
         clearSelection()
         updateBar()
-    end
-
-    -- A click on one of the empty rows under the list lets go as well
-    function dialog.On.ReportTree.ItemClicked(ev)
-        if not ev.item then
-            return
-        end
-        local ok, index = pcall(function() return tonumber(tree:IndexOfTopLevelItem(ev.item)) end)
-        local rows = d.rows()
-        if ok and index and index >= #rows then
-            clearSelection()
-            updateBar()
-        end
     end
 
     function dialog.On.ReportTree.ItemSelectionChanged(ev)
@@ -2531,7 +2445,6 @@ local function runDialog(ctx, P)
     local statusText = dialog:Find("StatusText")
     local unitCombo = dialog:Find("UnitCombo")
     local groupCombo = dialog:Find("GroupCombo")
-    local sortCombo = dialog:Find("SortCombo")
     local detailCombo = dialog:Find("DetailCombo")
     local detailGroup = dialog:Find("DetailGroup")
     local reportTree = dialog:Find("ReportTree")
@@ -2543,6 +2456,10 @@ local function runDialog(ctx, P)
     local idleEdit = dialog:Find("IdleEdit")
     local focusCheck = dialog:Find("FocusCheck")
     local hideEdit = dialog:Find("HideEdit")
+    local columnChecks = {}     -- the boxes for the table's columns, by the column's ID
+    for _, column in ipairs(Report.OPTIONAL_COLUMNS) do
+        columnChecks[column.id] = dialog:Find(columnCheckId(column))
+    end
     local folderCard = dialog:Find("FolderCard")
 
     for _, unit in ipairs(Report.PERIOD_UNITS) do
@@ -2568,19 +2485,45 @@ local function runDialog(ctx, P)
         return Report.REPORT_GROUPS[(tonumber(groupCombo.CurrentIndex) or 0) + 1] or Report.REPORT_GROUPS[1]
     end
 
-    -- Each grouping keeps its own sort: the one last used with it, or its default
-    local function sortFor(groupId)
-        local saved = prefs.reportSort[groupId]
-        return Report.indexOfId(Report.REPORT_SORTS, saved) and saved or Report.DEFAULT_SORT[groupId]
-    end
+    -- How the table is sorted. A click on a heading sorts it, which is the
+    -- table's own doing: the script is not told, and asks the table before
+    -- it fills it again and before it saves. The table says which column.
+    -- Which way round shows by where the marker sits, a hidden line with
+    -- nothing in it: the table puts it first when the smallest comes
+    -- first, and after other lines when the largest does. Each grouping
+    -- keeps its own sort (prefs.reportSort, see Report.tableSort).
+    local sorting = {
+        group = nil,        -- the grouping the table is filled for
+        column = nil,       -- what the sorted column shows: "work", "name", ...
+        descending = false,
+        roles = {},         -- what the table's columns show, left to right
+        at = {},            -- ...and the column each of those is in, counted from 0
+        marker = nil,       -- the hidden line
+        rows = 0,           -- how many rows the table holds
+        showsMarker = false,
+        paintsAnyway = false,   -- painting could not be held back during a fill (logged once)
+        tops = {},          -- the largest time of each hours column, which its cells are padded up to (see timeTops)
+    }
 
-    for _, sort in ipairs(Report.REPORT_SORTS) do
-        sortCombo:AddItem(sort.label)
-    end
-    sortCombo.CurrentIndex = Report.indexOfId(Report.REPORT_SORTS, sortFor(selectedGroup().id)) - 1
-
-    local function selectedSort()
-        return Report.REPORT_SORTS[(tonumber(sortCombo.CurrentIndex) or 0) + 1] or Report.REPORT_SORTS[1]
+    -- Ask the table how it is sorted now, and keep that as its grouping's own
+    local function rememberSort()
+        if not sorting.group then
+            return
+        end
+        local ok, column = pcall(function() return tonumber(reportTree:SortColumn()) end)
+        local role = ok and column and sorting.roles[column + 1] or nil
+        if role then    -- none for the empty column a wide table ends in
+            sorting.column = role
+            if sorting.marker and sorting.rows > 0 then
+                local found, index = pcall(function()
+                    return tonumber(reportTree:IndexOfTopLevelItem(sorting.marker))
+                end)
+                if found and index and index >= 0 then
+                    sorting.descending = index > 0
+                end
+            end
+        end
+        prefs.reportSort[sorting.group] = Report.tableSortText(sorting.column, sorting.descending)
     end
 
     -- The Show menu: what the lines under a row show, for a grouping that
@@ -2619,9 +2562,12 @@ local function runDialog(ctx, P)
         if hide and hide >= 0 and hide <= CONFIG.MAX_HIDE_MINUTES then
             prefs.hideUnderMinutes = math.floor(hide)
         end
+        for id, box in pairs(columnChecks) do
+            prefs.showColumns[id] = box.Checked and true or false
+        end
         prefs.reportUnit = selectedUnit().id
         prefs.reportGroup = selectedGroup().id
-        prefs.reportSort[prefs.reportGroup] = selectedSort().id
+        rememberSort()
         local detail = selectedDetail()
         if detail then
             prefs.reportDetail = detail.id
@@ -2633,44 +2579,24 @@ local function runDialog(ctx, P)
     -- Dashboard
     -- ------------------------------------------------------------------
 
-    local startedShown = false  -- the table has its Started column now
-
     -- The column widths: the ones the table was left with last time, and
-    -- from here on whatever the user drags them to. The name column takes
-    -- what the others leave of the table's width, which follows the window.
-    -- And the empty rows under the list, which fill what room the list
-    -- leaves in the table.
+    -- from here on whatever the user drags them to (see reportLayout).
     --
-    -- Sizes are worked out from the window's content, the one element whose
+    -- Widths are worked out from the window's content, the one element whose
     -- size is right at all times. The table's own is not: it is out of date
-    -- while another page is in front, and for a moment after the banner
-    -- above it came or went. aroundTable is what the window has above and
-    -- below the table while the banner is hidden, measured once the pages
-    -- are sized (see below); bannerKind says whether the banner shows.
+    -- while another page is in front.
     local content = dialog:Find("DialogContent")
-    local aroundTable = nil
     local bannerKind = nil      -- the alert the banner shows now, nil while it is hidden
-    local function contentSize()
+    local function pageWidth()
         local ok, size = pcall(function() return content:Size() end)
         local width = ok and type(size) == "table" and tonumber(size[1]) or nil
-        local height = ok and type(size) == "table" and tonumber(size[2]) or nil
         if not width or width < CONFIG.DIALOG_WIDTH then
             width = CONFIG.DIALOG_WIDTH     -- not sized yet: the width it opens with
         end
-        return width, height
+        return width - 2 * PAD
     end
-    local function pageWidth()
-        return (contentSize()) - 2 * PAD
-    end
-    local function tableSize()
-        local width, height = contentSize()
-        if not aroundTable or not height then
-            return width - 2 * PAD, nil
-        end
-        return width - 2 * PAD, height - aroundTable - (bannerKind and (BANNER_HEIGHT + PAD) or 0)
-    end
-    local layout = reportLayout(reportTree, prefs.columnWidths, P, tableSize)
-    local look = tableLook(reportTree, P)
+    local layout = reportLayout(reportTree, prefs.columnWidths, P, pageWidth)
+    local look = tableLook(P)
     local summary = summaryView(dialog, pageWidth)
     reportTree.AlternatingRowColors = true
     -- In this mode a click on the table's empty area clears the selection,
@@ -2683,7 +2609,7 @@ local function runDialog(ctx, P)
     -- toDay are the days the report was read for (nil, nil: all). detail is
     -- what the lines under a row show, nil for a grouping without the
     -- choice.
-    local shown = { unit = nil, anchor = nil, group = nil, sort = nil, detail = nil, report = nil, startDays = nil,
+    local shown = { unit = nil, anchor = nil, group = nil, detail = nil, report = nil, startDays = nil,
         fromDay = nil, toDay = nil }
 
     -- The Show menu and its label are there only for a grouping that has
@@ -2697,8 +2623,10 @@ local function runDialog(ctx, P)
             dialog:RecalcLayout()
         end
     end
-    -- The rows the table was last filled with, in the order of its top-level
-    -- lines: what a selected line is traced back to when time is deleted.
+    -- The rows the table was last filled with, by the number each of their
+    -- lines carries: what a selected line is traced back to when time is
+    -- deleted. The table sorts the lines itself, so their order there is
+    -- not this one.
     -- shownLines holds the lines themselves the same way, one
     -- { item, children = { [position among the row's children] = item } }
     -- per row, with only the lines that are in the table.
@@ -2709,117 +2637,150 @@ local function runDialog(ctx, P)
     -- trip to Resolve. The table therefore starts with as little as it can:
     -- each row gets only the first line underneath it, enough to make it
     -- openable, and the rest are added when the row is opened.
-    local unopened = {}  -- row label -> { item, children } still waiting to be added
-    -- The rows that are open now, for the empty rows under the list:
-    -- children[row label] is the number of lines under a row, rows[row
-    -- label] is set while it is open, lines adds up the lines that shows
-    local open = { children = {}, rows = {}, lines = 0 }
+    local unopened = {}  -- row label -> { item, children, held, rowIndex } still waiting to be added
 
-    -- Text goes on before the line joins the tree, its look after
-    local function addReportLine(row, parent)
+    -- Text goes on before the line joins the tree, its look after. id is
+    -- what the line is known by once the table has sorted it: the number
+    -- of its row, and for a line under a row that number, a slash and its
+    -- own among the row's (see wireRowActions).
+    local function addReportLine(row, parent, id)
         local item = reportTree:NewItem()
-        local column = 1    -- the first of the five hours columns
-        item.Text[0] = row.label
-        if startedShown then
-            -- The day a project was started; the lines underneath have none
-            item.Text[1] = (not parent and row.started) and Report.shortDayLabel(row.started) or ""
-            column = 2
+        for index, role in ipairs(sorting.roles) do
+            local text
+            if role == "name" then
+                text = row.label
+            elseif role == "started" then
+                -- The day a project was started, as 2026-11-03: a text that
+                -- sorts by the day. The lines underneath have none.
+                text = (not parent and row.started) or ""
+            elseif role == "work" then
+                text = cellDuration(Report.workSeconds(row.seconds), sorting.tops.work)
+            else
+                text = cellDuration(row.seconds[role], sorting.tops[role])
+            end
+            item.Text[index - 1] = text
         end
-        item.Text[column] = cellDuration(Report.workSeconds(row.seconds))
-        item.Text[column + 1] = cellDuration(row.seconds.active)
-        item.Text[column + 2] = cellDuration(row.seconds.render)
-        item.Text[column + 3] = cellDuration(row.seconds.idle)
-        item.Text[column + 4] = cellDuration(row.seconds.away)
+        item:SetData(0, "UserRole", id)
         if parent then
             parent:AddChild(item)
         else
             reportTree:AddTopLevelItem(item)
         end
-        look.line(item, column, parent ~= nil, row.label)
+        look.line(item, sorting.at, parent ~= nil, row.label)
         return item
     end
 
-    -- withStarted adds the Started column after the names. Returns the
-    -- number of lines added.
-    local function fillReportTree(view, group, withStarted)
-        layout.capture()    -- before the table is emptied: a column the user dragged keeps its width
+    -- Empty the table and put the view's rows in it, sorted the way
+    -- `sorting` says. columns and headings are the table's, see
+    -- Report.tableColumns. Returns the number of lines added.
+    local function putReportLines(view, group, columns, headings)
+        -- Off while the lines go in, or the table sorts again for each of them
+        reportTree.SortingEnabled = false
         reportTree:Clear()
-        layout.cleared()
-        startedShown = withStarted and true or false
-        local labels = { group.label, "Work", "Active", "Render", "Idle", "Away" }
-        if startedShown then
-            table.insert(labels, 2, "Started")
+        sorting.roles, sorting.at = columns, {}
+        for index, role in ipairs(columns) do
+            sorting.at[role] = index - 1
         end
-        layout.apply(startedShown, labels)
+        layout.apply(columns, headings)
 
+        -- The marker goes in first: among lines with nothing in the sorted
+        -- column it then stays the first
+        sorting.marker = nil
+        if not sorting.showsMarker then
+            local marker = reportTree:NewItem()
+            reportTree:AddTopLevelItem(marker)
+            if pcall(function() marker.Hidden = true end) then
+                sorting.marker = marker
+            else
+                sorting.showsMarker = true
+                logFromWindow(P, "the table does not hide a line: one empty line stays in it, and the way "
+                    .. "round a sort was left is not remembered")
+            end
+        end
+
+        -- The rows go in already in the table's order: sorting them then
+        -- moves nothing
         unopened = {}
-        open = { children = {}, rows = {}, lines = 0 }
-        shownRows, shownLines = Report.foldRows(view.rows, CONFIG.REPORT_MAX_ROWS, group.rest), {}
+        shownRows, shownLines = Report.sortedForTable(Report.foldRows(view.rows, CONFIG.REPORT_MAX_ROWS, group.rest),
+            sorting.column, sorting.descending, cellDuration), {}
+        sorting.tops = timeTops(shownRows)
         local lines = 0
         for rowIndex, row in ipairs(shownRows) do
-            local item = addReportLine(row, nil)
+            local item = addReportLine(row, nil, tostring(rowIndex))
             local held = { item = item, children = {} }
             shownLines[rowIndex] = held
             lines = lines + 1
             if row.children[1] then
-                held.children[1] = addReportLine(row.children[1], item)
+                held.children[1] = addReportLine(row.children[1], item, rowIndex .. "/1")
                 lines = lines + 1
             end
             if #row.children > 1 then
-                unopened[row.label] = { item = item, children = row.children, held = held.children }
-            end
-            if #row.children > 0 then
-                open.children[row.label] = #row.children
+                unopened[row.label] = { item = item, children = row.children, held = held.children, rowIndex = rowIndex }
             end
         end
-        -- After the rows: how a cell is aligned is found out on the first of them
-        look.heading(startedShown and 2 or 1)
-        -- Empty rows under the list, to click on to let go of the selection:
-        -- a click on the table's own blank space never reaches the script.
-        -- Every row is closed now, so the list shows one line per row.
-        layout.lines(#shownRows)
+        sorting.rows = #shownRows
+
+        -- From here the table keeps itself sorted, and a click on a heading
+        -- sorts it. Switched on, it sorts by the heading it was last sorted
+        -- by, which can be another grouping's: so it is told the sort
+        -- before as well as after.
+        local column = sorting.at[sorting.column] or 0
+        local order = sorting.descending and "DescendingOrder" or "AscendingOrder"
+        reportTree:SortByColumn(column, order)
+        reportTree.SortingEnabled = true
+        reportTree:SortByColumn(column, order)
+        return lines
+    end
+
+    -- The table has the columns the settings ask for, Started among them
+    -- only withStarted. Returns the number of lines added.
+    local function fillReportTree(view, group, withStarted)
+        layout.capture()    -- before the table is emptied: a column the user dragged keeps its width
+        rememberSort()      -- ...and a heading the user clicked stays the sort
+        local columns, headings = Report.tableColumns(group.label, withStarted, prefs.showColumns)
+        -- The grouping's own sort, which for the grouping the table is in
+        -- is the one just remembered. A sort by a column that has left the
+        -- table gives way to the one the grouping opens with.
+        sorting.group = group.id
+        sorting.column, sorting.descending = Report.tableSort(prefs.reportSort[group.id], group.id, columns)
+        -- The table is not painted until it is whole again. Its lines go in
+        -- one at a time, each a round trip, and it would show every step:
+        -- empty, filling up, then sorted. It is painted again whatever
+        -- happens in between, or it would stay as it was for good.
+        if not pcall(function() reportTree.UpdatesEnabled = false end) and not sorting.paintsAnyway then
+            sorting.paintsAnyway = true
+            logFromWindow(P, "the table cannot be kept from painting while it is filled")
+        end
+        local ok, lines = pcall(putReportLines, view, group, columns, headings)
+        pcall(function() reportTree.UpdatesEnabled = true end)
+        if not ok then
+            error(lines, 0)
+        end
         return lines
     end
 
     -- A row is opened: the first time, the lines that were left out are
-    -- added. The lines under it take their room from the empty rows.
+    -- added, and the table sorts them in
     function dialog.On.ReportTree.ItemExpanded(ev)
         local label = ev.item and tostring(ev.item.Text[0])
-        if not label then
-            return
-        end
-        local waiting = unopened[label]
+        local waiting = label and unopened[label]
         if waiting then
             unopened[label] = nil
             for index = 2, #waiting.children do
-                waiting.held[index] = addReportLine(waiting.children[index], waiting.item)
+                waiting.held[index] = addReportLine(waiting.children[index], waiting.item,
+                    waiting.rowIndex .. "/" .. index)
             end
-        end
-        if open.children[label] and not open.rows[label] then
-            open.rows[label] = true
-            open.lines = open.lines + open.children[label]
-            layout.lines(#shownRows + open.lines)
-        end
-    end
-
-    -- A row is closed: the empty rows take the room back
-    function dialog.On.ReportTree.ItemCollapsed(ev)
-        local label = ev.item and tostring(ev.item.Text[0])
-        if label and open.rows[label] then
-            open.rows[label] = nil
-            open.lines = open.lines - open.children[label]
-            layout.lines(#shownRows + open.lines)
         end
     end
 
     -- The window was resized: the table's columns and the bar follow its
-    -- width, and extra height goes to empty rows
+    -- width
     function dialog.On.TimeTrackerDialog.Resize(ev)
         layout.resized()
         summary.resized()
     end
 
-    -- Fill the Dashboard for the period, grouping and sort chosen. reload
+    -- Fill the Dashboard for the period and grouping chosen. reload
     -- reads the daily files again; without it the report in memory is
     -- regrouped.
     local function showReport(reload)
@@ -2842,30 +2803,35 @@ local function runDialog(ctx, P)
 
         -- Small projects leave the table; the total stays the whole period
         local report = shown.report
-        local sort = selectedSort()
         local visible, hidden = Report.hideSmallProjects(report, prefs.hideUnderMinutes * 60)
-        -- Newest and oldest go by the day a project was started, which can
-        -- lie before the period shown: one more pass, over every daily file
-        local byStart = group.id == "project" and (sort.id == "newest" or sort.id == "oldest")
-        if byStart and (wasRead or not shown.startDays) then
+        -- Projects have a Started column, unless the settings leave it
+        -- out: the day a project was first worked on, which can lie before
+        -- the period shown. That is one more pass, over every daily file,
+        -- made once and again after the logs changed; a project that is
+        -- new since then shows its first day in the period.
+        local withStarted = group.id == "project" and prefs.showColumns.started
+        if withStarted and not shown.startDays then
             shown.startDays = Report.projectStartDays(Core.logDir(prefs))
         end
         local detail = selectedDetail()
         showDetailMenu(detail ~= nil)
-        local view = Report.reportView(visible, group.id, sort.id, byStart and shown.startDays or nil, detail and detail.id)
-        local lines = fillReportTree(view, group, byStart)
+        -- In the order the grouping opens with, which says what a long list
+        -- keeps (see foldRows); the table sorts what it is given
+        local view = Report.reportView(visible, group.id, nil, withStarted and shown.startDays or nil,
+            detail and detail.id)
+        local lines = fillReportTree(view, group, withStarted)
         shown.unit, shown.anchor = unit.id, anchor
-        shown.group, shown.sort, shown.detail = group.id, sort.id, detail and detail.id
+        shown.group, shown.detail = group.id, detail and detail.id
         if rowActions then
             rowActions.listChanged()
         end
         summary.show({ report = report, hidden = hidden, hideMinutes = prefs.hideUnderMinutes,
             unit = unit.id, fromDay = shown.fromDay, toDay = shown.toDay })
 
-        print(string.format("Dashboard: %s (%s) by %s%s, %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
+        print(string.format("Dashboard: %s (%s) by %s%s, sorted %s. %d day(s), %d row(s)%s; %d line(s) shown in %.0f ms%s",
             unit.label, shown.fromDay and (shown.fromDay .. " to " .. shown.toDay) or "every day",
             group.label:lower(), detail and (" with " .. detail.label:lower()) or "",
-            sort.label:lower(), report.days, report.rows,
+            Report.tableSortText(sorting.column, sorting.descending), report.days, report.rows,
             wasRead and string.format(" read in %.0f ms", (readDone - started) * 1000) or "",
             lines, (Core.clockNow() - readDone) * 1000,
             hidden.projects > 0 and string.format("; %d project(s) hidden", hidden.projects) or ""))
@@ -2902,17 +2868,7 @@ local function runDialog(ctx, P)
     function dialog.On.GroupCombo.CurrentIndexChanged(ev)
         local group = selectedGroup()
         if group.id ~= shown.group then
-            -- The Sort menu moves to this grouping's own choice. That change
-            -- echoes as an event, which finds the sort already shown.
-            sortCombo.CurrentIndex = Report.indexOfId(Report.REPORT_SORTS, sortFor(group.id)) - 1
-            showReport(false)
-            collectAndSave()
-        end
-    end
-
-    function dialog.On.SortCombo.CurrentIndexChanged(ev)
-        if selectedSort().id ~= shown.sort then
-            showReport(false)
+            showReport(false)   -- sorted the way this grouping was left
             collectAndSave()
         end
     end
@@ -2957,7 +2913,6 @@ local function runDialog(ctx, P)
             end
             banner.Hidden = not wanted
             dialog:RecalcLayout()
-            layout.resized()    -- the table is lower or higher now: the empty rows under its list follow
         end
     end
 
@@ -3164,6 +3119,9 @@ local function runDialog(ctx, P)
     function dialog.On.IdleEdit.TextChanged(ev) collectAndSave() end
     function dialog.On.FocusCheck.Clicked(ev) collectAndSave() end
     function dialog.On.HideEdit.TextChanged(ev) collectAndSave() end  -- the Dashboard applies it on its next visit
+    for _, column in ipairs(Report.OPTIONAL_COLUMNS) do     -- ...and the table's columns as well
+        dialog.On[columnCheckId(column)].Clicked = function(ev) collectAndSave() end
+    end
 
     function dialog.On.ChooseButton.Clicked(ev)
         utils.runWithDialogBusy(dialog, chooseFolder)
@@ -3220,16 +3178,6 @@ local function runDialog(ctx, P)
         onShow = refreshPage,
     })
     utils.prewarmDialogSections(dialog, { banner, selectionBar })  -- hidden until now: laid out once before they can show
-    -- What the window has around the table: the Dashboard is in front, laid
-    -- out and without its banner, so the table's own size is right just now
-    do
-        local _, height = contentSize()
-        local ok, size = pcall(function() return reportTree:Size() end)
-        local tableHeight = ok and type(size) == "table" and tonumber(size[2]) or nil
-        if height and tableHeight and tableHeight >= CONFIG.REPORT_TREE_MIN_HEIGHT and height > tableHeight then
-            aroundTable = height - tableHeight
-        end
-    end
     -- Marks the Dashboard button, shows the banner when there is an alert,
     -- and fills the Dashboard or puts the first-run page in front
     goTo(false)
@@ -3246,9 +3194,8 @@ local function runDialog(ctx, P)
         local ok, size = pcall(function() return element:Size() end)
         return (ok and type(size) == "table") and (tostring(size[1]) .. " x " .. tostring(size[2])) or "unreadable"
     end
-    logFromWindow(P, string.format("window opened: content %s (smallest height %s), with its frame %s, table %s, "
-        .. "%s px around the table",
-        sizeText(content), tostring(pageSwitch.height), sizeText(dialog), sizeText(reportTree), tostring(aroundTable)))
+    logFromWindow(P, string.format("window opened: content %s (smallest height %s), with its frame %s, table %s",
+        sizeText(content), tostring(pageSwitch.height), sizeText(dialog), sizeText(reportTree)))
 
     dispatcher:RunLoop()
     dialog:Hide()
@@ -3280,4 +3227,6 @@ return {
     mergeWarningText = mergeWarningText,
     mergePlaced = mergePlaced,
     reportLayout = reportLayout,
+    cellDuration = cellDuration,
+    timeTops = timeTops,
 }

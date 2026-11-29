@@ -55,12 +55,6 @@ local CONFIG = {
     REPORT_HEADER_HEIGHT = 26,      -- ...and of its headings
     REPORT_FRAME_SIZE = 2,          -- ...and what its border takes of its height, and of its width
     BREAKDOWN_PAGES = 3,            -- Dashboard: pages named in the bar under the total before the rest is "Other"
-    -- Dashboard: put the hours at the right of their columns, and the
-    -- headings with them. Off until a cell's alignment and the table's
-    -- heading line have been seen to work in Resolve: neither has run there
-    -- yet, and a table call that had not (a cell's font) once took Resolve
-    -- down. With it off the hours stay at the left, as they always were.
-    ALIGN_HOURS = false,
 
     POLL_S = 5,                     -- logger sample interval
     STOP_CHECK_S = 0.1,             -- between samples the logger looks for a stop or a pause this often
@@ -104,6 +98,11 @@ local GLYPHS = {
     DASH = "\226\128\147",      -- an en dash: between two days, and for nothing in a cell of the table
     PREVIOUS = "\226\128\185",  -- a single left angle quote: the arrow to the period before
     NEXT = "\226\128\186",      -- ...and to the period after
+    -- What goes in front of a time in the table to make it sort (see
+    -- cellDuration in dialog.lua). It has to count when texts are compared
+    -- and should not be seen: a hair space, the thinnest space there is,
+    -- where it is known to count (macOS), a plain space elsewhere.
+    TIME_PAD = utils.IS_MACOS and "\226\128\138" or " ",
 }
 
 local SETTINGS_KEY = "timeTracker"
@@ -832,6 +831,7 @@ local function normalizeSettings(raw)
     end
     local sorts = type(raw.reportSort) == "table" and raw.reportSort or {}
     local widths = type(raw.columnWidths) == "table" and raw.columnWidths or {}
+    local columns = type(raw.showColumns) == "table" and raw.showColumns or {}
     local function columnWidth(value)
         local width = pixels(value)
         if width == 0 then
@@ -847,6 +847,11 @@ local function normalizeSettings(raw)
         reportGroup = text(raw.reportGroup),
         reportDetail = text(raw.reportDetail),      -- ...and what the lines under a project show (empty: timelines)
         hideUnderMinutes = hide,                    -- Dashboard: projects with less working time are left out
+        showColumns = {                             -- Dashboard: the columns the table has beside the names and Work.
+            started = columns.started ~= false,     -- Idle and Away are left out until asked for.
+            active = columns.active ~= false, render = columns.render ~= false,
+            idle = columns.idle == true, away = columns.away == true,
+        },
         exportDir = text(raw.exportDir),            -- the folder the last export went to
         reportSort = {                              -- Dashboard: the sort last used, one per grouping
             project = text(sorts.project), day = text(sorts.day), page = text(sorts.page),
