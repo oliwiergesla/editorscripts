@@ -1650,7 +1650,7 @@ end
 --             pages' spare height takes the difference,
 --     maxExtraWidth, maxExtraHeight: fixed size: px the user may add to the
 --             natural size by dragging, once allowResize has been called
---             (default 0),
+--             (default 0; math.huge: no limit),
 --     openSize: fixed size: { width, height } to open at instead of the
 --             natural size, as returned by size(); kept within the natural
 --             size and those limits,
@@ -1701,6 +1701,12 @@ function UI.wireSidebarPages(win, width, pages, options)
     local root, fixedHeight = nil, nil
     local maxExtraWidth = math.max(0, tonumber(options.maxExtraWidth) or 0)
     local maxExtraHeight = math.max(0, tonumber(options.maxExtraHeight) or 0)
+    -- The largest client size along one side: the natural size and what may
+    -- be added to it, and never over the largest size Qt accepts, which is
+    -- what no limit comes to
+    local function largest(natural, extra)
+        return math.min(16777215, natural + extra)
+    end
     if fixedSize then
         root = win:Find("DialogContent")
         local footerHeight = elementHeight(win:Find("FooterSection"))
@@ -1715,10 +1721,10 @@ function UI.wireSidebarPages(win, width, pages, options)
         local wanted = type(options.openSize) == "table" and options.openSize or {}
         local wantedWidth, wantedHeight = tonumber(wanted[1]), tonumber(wanted[2])
         if wantedWidth then
-            openWidth = math.max(width, math.min(width + maxExtraWidth, math.floor(wantedWidth)))
+            openWidth = math.max(width, math.min(largest(width, maxExtraWidth), math.floor(wantedWidth)))
         end
         if wantedHeight then
-            openHeight = math.max(fixedHeight, math.min(fixedHeight + maxExtraHeight, math.floor(wantedHeight)))
+            openHeight = math.max(fixedHeight, math.min(largest(fixedHeight, maxExtraHeight), math.floor(wantedHeight)))
         end
 
         local deltaW, deltaH = computeDialogFrameDelta(win, root)
@@ -1774,7 +1780,7 @@ function UI.wireSidebarPages(win, width, pages, options)
             return false
         end
         root.MinimumSize = {width, fixedHeight}
-        root.MaximumSize = {width + maxExtraWidth, fixedHeight + maxExtraHeight}
+        root.MaximumSize = {largest(width, maxExtraWidth), largest(fixedHeight, maxExtraHeight)}
         win:RecalcLayout()
         return true
     end

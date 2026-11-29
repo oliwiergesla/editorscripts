@@ -97,7 +97,7 @@ local TABLE_COLUMN_ORDER = {
     { id = "idle", label = "Idle" }, { id = "away", label = "Away" },
 }
 -- The columns that can be left out of the table, which the Settings window
--- has a box for each of: all but the names and Work
+-- has a button for each of: all but the names and Work
 local OPTIONAL_COLUMNS = {}
 for _, column in ipairs(TABLE_COLUMN_ORDER) do
     if column.id ~= "name" and column.id ~= "work" then

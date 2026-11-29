@@ -532,25 +532,31 @@ local function checkPauseAndColumns(check)
         and Dialog.statusAlert({ installed = true, running = true }) == nil
         and Dialog.statusAlert({ installed = true, stuck = true }) == "stuck")
     -- The status box of the Settings window: its text, and the height it
-    -- needs, which is the usual one for two short lines
+    -- needs, which is the usual one (50) for two short lines
     local stuckCard, stuckHeight = Dialog.statusCardHtml({ installed = true, stuck = true, loggerPid = 4242 })
     local runningCard, runningHeight = Dialog.statusCardHtml({ installed = true, running = true, since = "09:00" })
     check("a logger that is not responding: the box says so and names its process, in a third line",
         stuckCard:find("The logger is not responding", 1, true) ~= nil
-        and stuckCard:find("fuscript.exe (process 4242) in Task Manager", 1, true) ~= nil and stuckHeight > 62
+        and stuckCard:find("fuscript.exe (process 4242) in Task Manager", 1, true) ~= nil and stuckHeight > 50
         and runningCard:find("not responding", 1, true) == nil
         and runningCard:find("Automatic logging is on", 1, true) ~= nil
-        and runningCard:find("Logger running since 09:00", 1, true) ~= nil and runningHeight == 62, stuckHeight)
+        and runningCard:find("Logger running since 09:00", 1, true) ~= nil and runningHeight == 50, stuckHeight)
     local offCard, offHeight = Dialog.statusCardHtml({})
     local otherCard, otherHeight = Dialog.statusCardHtml({ otherCopy = true, otherDir = "/Scripts/Other" })
     local waitCard, waitHeight = Dialog.statusCardHtml({ installed = true, waiting = true })
     check("the box while logging is off, while another copy has it on, and while the logger waits",
         offCard:find("Automatic logging is off", 1, true) ~= nil
-        and offCard:find("Nothing is being recorded.", 1, true) ~= nil and offHeight == 62
+        and offCard:find("Time in Resolve is not being recorded.", 1, true) ~= nil and offHeight == 50
         and otherCard:find("Logging on in another copy", 1, true) ~= nil
         and otherCard:find("/Scripts/Other", 1, true) ~= nil
-        and otherCard:find("Disable it there first.", 1, true) ~= nil and otherHeight > 62
-        and waitCard:find("Waiting for a project to open", 1, true) ~= nil and waitHeight == 62, offHeight)
+        and otherCard:find("Disable it there first.", 1, true) ~= nil and otherHeight > 50
+        and waitCard:find("Waiting for a project to open", 1, true) ~= nil and waitHeight == 50, offHeight)
+    -- The box is a small one: 12 px for its first line, 10 px for the rest
+    check("the box's first line is in the size of plain text, the lines under it smaller",
+        runningCard:find('font-size:12px; color:' .. utils.COLORS.textPrimary .. ';">Automatic logging is on', 1, true) ~= nil
+        and runningCard:find('font-size:10px; color:' .. utils.COLORS.accentSuccess .. ';">Logger running', 1, true) ~= nil
+        and select(2, stuckCard:gsub("font%-size:10px", "")) == 2 and stuckCard:find("font-size:14px", 1, true) == nil,
+        runningCard)
 
     -- The state of the logging beside the total: the dot's color, whether
     -- it is filled, and the text. An alert says it above the period instead.
@@ -725,14 +731,13 @@ local function checkPagesAndShares(check)
         and #Report.REPORT_LEVELS == 3 and Report.REPORT_LEVELS[1].label == "Project"
         and Report.REPORT_LEVELS[2].label == "Timeline" and Report.REPORT_LEVELS[3].label == "Page"
         and Report.REPORT_GROUPS[1].id == "project" and Report.REPORT_GROUPS[2].under == "project")
-    check("the main window: 640 by 640 on screen at its smallest, 1220 by 1020 at its largest, with room for the first-run column",
-        CONFIG.DIALOG_WIDTH + 20 == 640 and CONFIG.DIALOG_MIN_HEIGHT + 20 == 640
-        and CONFIG.DIALOG_WIDTH + CONFIG.DIALOG_MAX_EXTRA_WIDTH == 1200
-        and CONFIG.DIALOG_MIN_HEIGHT + CONFIG.DIALOG_MAX_EXTRA_HEIGHT == 1000
+    check("the main window: 640 by 600 on screen at its smallest and no largest size, with room for the first-run column",
+        CONFIG.DIALOG_WIDTH + 20 == 640 and CONFIG.DIALOG_MIN_HEIGHT + 20 == 600
+        and CONFIG.DIALOG_MAX_EXTRA_WIDTH == nil and CONFIG.DIALOG_MAX_EXTRA_HEIGHT == nil
         and CONFIG.COLUMN_WIDTH <= CONFIG.DIALOG_WIDTH - 2 * CONFIG.DIALOG_PADDING)
     -- Resolve puts 10 px around a window's content
-    check("the Settings window is 560 by 624 on screen and the Export window 520 by 500",
-        CONFIG.SETTINGS_DIALOG_WIDTH + 20 == 560 and CONFIG.SETTINGS_DIALOG_HEIGHT + 20 == 624
+    check("the Settings window is 476 by 470 on screen and the Export window 520 by 500",
+        CONFIG.SETTINGS_DIALOG_WIDTH + 20 == 476 and CONFIG.SETTINGS_DIALOG_HEIGHT + 20 == 470
         and CONFIG.EXPORT_DIALOG_WIDTH + 20 == 520 and CONFIG.EXPORT_DIALOG_HEIGHT + 20 == 500)
     -- Two arrows of 32 with 6 to the days between them, 10, the menu, and
     -- at the right the gear and Export CSV in 141

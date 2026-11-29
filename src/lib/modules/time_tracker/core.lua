@@ -30,13 +30,11 @@ local CONFIG = {
     -- The window. Sizes are those of its content: Resolve puts 10 px around
     -- a window's content, so on screen the window is 20 px wider and taller.
     DIALOG_WIDTH = 620,             -- the smallest width (640 on screen), which the window also opens at
-    DIALOG_MIN_HEIGHT = 620,        -- ...and the smallest height (640 on screen)
-    DIALOG_MAX_EXTRA_WIDTH = 580,   -- how much wider than that the window can be dragged (1200 at the most)
-    DIALOG_MAX_EXTRA_HEIGHT = 380,  -- and how much taller (1000 at the most)
+    DIALOG_MIN_HEIGHT = 580,        -- ...and the smallest height (600 on screen). It has no largest size.
     DIALOG_PADDING = 28,            -- between the content's edge and the pages, and between the blocks of a page
     COLUMN_WIDTH = 524,             -- First run: the width of its content, in the middle of a window of any width
-    SETTINGS_DIALOG_WIDTH = 540,    -- the Settings window, which has one size (560 x 624 on screen) and no footer.
-    SETTINGS_DIALOG_HEIGHT = 604,   -- It is taller only while its status box has more to say than two lines.
+    SETTINGS_DIALOG_WIDTH = 456,    -- the Settings window, which has one size (476 x 470 on screen) and no footer.
+    SETTINGS_DIALOG_HEIGHT = 450,   -- It is taller only while its status box has more to say than two lines.
     EXPORT_DIALOG_WIDTH = 500,      -- the Export window, likewise (520 x 500 on screen)
     EXPORT_DIALOG_HEIGHT = 480,
     RANGE_LABEL_WIDTH = 204,        -- the days between the two arrows; fixed, so the arrows never move

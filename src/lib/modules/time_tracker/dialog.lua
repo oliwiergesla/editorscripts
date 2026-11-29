@@ -30,8 +30,8 @@ local STYLES, COLORS = utils.STYLES, utils.COLORS
 -- The gear opens the Settings window (what the table shows, and the
 -- logging), Export CSV the Export window. Both float over the main window,
 -- have one size and no footer.
--- The main window can be dragged larger and remembers its size: the table
--- takes the extra room.
+-- The main window can be dragged as large as the user likes and remembers
+-- its size: the table takes the extra room.
 -- ============================================================================
 
 local PAGE_HOURS, PAGE_FIRST_RUN = 1, 2     -- positions in the page list
@@ -40,14 +40,15 @@ local UNBOUNDED = 16777215  -- largest size Qt accepts; "no maximum" in a Maximu
 
 local PAD = CONFIG.DIALOG_PADDING
 local CONTROL_HEIGHT = 32   -- main window: a button or a menu in a row of controls
-local CHOICE_HEIGHT = 30    -- Settings window: a button, a field, and the least height of a row
+local CHOICE_HEIGHT = 28    -- Settings window: a button, a field, and the least height of a row
 local ACTIONS_WIDTH = 141   -- main window: the gear and Export CSV together. The alert's button stands
 local ACTIONS_GAP = 6       -- right above the two and is as wide; the gap is the one between them.
 local BANNER_HEIGHT = 40    -- the alert above the period, without the gap under it
 
--- Text sizes in px: the toolkit's own 12 for everything but a box's first
--- line, the total of the period, the path in the log folder's box and the
--- two arrows, which are one small sign each
+-- Text sizes in px: the toolkit's own 12 for everything but the days of the
+-- period and a box's first line, the total of the period, and the two
+-- arrows, which are one small sign each. The boxes of the Settings window
+-- are small ones: 12 for their first line, 10 for what is under it.
 local FONT = { BODY = 12, TITLE = 14, TOTAL = 33, SMALL = 10, ARROW = 16 }
 
 local WARNING_COLOR = "rgb(220, 170, 90)"   -- amber: something for the user to act on
@@ -62,14 +63,15 @@ local LEGEND_SQUARE, LEGEND_SQUARE_GAP, LEGEND_GAP = 9, 6, 18
 
 -- Settings window: a row is its title in a column at the left and its
 -- control after a gap, so that every control starts at the same place
-local SETTINGS_TITLE_WIDTH, SETTINGS_TITLE_GAP, SETTINGS_ROW_GAP = 96, 12, 16
-local SETTINGS_BUTTON_WIDTH = 128   -- the buttons beside its two boxes
+local SETTINGS_TITLE_WIDTH, SETTINGS_TITLE_GAP, SETTINGS_ROW_GAP = 84, 10, 12
+local SETTINGS_BUTTON_WIDTH = 72    -- the buttons beside its two boxes
 local SETTINGS_BESIDE_GAP = 12      -- between the main window and the Settings window beside it
 local SMALL_SCREEN_WIDTH = 1280     -- the width any screen is counted on to have (see settingsWindow)
-local SETTINGS_BOX_HEIGHT = 62      -- the least height of those boxes
--- The boxes are narrow: about this many characters of a first line and of
--- the lines under it fit, and of the small letters of a path
-local BOX_TITLE_CHARS, BOX_LINE_CHARS, BOX_PATH_CHARS = 27, 32, 40
+local SETTINGS_BOX_HEIGHT = 50      -- the least height of those boxes
+-- The boxes are narrow, with some 196 px for their text: about this many
+-- characters of a first line fit, and of the smaller lines under it. A path
+-- gets fewer than a line of words: it has no spaces, which are narrow.
+local BOX_TITLE_CHARS, BOX_LINE_CHARS, BOX_PATH_CHARS = 30, 38, 34
 
 local SUBTLE_STYLE = "color: " .. COLORS.textSubtle .. ";"  -- section labels, the titles of rows, descriptions
 
@@ -117,10 +119,12 @@ local AMBER_BUTTON_STYLE = [[
 -- A button that holds one sign or an icon: no padding, so that the sign
 -- gets all the room (the two arrows, the gear)
 local ICON_BUTTON_STYLE = STYLES.BUTTON_TERTIARY .. " QPushButton { padding: 0px; }"
--- Settings window: one of a row of buttons of which one is chosen, the
--- chosen one and the others. The shared button styles in the shape of the
--- row: less padding, and one corner for both.
-local CHOICE_SHAPE = " QPushButton { padding: 0px 12px; border-radius: 4px; }"
+-- Settings window: one of a row of small buttons, on and off. Of Group by
+-- and of Then by one is on, the chosen one; of Columns every one whose
+-- column shows. The shared button styles in the shape of the row: one
+-- corner for both, and next to no padding, since every button is given the
+-- width its text needs (see settingsContent).
+local CHOICE_SHAPE = " QPushButton { padding: 0px 2px; border-radius: 4px; }"
 local CHOICE_ON = STYLES.BUTTON_PRIMARY .. CHOICE_SHAPE
 local CHOICE_OFF = STYLES.BUTTON_TERTIARY .. CHOICE_SHAPE
 -- ...and its plain buttons, which are lower than their padding allows for
@@ -166,10 +170,11 @@ local function escapeHtml(text)
 end
 
 -- A box's text: a first line, and under it one line per { text, color,
--- size in px (left out: the size of plain text) }
-local function boxHtml(title, titleColor, lines)
+-- size in px (left out: the size of plain text) }. titleSize is the size of
+-- the first line in px (left out: that of a title).
+local function boxHtml(title, titleColor, lines, titleSize)
     local html = string.format('<span style="font-size:%dpx; color:%s;">%s</span>',
-        FONT.TITLE, titleColor, escapeHtml(title))
+        titleSize or FONT.TITLE, titleColor, escapeHtml(title))
     for _, line in ipairs(lines) do
         html = html .. string.format('<br/><span style="font-size:%dpx; color:%s;">%s</span>',
             line[3] or FONT.BODY, line[2], escapeHtml(line[1]))
@@ -177,18 +182,32 @@ local function boxHtml(title, titleColor, lines)
     return html
 end
 
--- How high a box of the Settings window has to be for its text. Its lines
+-- A box of the Settings window: its look, with border as the color of its
+-- border (left out: the plain one), and its text, a first line in the size
+-- of plain text over small ones (lines as boxHtml takes them, less the size)
+local function settingsBoxStyle(border)
+    return cardStyle(6, 14, border)
+end
+local function settingsBoxHtml(title, titleColor, lines)
+    local sized = {}
+    for index, line in ipairs(lines) do
+        sized[index] = { line[1], line[2], FONT.SMALL }
+    end
+    return boxHtml(title, titleColor, sized, FONT.BODY)
+end
+
+-- How high such a box has to be for its text. The lines of the status box
 -- wrap, and a label does not ask for the height of text that wraps, so the
 -- lines are counted from the characters (see BOX_TITLE_CHARS).
 local function boxHeight(title, lines)
     local function wrapped(text, perLine)
         return math.max(1, math.ceil(#tostring(text) / perLine))
     end
-    local height = 19 * wrapped(title, BOX_TITLE_CHARS)
+    local height = 17 * wrapped(title, BOX_TITLE_CHARS)
     for _, line in ipairs(lines) do
-        height = height + 16 * wrapped(line[1], BOX_LINE_CHARS)
+        height = height + 14 * wrapped(line[1], BOX_LINE_CHARS)
     end
-    return math.max(SETTINGS_BOX_HEIGHT, height + 22)   -- its padding, its border, and a little air
+    return math.max(SETTINGS_BOX_HEIGHT, height + 16)   -- its padding, its border, and a little air
 end
 
 -- A path as a box shows it: the home folder as "~", and the middle cut out
@@ -208,8 +227,8 @@ end
 local function folderCardHtml(prefs)
     local dir = Core.logDir(prefs)
     local name = dir:match("([^/\\]+)[/\\]?$") or dir
-    return boxHtml(Core.shortenMiddle(name, BOX_TITLE_CHARS), COLORS.textPrimary,
-        { { displayPath(dir, BOX_PATH_CHARS), QUIET_COLOR, FONT.SMALL } }), dir
+    return settingsBoxHtml(Core.shortenMiddle(name, BOX_TITLE_CHARS), COLORS.textPrimary,
+        { { displayPath(dir, BOX_PATH_CHARS), QUIET_COLOR } }), dir
 end
 
 -- What the window raises an alert about, nil when there is nothing:
@@ -234,7 +253,7 @@ local function statusCardHtml(status)
     local line3 = nil
     if status.otherCopy then
         line1 = "Logging on in another copy"
-        line2 = displayPath(status.otherDir or "of Time Tracker", BOX_LINE_CHARS)
+        line2 = displayPath(status.otherDir or "of Time Tracker", BOX_PATH_CHARS)
         line3 = "Disable it there first."
     else
         if status.running then
@@ -249,7 +268,7 @@ local function statusCardHtml(status)
             -- The alert. A logger left running from before keeps its own line.
             line1, line1Color = "Automatic logging is off", WARNING_COLOR
             if not status.running and not status.waiting then
-                line2, line2Color = "Nothing is being recorded.", COLORS.textDim
+                line2, line2Color = "Time in Resolve is not being recorded.", COLORS.textBody
             end
         elseif alert == "stuck" then
             -- The same alert: logging is on, yet nothing is being recorded.
@@ -271,7 +290,7 @@ local function statusCardHtml(status)
     if line3 then
         lines[2] = { line3, WARNING_COLOR }
     end
-    return boxHtml(line1, line1Color, lines), boxHeight(line1, lines)
+    return settingsBoxHtml(line1, line1Color, lines), boxHeight(line1, lines)
 end
 
 -- The state of the logging for the right end of the total's line. Returns
@@ -1376,10 +1395,10 @@ local function mainContent(ui, prefs, images)
     }
 end
 
--- The ID of the Settings window's box for a column that can be left out of
--- the table (one of Report.OPTIONAL_COLUMNS)
-local function columnCheckId(column)
-    return "Column" .. column.label .. "Check"
+-- The ID of the Settings window's button for a column that can be left out
+-- of the table (one of Report.OPTIONAL_COLUMNS)
+local function columnButtonId(column)
+    return "Column" .. column.label .. "Button"
 end
 
 -- The IDs of the Settings window's buttons for a grouping (one of
@@ -1392,14 +1411,19 @@ local function levelButtonId(level)
     return "Under" .. level.label .. "Button"
 end
 
--- The content of the Settings window, top to bottom: View, what the main
--- window shows, and under a line Logging, how time is recorded. Every row
--- is its title at the left and its control after it. statusHeight is the
--- height of the status box (see statusCardHtml).
+-- The content of the Settings window, top to bottom: what the main window
+-- shows, and under a line how time is recorded. Every row is its title at
+-- the left and its control after it, so the titles have a column to
+-- themselves. statusHeight is the height of the status box (see
+-- statusCardHtml).
 local function settingsContent(ui, prefs, statusHeight)
-    -- Each button's text, 12 px to either side of it, and a few px to spare
-    -- for a system whose letters run wider
-    local CHOICE_WIDTHS = { Project = 70, Day = 52, Page = 58, Timeline = 78 }
+    -- The width of a small button: its text, the padding to either side of
+    -- it (10 px; 8 px for the columns, of which there are five in a row),
+    -- its border, and 4 px to spare for a system whose letters run wider
+    local CHOICE_WIDTHS = {
+        Project = 66, Day = 48, Page = 54, Timeline = 74,
+        Started = 63, Active = 56, Render = 63, Idle = 43, Away = 52,
+    }
 
     -- A row: its title, then its controls. A row puts an element lower
     -- than itself at its top, so buttons, fields and boxes are all of the
@@ -1427,14 +1451,6 @@ local function settingsContent(ui, prefs, statusHeight)
         end
         return ui:HGroup(group)
     end
-    local function heading(text)
-        return ui:Label{
-            Text = text,
-            Font = ui:Font{ PixelSize = FONT.BODY },
-            StyleSheet = "color: " .. COLORS.textPrimary .. ";",
-            Weight = 0,
-        }
-    end
     -- An element as wide as its text, in the middle of its row. It gets
     -- no least size for that: an element without a weight that is given one
     -- is made exactly that wide, however long its text is. Hence the gaps
@@ -1460,67 +1476,54 @@ local function settingsContent(ui, prefs, statusHeight)
         return ui:LineEdit{
             ID = id,
             Text = tostring(value),
-            MinimumSize = {52, CHOICE_HEIGHT},
-            MaximumSize = {52, CHOICE_HEIGHT},
+            MinimumSize = {46, CHOICE_HEIGHT},
+            MaximumSize = {46, CHOICE_HEIGHT},
             Font = ui:Font{ PixelSize = FONT.BODY },
             StyleSheet = STYLES.INPUT .. " QLineEdit { padding: 0px 8px; }",
             Weight = 0,
         }
     end
-    local function checkBox(id, text, checked)
-        return centered(ui:CheckBox{
-            ID = id,
-            Text = text,
-            Checked = checked,
-            Font = ui:Font{ PixelSize = FONT.BODY },
-            Weight = 0,
-        })
-    end
-    -- Buttons of which one is chosen, for the entries of a list
+    -- A row of small buttons, one for each entry of a list. Which of them
+    -- are on is shown once the window exists (see settingsWindow).
     local function choices(list, idOf)
         local controls = {}
         for index, entry in ipairs(list) do
             if index > 1 then
                 controls[#controls + 1] = ui:HGap(4)
             end
-            controls[#controls + 1] = sizedButton(ui, idOf(entry), entry.label, CHOICE_WIDTHS[entry.label] or 70,
-                CHOICE_HEIGHT, CHOICE_OFF)
+            controls[#controls + 1] = sizedButton(ui, idOf(entry), entry.label,
+                CHOICE_WIDTHS[entry.label] or (7 * #entry.label + 22), CHOICE_HEIGHT, CHOICE_OFF)
         end
         controls[#controls + 1] = ui:HGap(0, 1)
         return controls
     end
-    local function box(id, height)
+    -- A box of two lines, which takes the width its button leaves. Its own
+    -- text size is the small one, so that a line is as high as its letters.
+    -- Only the status box wraps (wraps): it can have a long third line.
+    local function box(id, height, wraps)
         return ui:Label{
             ID = id,
             Text = "",
-            WordWrap = true,
+            WordWrap = wraps,
+            Font = ui:Font{ PixelSize = FONT.SMALL },
             MinimumSize = {100, height},
             MaximumSize = {UNBOUNDED, height},
-            StyleSheet = cardStyle(8, 16),
+            StyleSheet = settingsBoxStyle(),
             Weight = 1,
         }
     end
-
-    -- Which columns the table has beside the names and Work: a box for
-    -- each, with the column's heading as its text
-    local columnBoxes = {}
-    for index, column in ipairs(Report.OPTIONAL_COLUMNS) do
-        if index > 1 then
-            columnBoxes[#columnBoxes + 1] = ui:HGap(14)
-        end
-        columnBoxes[#columnBoxes + 1] = checkBox(columnCheckId(column), column.label, prefs.showColumns[column.id])
-    end
-    columnBoxes[#columnBoxes + 1] = ui:HGap(0, 1)
+    -- The two buttons beside the folder's box, one over the other, are
+    -- together as high as the box
+    local halfHeight = (SETTINGS_BOX_HEIGHT - 2) / 2
 
     return {
-        heading("View"),
-        ui:VGap(20),
-        -- What the rows of the table are, and what they open into
+        -- What the rows of the table are, what they open into, and which
+        -- columns the table has beside the names and Work
         row("Group by", choices(Report.REPORT_GROUPS, groupButtonId)),
         ui:VGap(SETTINGS_ROW_GAP),
         row("Then by", choices(Report.REPORT_LEVELS, levelButtonId)),
         ui:VGap(SETTINGS_ROW_GAP),
-        row("Columns", columnBoxes),
+        row("Columns", choices(Report.OPTIONAL_COLUMNS, columnButtonId)),
         ui:VGap(SETTINGS_ROW_GAP),
         row("Hide projects", {
             words("under"),
@@ -1531,42 +1534,37 @@ local function settingsContent(ui, prefs, statusHeight)
             ui:HGap(0, 1),
         }, "HideTitle"),
 
-        ui:VGap(PAD),
+        -- A line between what the table shows and how time is recorded
+        ui:VGap(SETTINGS_ROW_GAP + 10),
         ui:Label{
             Weight = 0,
             MinimumSize = {10, 1},
             MaximumSize = {UNBOUNDED, 1},
             StyleSheet = "background-color: " .. COLORS.divider .. ";",
         },
-        ui:VGap(PAD),
+        ui:VGap(SETTINGS_ROW_GAP + 10),
 
-        heading("Logging"),
-        ui:VGap(20),
         -- The box says what is the case, the button beside it changes it.
         -- The button is as high as the box.
         row("Status", {
-            box("StatusCard", statusHeight),
+            box("StatusCard", statusHeight, true),
             ui:HGap(8),
-            sizedButton(ui, "InstallButton", "Enable Logging", SETTINGS_BUTTON_WIDTH, statusHeight,
-                SETTINGS_BUTTON_STYLE),
+            sizedButton(ui, "InstallButton", "Enable", SETTINGS_BUTTON_WIDTH, statusHeight, SETTINGS_BUTTON_STYLE),
         }),
         ui:VGap(SETTINGS_ROW_GAP),
-        -- The two buttons together are as high as the box
         row("Log folder", {
-            box("FolderCard", SETTINGS_BOX_HEIGHT),
+            box("FolderCard", SETTINGS_BOX_HEIGHT, false),
             ui:HGap(8),
             ui:VGroup{
                 Weight = 0,
                 Spacing = 2,
-                sizedButton(ui, "ChooseButton", "Change Folder", SETTINGS_BUTTON_WIDTH, CHOICE_HEIGHT,
-                    SETTINGS_BUTTON_STYLE),
-                sizedButton(ui, "OpenButton", "Open Folder", SETTINGS_BUTTON_WIDTH, CHOICE_HEIGHT,
-                    SETTINGS_BUTTON_STYLE),
+                sizedButton(ui, "ChooseButton", "Change", SETTINGS_BUTTON_WIDTH, halfHeight, SETTINGS_BUTTON_STYLE),
+                sizedButton(ui, "OpenButton", "Open", SETTINGS_BUTTON_WIDTH, halfHeight, SETTINGS_BUTTON_STYLE),
             },
         }),
         -- More room than between other rows: the two boxes read as one
         -- pair, the two small options as another
-        ui:VGap(SETTINGS_ROW_GAP + 10),
+        ui:VGap(SETTINGS_ROW_GAP + 8),
         row("Idle after", {
             minutesEdit("IdleEdit", prefs.idleMinutes),
             ui:HGap(8),
@@ -1575,7 +1573,13 @@ local function settingsContent(ui, prefs, statusHeight)
         }, "IdleTitle"),
         ui:VGap(SETTINGS_ROW_GAP),
         row("Other apps", {
-            checkBox("FocusCheck", "Count as away", prefs.trackFocus),
+            centered(ui:CheckBox{
+                ID = "FocusCheck",
+                Text = "Count as away",
+                Checked = prefs.trackFocus,
+                Font = ui:Font{ PixelSize = FONT.BODY },
+                Weight = 0,
+            }),
             ui:HGap(0, 1),
         }, "FocusTitle"),
     }
@@ -1623,7 +1627,7 @@ end
 local function reportLayout(tree, saved, P, measure)
     local hours = CONFIG.REPORT_COLUMN_WIDTHS
     local normal = {
-        name = CONFIG.REPORT_COLUMN_MAX_WIDTH,  -- wider than any window: the names have all the room there is
+        name = UNBOUNDED,   -- wider than a window can be: the names have all the room there is
         started = CONFIG.REPORT_STARTED_WIDTH,
         work = hours.work, active = hours.active, render = hours.render, idle = hours.idle, away = hours.away,
     }
@@ -2603,6 +2607,9 @@ local function settingsWindow(d)
     for _, id in ipairs({ "HideTitle", "HideEdit", "HideWords" }) do
         setTip(items[id], "0 shows every project.")
     end
+    -- The buttons beside the folder's box are short of words
+    setTip(items.ChooseButton, "Change log folder")
+    setTip(items.OpenButton, "Open log folder")
 
     -- Where the window first comes up: beside the main window, so that the
     -- table can be watched while the buttons here are clicked, and so that
@@ -2624,9 +2631,10 @@ local function settingsWindow(d)
         end)
     end
 
-    -- The buttons of Group by and Then by: the chosen one of each stands
+    -- The small buttons. Of Group by and of Then by the chosen one stands
     -- out, and the level the table is grouped by cannot be chosen again
-    -- for what its rows open into
+    -- for what its rows open into. Of Columns every one stands out whose
+    -- column the table has.
     local function showChoices()
         local group, under = chosenView(prefs)
         for _, entry in ipairs(Report.REPORT_GROUPS) do
@@ -2636,6 +2644,9 @@ local function settingsWindow(d)
             local button = items[levelButtonId(level)]
             button.Enabled = level.id ~= group.id
             button.StyleSheet = level.id == under and CHOICE_ON or CHOICE_OFF
+        end
+        for _, column in ipairs(Report.OPTIONAL_COLUMNS) do
+            items[columnButtonId(column)].StyleSheet = prefs.showColumns[column.id] and CHOICE_ON or CHOICE_OFF
         end
     end
 
@@ -2674,19 +2685,20 @@ local function settingsWindow(d)
     local function refresh(status)
         local card, statusHeight = statusCardHtml(status)
         items.StatusCard.Text = card
-        items.StatusCard.StyleSheet = cardStyle(8, 16, statusAlert(status) and WARNING_COLOR or nil)
+        items.StatusCard.StyleSheet = settingsBoxStyle(statusAlert(status) and WARNING_COLOR or nil)
+        -- One word on the button, the rest in its tip
         local button = items.InstallButton
         if status.installed then
-            button.Text = "Disable Logging"
+            button.Text = "Disable"
             button.Enabled = true
             button.StyleSheet = SETTINGS_BUTTON_STYLE
-            setTip(button, "Starts with Resolve every time. Disabling it keeps your logs.")
+            setTip(button, "Disable logging. It starts with Resolve every time; disabling keeps your logs.")
         else
             local canEnable = not status.otherCopy
-            button.Text = "Enable Logging"
+            button.Text = "Enable"
             button.Enabled = canEnable
             button.StyleSheet = canEnable and AMBER_BUTTON_STYLE or STYLES.BUTTON_DISABLED
-            setTip(button, canEnable and "Enable it once and it starts with Resolve every time." or "")
+            setTip(button, canEnable and "Enable logging. Once enabled, it starts with Resolve every time." or "")
         end
         if statusHeight ~= boxHeightNow then
             resize(statusHeight)
@@ -2714,9 +2726,11 @@ local function settingsWindow(d)
         end
     end
 
+    -- A column's button puts it into the table and takes it out again
     for _, column in ipairs(Report.OPTIONAL_COLUMNS) do
-        win.On[columnCheckId(column)].Clicked = function(ev)
-            prefs.showColumns[column.id] = items[columnCheckId(column)].Checked and true or false
+        win.On[columnButtonId(column)].Clicked = function(ev)
+            prefs.showColumns[column.id] = not prefs.showColumns[column.id]
+            showChoices()
             d.viewChanged()
         end
     end
@@ -3506,8 +3520,8 @@ local function runDialog(ctx, P)
         fixedSize = true,
         fallbackHeight = CONFIG.DIALOG_MIN_HEIGHT,
         minHeight = CONFIG.DIALOG_MIN_HEIGHT,
-        maxExtraWidth = CONFIG.DIALOG_MAX_EXTRA_WIDTH,
-        maxExtraHeight = CONFIG.DIALOG_MAX_EXTRA_HEIGHT,
+        maxExtraWidth = math.huge,      -- no largest size, either way
+        maxExtraHeight = math.huge,
         openSize = leftAt,
         initial = PAGE_HOURS,
         onShow = refreshPage,
