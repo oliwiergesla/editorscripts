@@ -22,34 +22,40 @@ local SCRIPT_INFO = {
         - States: active, idle (no input or playback), away (another app
           is in front) and render
         - A second CSV with one row per render job and its duration
-        - Dashboard: the logged time of a day, a week or a month, stepped
+        - Main window: the logged time of a day, a week or a month, stepped
           through with two arrows, or of all time. The working time of the
           period stands over a bar that splits it by Resolve page and
-          render, and under that a table groups it by project, by day or by
-          page, sorted by time worked, by the day a project was started or
-          by name. Under a project the Show menu lists its timelines or its
-          pages, each page with its share of the project's working time.
-          Projects under a chosen number of minutes can be left out of the
-          table
+          render, and under that a table takes the rest of the window. A
+          click on a column heading sorts it
+        - Settings window, opened by the gear: the table groups by project,
+          by day or by page, and its rows open into projects, timelines or
+          pages, each page with its share of the row's working time. Every
+          column but the names and Work can be left out, and projects under
+          a chosen number of minutes too. The same window turns automatic
+          logging on and off and holds the logger's options and the log
+          folder. It stays open beside the main window, whose table follows
+          every change at once
         - Deleting time: grouped by project, select projects or the
           timelines under them and click Delete in the bar that appears
-          over the table, or press Command-Delete (Ctrl-Delete on Windows).
+          under the table, or press Command-Delete (Ctrl-Delete on Windows).
           Their time in the period shown leaves the logs and is kept in a
           Deleted folder inside the log folder
         - Merging projects: select two or more projects and click Merge in
           that bar to put all their time under one name, for a project that
           was renamed along the way. The rows as they were are kept in a
           Merged folder
-        - Export CSV: for the period on the Dashboard, one small summary
+        - Export CSV: for the period in the main window, one small summary
           file (hours per day, project, timeline and page), one file of
           every row and one of every render job, each of which can be left
-          out, written to a folder chosen at export. The dialog shows what
-          the period holds before anything is written
-        - The state of the logging stands at the top right of the window,
-          and the Settings page turns automatic logging on and off
-        - The window can be resized and the columns of its table dragged
-          wider or narrower: it opens with the size and the column widths
-          it was left with
+          out, written to a folder chosen at export. The Export window
+          shows what the period holds before anything is written
+        - The state of the logging stands beside the period's total. While
+          logging is off an alert stands above the period, with a button
+          that enables it; before anything was ever logged, a first-run
+          page takes the main window's place and says what gets logged
+        - The main window can be resized and the columns of its table
+          dragged wider or narrower: it opens with the size and the column
+          widths it was left with
         - Crash safe: the open span is journaled every few seconds and
           recovered on the next start
         - Automatic start: Enable Automatic Logging writes a small startup
@@ -79,7 +85,7 @@ local SCRIPT_INFO = {
 
     Files:
         - Logs go to Documents/Resolve Time Tracker unless another folder
-          is chosen on the Settings page: YYYY-MM-DD_time.csv,
+          is chosen in the Settings window: YYYY-MM-DD_time.csv,
           YYYY-MM-DD_renders.csv and a README.md describing the columns
         - Exports go to the folder chosen at export
         - The code lives in src/lib/modules/time_tracker/ (core, report,
@@ -106,8 +112,8 @@ local SCRIPT_INFO = {
         1. Run the script from Workspace > Scripts > EditorScripts
         2. Click Enable Automatic Logging. This is done once: logging
            then starts with Resolve every time
-        3. Open it again whenever the hours are needed: read them on the
-           Dashboard, or get the files with Export CSV
+        3. Open it again whenever the hours are needed: read them in the
+           window, or get the files with Export CSV
 
 --]]
 

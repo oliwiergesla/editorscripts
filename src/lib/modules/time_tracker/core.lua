@@ -29,32 +29,36 @@ local utils = fromBundle("ResolveKit")
 local CONFIG = {
     -- The window. Sizes are those of its content: Resolve puts 10 px around
     -- a window's content, so on screen the window is 20 px wider and taller.
-    DIALOG_WIDTH = 580,             -- the smallest width (600 on screen), which the window also opens at
-    DIALOG_MIN_HEIGHT = 660,        -- ...and the smallest height (680 on screen)
-    DIALOG_MAX_EXTRA_WIDTH = 620,   -- how much wider than that the window can be dragged
-    DIALOG_MAX_EXTRA_HEIGHT = 340,  -- and how much taller
+    DIALOG_WIDTH = 620,             -- the smallest width (640 on screen), which the window also opens at
+    DIALOG_MIN_HEIGHT = 620,        -- ...and the smallest height (640 on screen)
+    DIALOG_MAX_EXTRA_WIDTH = 580,   -- how much wider than that the window can be dragged (1200 at the most)
+    DIALOG_MAX_EXTRA_HEIGHT = 380,  -- and how much taller (1000 at the most)
     DIALOG_PADDING = 28,            -- between the content's edge and the pages, and between the blocks of a page
-    COLUMN_WIDTH = 524,             -- Settings and First run: the width their content keeps in a wider window
-    EXPORT_DIALOG_WIDTH = 460,      -- the Export dialog, which has one size (480 x 500 on screen) and no footer
+    COLUMN_WIDTH = 524,             -- First run: the width of its content, in the middle of a window of any width
+    SETTINGS_DIALOG_WIDTH = 540,    -- the Settings window, which has one size (560 x 624 on screen) and no footer.
+    SETTINGS_DIALOG_HEIGHT = 604,   -- It is taller only while its status box has more to say than two lines.
+    EXPORT_DIALOG_WIDTH = 500,      -- the Export window, likewise (520 x 500 on screen)
     EXPORT_DIALOG_HEIGHT = 480,
-    RANGE_LABEL_WIDTH = 208,        -- Dashboard: the days between the two arrows; fixed, so the arrows never move
-    REPORT_TREE_HEIGHT = 200,       -- Dashboard: the height the table is measured at (it takes what the window has left)
-    REPORT_TREE_MIN_HEIGHT = 150,   -- ...and the least it is left with when the logging banner shows above it
-    REPORT_COLUMN_WIDTHS = {        -- Dashboard: the widths the hours columns start with
+    RANGE_LABEL_WIDTH = 204,        -- the days between the two arrows; fixed, so the arrows never move
+    UNIT_MENU_WIDTH = 88,           -- the menu after them: as wide as its longest entry needs (see popupStyle)
+    REPORT_TREE_HEIGHT = 200,       -- the height the table is measured at (it takes what the window has left)
+    REPORT_TREE_MIN_HEIGHT = 150,   -- ...and the least it is left with: the alert above it and the bar for the
+                                    -- selected rows under it take their height from it
+    REPORT_COLUMN_WIDTHS = {        -- Table: the widths the hours columns start with
         work = 66, active = 66, render = 66, idle = 58, away = 72,
     },
-    REPORT_STARTED_WIDTH = 86,      -- Dashboard: width of the Started column, when it shows
-    REPORT_EDGE_WIDTH = 24,         -- Dashboard: what the table's frame and scroll bar take of its width
-    REPORT_NAME_MIN_WIDTH = 80,     -- Dashboard: the least the name column is given
-    REPORT_SPARE_MIN_WIDTH = 48,    -- Dashboard: the least empty space after the columns that gets a column of its own
+    REPORT_STARTED_WIDTH = 86,      -- Table: width of the Started column, when it shows
+    REPORT_EDGE_WIDTH = 24,         -- Table: what the table's frame and scroll bar take of its width
+    REPORT_NAME_MIN_WIDTH = 80,     -- Table: the least the name column is given
+    REPORT_SPARE_MIN_WIDTH = 48,    -- Table: the least empty space after the columns that gets a column of its own
                                     -- (see reportLayout); no less than the narrowest the table lets a column be
-    REPORT_COLUMN_MIN_WIDTH = 24,   -- Dashboard: a remembered column width is kept between these two
+    REPORT_COLUMN_MIN_WIDTH = 24,   -- Table: a remembered column width is kept between these two
     REPORT_COLUMN_MAX_WIDTH = 2000,
-    REPORT_MAX_ROWS = 200,          -- Dashboard: rows listed before the rest is folded into one
-    REPORT_ROW_HEIGHT = 24,         -- Dashboard: height of a row of the table, set through its style sheet
+    REPORT_MAX_ROWS = 200,          -- Table: rows listed before the rest is folded into one
+    REPORT_ROW_HEIGHT = 24,         -- Table: height of a row of the table, set through its style sheet
     REPORT_HEADER_HEIGHT = 26,      -- ...and of its headings
     REPORT_FRAME_SIZE = 2,          -- ...and what its border takes of its height, and of its width
-    BREAKDOWN_PAGES = 3,            -- Dashboard: pages named in the bar under the total before the rest is "Other"
+    BREAKDOWN_PAGES = 3,            -- pages named in the bar under the total before the rest is "Other"
 
     POLL_S = 5,                     -- logger sample interval
     STOP_CHECK_S = 0.1,             -- between samples the logger looks for a stop or a pause this often
@@ -832,6 +836,7 @@ local function normalizeSettings(raw)
     local sorts = type(raw.reportSort) == "table" and raw.reportSort or {}
     local widths = type(raw.columnWidths) == "table" and raw.columnWidths or {}
     local columns = type(raw.showColumns) == "table" and raw.showColumns or {}
+    local unders = type(raw.reportUnder) == "table" and raw.reportUnder or {}
     local function columnWidth(value)
         local width = pixels(value)
         if width == 0 then
@@ -843,22 +848,26 @@ local function normalizeSettings(raw)
         outputDir = text(raw.outputDir),            -- empty: the default folder, see logDir
         idleMinutes = idle,
         trackFocus = raw.trackFocus ~= false,
-        reportUnit = text(raw.reportUnit),          -- Dashboard: day, week, month or all, and the grouping last shown
+        reportUnit = text(raw.reportUnit),          -- the table: day, week, month or all, and the grouping last shown
         reportGroup = text(raw.reportGroup),
-        reportDetail = text(raw.reportDetail),      -- ...and what the lines under a project show (empty: timelines)
-        hideUnderMinutes = hide,                    -- Dashboard: projects with less working time are left out
-        showColumns = {                             -- Dashboard: the columns the table has beside the names and Work.
+        reportUnder = {                             -- ...and what the rows of each grouping open into (empty: the
+            -- grouping's own choice, see Report.levelUnder). Projects had the choice first, under another name.
+            project = text(unders.project ~= nil and unders.project or raw.reportDetail),
+            day = text(unders.day), page = text(unders.page),
+        },
+        hideUnderMinutes = hide,                    -- Table: projects with less working time are left out
+        showColumns = {                             -- Table: the columns the table has beside the names and Work.
             started = columns.started ~= false,     -- Idle and Away are left out until asked for.
             active = columns.active ~= false, render = columns.render ~= false,
             idle = columns.idle == true, away = columns.away == true,
         },
         exportDir = text(raw.exportDir),            -- the folder the last export went to
-        reportSort = {                              -- Dashboard: the sort last used, one per grouping
+        reportSort = {                              -- Table: the sort last used, one per grouping
             project = text(sorts.project), day = text(sorts.day), page = text(sorts.page),
         },
         windowWidth = pixels(raw.windowWidth),      -- the size the window was left at; 0: its normal size
         windowHeight = pixels(raw.windowHeight),
-        columnWidths = {                            -- Dashboard: the column widths the table was left with
+        columnWidths = {                            -- Table: the column widths the table was left with
             name = columnWidth(widths.name),        -- (see reportLayout); 0: the normal width
             started = columnWidth(widths.started),
             work = columnWidth(widths.work), active = columnWidth(widths.active),
@@ -868,7 +877,7 @@ local function normalizeSettings(raw)
     }
 end
 
--- The log folder used until another one is chosen on the Settings page
+-- The log folder used until another one is chosen in the Settings window
 local function defaultLogDir(home)
     if WIN and not home then
         return WIN.documents() .. "\\" .. CONFIG.DEFAULT_LOG_FOLDER

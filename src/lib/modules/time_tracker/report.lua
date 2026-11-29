@@ -17,7 +17,7 @@ local utils, CONFIG = Core.utils, Core.CONFIG
 -- ============================================================================
 -- REPORT & EXPORT
 -- The daily files are the store. A report adds them up for a period: the
--- Dashboard shows it, and an export writes it out as one small summary file
+-- main window shows it, and an export writes it out as one small summary file
 -- next to one file of every row. Picking the period, adding up and grouping
 -- are pure functions.
 -- ============================================================================
@@ -33,7 +33,7 @@ local PERIODS = {
 }
 local DEFAULT_PERIOD = "this_month"
 
--- The periods the Dashboard steps through: a unit, and a day that lies in
+-- The periods the main window steps through: a unit, and a day that lies in
 -- the period shown (see unitRange). "all" is every day there is, with
 -- nothing to step to.
 local PERIOD_UNITS = {
@@ -44,22 +44,25 @@ local PERIOD_UNITS = {
 }
 local DEFAULT_UNIT = "week"
 
--- How the Dashboard's table groups a report. Each row has a second level
--- underneath: a project its timelines, a day or a page its projects.
--- details, where a grouping has them, are what that second level can show
--- instead (the Show menu), the first being the usual one. They sit in here
--- so that runDialog reaches them through the grouping it already has.
+-- How the table of the main window groups a report (Group by in Settings).
+-- Every row has a second level underneath, which shows when the row is
+-- opened; under is what that level holds until another is chosen (Then by
+-- in Settings, see REPORT_LEVELS).
 local REPORT_GROUPS = {
-    { id = "project", label = "Project", rest = "More projects", details = {
-        { id = "timeline", label = "Timelines" },
-        { id = "page", label = "Pages" },
-    } },
-    { id = "day", label = "Day", rest = "Earlier days" },
-    { id = "page", label = "Page", rest = "More pages" },
+    { id = "project", label = "Project", rest = "More projects", under = "timeline" },
+    { id = "day", label = "Day", rest = "Earlier days", under = "project" },
+    { id = "page", label = "Page", rest = "More pages", under = "project" },
+}
+-- What the second level can hold. A grouping takes any of them but its own:
+-- projects do not open into projects.
+local REPORT_LEVELS = {
+    { id = "project", label = "Project" },
+    { id = "timeline", label = "Timeline" },
+    { id = "page", label = "Page" },
 }
 local DEFAULT_GROUP = "project"
 
--- How the rows of the Dashboard's table are ordered. Newest and oldest go by the
+-- How the rows of the main window's table are ordered. Newest and oldest go by the
 -- day a row started: for a project the first day it was worked on, for a
 -- day the day itself.
 local REPORT_SORTS = {
@@ -71,7 +74,7 @@ local REPORT_SORTS = {
 -- The sort each grouping opens with
 local DEFAULT_SORT = { project = "work", day = "newest", page = "work" }
 
--- How the Dashboard's table is sorted, which a click on a column heading
+-- How the main window's table is sorted, which a click on a column heading
 -- changes: the column, named by what it shows, and whether the largest
 -- comes first. The settings keep it as text, "work:desc", one per grouping.
 local TABLE_SORT_COLUMNS = {
@@ -93,7 +96,7 @@ local TABLE_COLUMN_ORDER = {
     { id = "active", label = "Active" }, { id = "render", label = "Render" },
     { id = "idle", label = "Idle" }, { id = "away", label = "Away" },
 }
--- The columns that can be left out of the table, which the Settings page
+-- The columns that can be left out of the table, which the Settings window
 -- has a box for each of: all but the names and Work
 local OPTIONAL_COLUMNS = {}
 for _, column in ipairs(TABLE_COLUMN_ORDER) do
@@ -167,6 +170,24 @@ local function indexOfId(list, id)
         end
     end
     return nil
+end
+
+-- What the rows of a grouping open into: wanted (a REPORT_LEVELS ID) when
+-- the grouping can take it, the grouping's own choice otherwise. Returns the
+-- level's ID.
+local function levelUnder(groupId, wanted)
+    local group = REPORT_GROUPS[1]
+    for _, entry in ipairs(REPORT_GROUPS) do
+        if entry.id == groupId then
+            group = entry
+        end
+    end
+    for _, level in ipairs(REPORT_LEVELS) do
+        if level.id == wanted and level.id ~= group.id then
+            return level.id
+        end
+    end
+    return group.under
 end
 
 -- First and last day (YYYY-MM-DD) of a period around now. Weeks run Monday
@@ -272,7 +293,7 @@ local function spanLabel(fromDay, toDay, weekdays)
         .. " " .. Core.GLYPHS.DASH .. " " .. part(toYear, toMonth, toDate, true, true)
 end
 
--- The days a period covers, as the Dashboard names them: a day and a week
+-- The days a period covers, as the main window names them: a day and a week
 -- with their weekdays, a month by its name ("November 2026"). For "all",
 -- fromDay and toDay are the first and the last day with logged time, and
 -- with none the label is "All time".
@@ -286,7 +307,7 @@ local function rangeLabel(unit, fromDay, toDay)
     return spanLabel(fromDay, toDay, unit ~= "all")
 end
 
--- What follows "worked" beside the Dashboard's total: "today", "this week",
+-- What follows "worked" beside the main window's total: "today", "this week",
 -- "this month" for the period today lies in, "in total" for all time, and
 -- the days themselves for a period that is over.
 local function periodPhrase(unit, fromDay, toDay, today)
@@ -531,7 +552,7 @@ local function hideSmallProjects(report, minSeconds)
     return shown, hidden
 end
 
--- "2026-11-23" as "2026-11-23  Mon": the name of a day in the Dashboard's
+-- "2026-11-23" as "2026-11-23  Mon": the name of a day in the main window's
 -- table, which sorts by text, so the day is written the way that sorts
 local function dayLabel(date)
     local year, month, day = date:match("^(%d+)-(%d+)-(%d+)$")
@@ -578,29 +599,37 @@ local function shareText(part, whole)
     return percent .. "%"
 end
 
--- A report regrouped for the Dashboard's table. groupBy is a REPORT_GROUPS ID,
--- sortId a REPORT_SORTS ID (left out: the grouping's own, DEFAULT_SORT).
--- startDays, from projectStartDays, gives the projects their real start;
--- without it a row starts on its first day in the report. detail is one of
--- the grouping's details (left out: the usual one): "page" puts a project's
--- pages underneath it in place of its timelines, each with its share of the
--- project's working time in its label ("Edit  62%").
+-- A report regrouped for the table of the main window. groupBy is a
+-- REPORT_GROUPS ID, sortId a REPORT_SORTS ID (left out: the grouping's own,
+-- DEFAULT_SORT). startDays, from projectStartDays, gives the projects their
+-- real start; without it a row starts on its first day in the report. under
+-- is what the rows open into, a REPORT_LEVELS ID (left out, or one the
+-- grouping cannot take: the grouping's own, see levelUnder). Pages
+-- underneath carry their share of the row's working time in their label
+-- ("Edit  62%"). Timelines under anything but their project are named with
+-- it ("Spring / Cut"), since two projects can each have a "Timeline 1".
 -- Returns { rows = { { key, label, seconds, first, last, started,
 -- children = { { key, label, seconds, kind } } } }, total = seconds }. kind
 -- says what a line underneath stands for: "timeline", "page" or "project".
 -- The level underneath always comes most worked first.
-local function reportView(report, groupBy, sortId, startDays, detail)
-    local childKind = "project"
-    if groupBy == "project" then
-        childKind = detail == "page" and "page" or "timeline"
-    end
+local function reportView(report, groupBy, sortId, startDays, under)
+    local childKind = levelUnder(groupBy, under)
+    local SEPARATOR = "\31"     -- between a project and its timeline in one key: in no name
     local function keysOf(cell)
+        local key = cell.project
         if groupBy == "day" then
-            return cell.date, cell.project
+            key = cell.date
         elseif groupBy == "page" then
-            return cell.page, cell.project
+            key = cell.page
         end
-        return cell.project, childKind == "page" and cell.page or cell.timeline
+        if childKind == "page" then
+            return key, cell.page
+        elseif childKind == "project" then
+            return key, cell.project
+        elseif groupBy == "project" then
+            return key, cell.timeline
+        end
+        return key, cell.project .. SEPARATOR .. cell.timeline
     end
 
     local rows, byKey = {}, {}
@@ -653,6 +682,10 @@ local function reportView(report, groupBy, sortId, startDays, detail)
             if childKind == "page" then
                 local share = shareText(workSeconds(child.seconds), rowWork)
                 child.label = pageLabel(child.key) .. (share ~= "" and ("  " .. share) or "")
+            elseif childKind == "timeline" and groupBy ~= "project" then
+                local project, timeline = child.key:match("^(.-)" .. SEPARATOR .. "(.*)$")
+                child.label = (project ~= "" and project or EMPTY_NAMES.project) .. " / "
+                    .. (timeline ~= "" and timeline or EMPTY_NAMES.timeline)
             else
                 child.label = child.key ~= "" and child.key or EMPTY_NAMES[childKind]
             end
@@ -747,7 +780,7 @@ local function sortedForTable(rows, column, descending, cellText)
     return sorted
 end
 
--- The working time of a report by where it was spent, for the Dashboard's
+-- The working time of a report by where it was spent, for the main window's
 -- bar: the active time on each Resolve page, the most first, and after the
 -- pages every render as one part, whichever page it ran on. A page without
 -- active time is left out. Only the first maxPages pages are named: the
@@ -1004,7 +1037,7 @@ local function hoursText(seconds)
 end
 
 -- A report as the summary CSV: one row per day, project, timeline and page.
--- The page is written as the Dashboard shows it ("Edit"); none stays empty.
+-- The page is written as the main window shows it ("Edit"); none stays empty.
 local function summaryCsv(report)
     table.sort(report.cells, function(a, b)
         if a.date ~= b.date then return a.date < b.date end
@@ -1121,7 +1154,7 @@ local function runExport(outputDir, exportDir, fromDay, toDay, files)
     }
 
     -- The rows file holds the rows as they were logged; the summary counts
-    -- a row without a page on the page before it, as the Dashboard does
+    -- a row without a page on the page before it, as the main window does
     local carryPage = pageCarrier()
     local function addToSummary(fields)
         addToReport(result.summary, carryPage(fields))
@@ -1195,6 +1228,8 @@ return {
     DEFAULT_UNIT = DEFAULT_UNIT,
     REPORT_GROUPS = REPORT_GROUPS,
     DEFAULT_GROUP = DEFAULT_GROUP,
+    REPORT_LEVELS = REPORT_LEVELS,
+    levelUnder = levelUnder,
     REPORT_SORTS = REPORT_SORTS,
     DEFAULT_SORT = DEFAULT_SORT,
     tableSort = tableSort,

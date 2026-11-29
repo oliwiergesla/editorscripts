@@ -165,7 +165,7 @@ local function checkPauseAndColumns(check)
         and Dialog.timingLine({ pause = 0, change = 0.021, back = 0 }) == "took 0.02 s: no logger to pause, files 0.02 s",
         Dialog.timingLine({ held = "paused", pause = 0.124, change = 0.02, back = 0.05 }))
 
-    -- The Dashboard table's columns, against a stand-in for the table
+    -- The table's columns, against a stand-in for the table
     local function fakeTree(width)
         local tree = { ColumnWidth = {}, width = width }
         function tree:Size()
@@ -531,37 +531,50 @@ local function checkPauseAndColumns(check)
         and Dialog.statusAlert({ otherCopy = true, stuck = true }) == nil
         and Dialog.statusAlert({ installed = true, running = true }) == nil
         and Dialog.statusAlert({ installed = true, stuck = true }) == "stuck")
-    local stuckCard, stuckTall = Dialog.statusCardHtml({ installed = true, stuck = true, loggerPid = 4242 })
-    local runningCard, runningTall = Dialog.statusCardHtml({ installed = true, running = true, since = "09:00" })
+    -- The status box of the Settings window: its text, and the height it
+    -- needs, which is the usual one for two short lines
+    local stuckCard, stuckHeight = Dialog.statusCardHtml({ installed = true, stuck = true, loggerPid = 4242 })
+    local runningCard, runningHeight = Dialog.statusCardHtml({ installed = true, running = true, since = "09:00" })
     check("a logger that is not responding: the box says so and names its process, in a third line",
         stuckCard:find("The logger is not responding", 1, true) ~= nil
-        and stuckCard:find("fuscript.exe (process 4242) in Task Manager", 1, true) ~= nil and stuckTall == true
+        and stuckCard:find("fuscript.exe (process 4242) in Task Manager", 1, true) ~= nil and stuckHeight > 62
         and runningCard:find("not responding", 1, true) == nil
-        and runningCard:find("Logger running since 09:00", 1, true) ~= nil and runningTall == false)
-    local offCard = Dialog.statusCardHtml({})
-    local otherCard, otherTall = Dialog.statusCardHtml({ otherCopy = true, otherDir = "/Scripts/Other" })
-    check("the box while logging is off, and while another copy has it on",
+        and runningCard:find("Automatic logging is on", 1, true) ~= nil
+        and runningCard:find("Logger running since 09:00", 1, true) ~= nil and runningHeight == 62, stuckHeight)
+    local offCard, offHeight = Dialog.statusCardHtml({})
+    local otherCard, otherHeight = Dialog.statusCardHtml({ otherCopy = true, otherDir = "/Scripts/Other" })
+    local waitCard, waitHeight = Dialog.statusCardHtml({ installed = true, waiting = true })
+    check("the box while logging is off, while another copy has it on, and while the logger waits",
         offCard:find("Automatic logging is off", 1, true) ~= nil
-        and offCard:find("Time in Resolve is not being recorded.", 1, true) ~= nil
-        and otherCard:find("runs from another copy", 1, true) ~= nil
-        and otherCard:find("Disable it there before enabling it here", 1, true) ~= nil and otherTall == true)
+        and offCard:find("Nothing is being recorded.", 1, true) ~= nil and offHeight == 62
+        and otherCard:find("Logging on in another copy", 1, true) ~= nil
+        and otherCard:find("/Scripts/Other", 1, true) ~= nil
+        and otherCard:find("Disable it there first.", 1, true) ~= nil and otherHeight > 62
+        and waitCard:find("Waiting for a project to open", 1, true) ~= nil and waitHeight == 62, offHeight)
 
-    -- The state of the logging at the top right: the dot's color, whether
-    -- it is filled, and the text
+    -- The state of the logging beside the total: the dot's color, whether
+    -- it is filled, and the text. An alert says it above the period instead.
     local function plain(html)
         return (html:gsub("<[^>]+>", ""):gsub("&nbsp;", " "))
     end
     local onColor, onFilled, onText = Dialog.statusLine({ installed = true, running = true, since = "14:14" })
-    local offColor, offFilled, offText = Dialog.statusLine({})
-    local _, stuckFilled, stuckText = Dialog.statusLine({ installed = true, stuck = true })
-    local _, idleFilled, idleText = Dialog.statusLine({ installed = true })
+    local idleColor, idleFilled, idleText = Dialog.statusLine({ installed = true })
     local _, _, otherText = Dialog.statusLine({ otherCopy = true, running = true })
-    check("the state at the top right: on with the time it started, off, not responding, not running",
-        onFilled == true and plain(onText) == "Logging on  since 14:14" and onColor ~= offColor
-        and offFilled == false and plain(offText) == "Logging off"
-        and stuckFilled == false and plain(stuckText) == "Logger not responding"
+    check("the state beside the total: on, on without a logger, on in another copy; none during an alert",
+        onFilled == true and plain(onText) == "Logging on" and onColor ~= idleColor
         and idleFilled == false and plain(idleText) == "Logging on  logger not running"
-        and plain(otherText) == "Logging on  in another copy", plain(onText))
+        and plain(otherText) == "Logging on  in another copy"
+        and Dialog.statusLine({}) == nil and Dialog.statusLine({ installed = true, stuck = true }) == nil,
+        plain(onText))
+
+    -- A path in a box: the home folder as a tilde, the middle cut out of a long one
+    local home = os.getenv("HOME")
+    check("a path in a box starts at the home folder's tilde and is cut in the middle when long",
+        Dialog.displayPath("/Volumes/Work/Logs", 40) == "/Volumes/Work/Logs"
+        and #Dialog.displayPath("/Volumes/" .. string.rep("x", 80) .. "/Logs", 40) <= 40
+        and (not home or #home < 2
+            or Dialog.displayPath(home .. "/Documents/Time", 40) == "~/Documents/Time"),
+        Dialog.displayPath("/Volumes/Work/Logs", 40))
 
     for _, path in ipairs({ paths.settings, paths.journal, paths.heartbeat, paths.stop, paths.log }) do
         os.remove(path)
@@ -646,8 +659,34 @@ local function checkPagesAndShares(check)
         Report.reportView(report, "project").rows[1].children[1].label == "Cut"
         and Report.reportView(report, "project").rows[1].children[1].kind == "timeline"
         and Report.reportView(report, "project", nil, nil, "timeline").rows[1].children[2].label == "Grade"
-        and Report.reportView(report, "day", nil, nil, "page").rows[1].children[1].kind == "project"
-        and Report.reportView(report, "page", nil, nil, "page").rows[1].children[1].label == "Job")
+        and Report.reportView(report, "project", nil, nil, "project").rows[1].children[1].kind == "timeline")
+    -- What the rows of the other groupings open into
+    local dayPages = Report.reportView(report, "day", nil, nil, "page").rows[1]
+    local dayTimelines = Report.reportView(report, "day", nil, nil, "timeline").rows[1]
+    local timelineSum = 0
+    for _, child in ipairs(dayTimelines.children) do
+        timelineSum = timelineSum + Report.loggedSeconds(child.seconds)
+    end
+    check("a day and a page open into projects, unless the settings ask for something else they can show",
+        Report.reportView(report, "day").rows[1].children[1].label == "Job"
+        and Report.reportView(report, "day").rows[1].children[1].kind == "project"
+        and Report.reportView(report, "page").rows[1].children[1].kind == "project"
+        and Report.reportView(report, "page", nil, nil, "page").rows[1].children[1].label == "Job"
+        and dayPages.children[1].kind == "page" and dayPages.children[1].label == "Deliver  60%"
+        and #dayPages.children == 4, dayPages.children[1].label)
+    check("timelines under a day or a page are named with their project, and add up to the row",
+        dayTimelines.children[1].kind == "timeline" and dayTimelines.children[1].label:find("^Job / ") ~= nil
+        and timelineSum == Report.loggedSeconds(dayTimelines.seconds)
+        and Report.reportView(report, "page", nil, nil, "timeline").rows[1].children[1].label:find("^Job / ") ~= nil,
+        dayTimelines.children[1].label)
+    local twoProjects = Report.newReport()
+    Report.addSeconds(twoProjects, "2026-03-10", "One", "Timeline 1", "edit", "active", 600)
+    Report.addSeconds(twoProjects, "2026-03-10", "Two", "Timeline 1", "edit", "active", 300)
+    Report.addSeconds(twoProjects, "2026-03-10", "", "", "edit", "active", 60)
+    local sameName = Report.reportView(twoProjects, "day", nil, nil, "timeline").rows[1].children
+    check("two projects' timelines of one name stay two lines under a day",
+        #sameName == 3 and sameName[1].label == "One / Timeline 1" and sameName[2].label == "Two / Timeline 1"
+        and sameName[3].label == "(no project) / (no timeline)", sameName[1].label)
     local awayOnly = Report.newReport()
     Report.addSeconds(awayOnly, "2026-03-10", "Parked", "T", "edit", "away", 600)
     check("a project without working time lists its pages without a share",
@@ -663,21 +702,43 @@ local function checkPagesAndShares(check)
     local refused = Dialog.deletePlaced(paths, folder .. "_hook", folder, nil, nil, "All time",
         { { row = job, rowIndex = 1 }, pageLine }, function() error("the warning was shown") end)
     check("a selection holding a page deletes nothing, the project selected with it included",
-        refused.note == "Set Show to Timelines to delete a single timeline." and not refused.changed
+        refused.note == "Set Then by to Timeline in Settings to delete a single timeline." and not refused.changed
         and Core.readFile(dayFile) == asLogged
         and (Core.readFile(paths.log) or ""):find("delete refused, 1 of the selected line(s) are pages", 1, true) ~= nil,
         refused.note)
 
-    check("the Show menu's choice is remembered, and only the Project grouping has one",
-        Core.normalizeSettings({ reportDetail = "page" }).reportDetail == "page"
-        and Core.normalizeSettings(nil).reportDetail == "" and Core.normalizeSettings({ reportDetail = 3 }).reportDetail == ""
-        and Report.REPORT_GROUPS[1].id == "project" and Report.REPORT_GROUPS[1].details[1].id == "timeline"
-        and Report.REPORT_GROUPS[1].details[2].id == "page" and Report.REPORT_GROUPS[2].details == nil
-        and Report.REPORT_GROUPS[3].details == nil)
-    check("the window: 600 by 680 on screen at its smallest, the Settings column as wide as its content there",
-        CONFIG.DIALOG_WIDTH == 580 and CONFIG.DIALOG_MIN_HEIGHT == 660
+    local kept = Core.normalizeSettings({ reportUnder = { project = "page", day = 3, page = "timeline" } }).reportUnder
+    check("what each grouping opens into is remembered, a project's from before the others had the choice too",
+        kept.project == "page" and kept.day == "" and kept.page == "timeline"
+        and Core.normalizeSettings({ reportDetail = "page" }).reportUnder.project == "page"
+        and Core.normalizeSettings({ reportDetail = "page", reportUnder = { project = "timeline" } }).reportUnder.project
+            == "timeline"
+        and Core.normalizeSettings(nil).reportUnder.project == "" and Core.normalizeSettings(nil).reportUnder.day == ""
+        and Core.normalizeSettings({ reportDetail = "page" }).reportDetail == nil)
+    check("a grouping opens into any level but its own, and into its own choice when left alone",
+        Report.levelUnder("project", "") == "timeline" and Report.levelUnder("project", "page") == "page"
+        and Report.levelUnder("project", "project") == "timeline"
+        and Report.levelUnder("day", nil) == "project" and Report.levelUnder("day", "timeline") == "timeline"
+        and Report.levelUnder("day", "page") == "page"
+        and Report.levelUnder("page", "page") == "project" and Report.levelUnder("page", "timeline") == "timeline"
+        and Report.levelUnder("nonsense", "nonsense") == "timeline"
+        and #Report.REPORT_LEVELS == 3 and Report.REPORT_LEVELS[1].label == "Project"
+        and Report.REPORT_LEVELS[2].label == "Timeline" and Report.REPORT_LEVELS[3].label == "Page"
+        and Report.REPORT_GROUPS[1].id == "project" and Report.REPORT_GROUPS[2].under == "project")
+    check("the main window: 640 by 640 on screen at its smallest, 1220 by 1020 at its largest, with room for the first-run column",
+        CONFIG.DIALOG_WIDTH + 20 == 640 and CONFIG.DIALOG_MIN_HEIGHT + 20 == 640
         and CONFIG.DIALOG_WIDTH + CONFIG.DIALOG_MAX_EXTRA_WIDTH == 1200
-        and CONFIG.COLUMN_WIDTH == CONFIG.DIALOG_WIDTH - 2 * CONFIG.DIALOG_PADDING)
+        and CONFIG.DIALOG_MIN_HEIGHT + CONFIG.DIALOG_MAX_EXTRA_HEIGHT == 1000
+        and CONFIG.COLUMN_WIDTH <= CONFIG.DIALOG_WIDTH - 2 * CONFIG.DIALOG_PADDING)
+    -- Resolve puts 10 px around a window's content
+    check("the Settings window is 560 by 624 on screen and the Export window 520 by 500",
+        CONFIG.SETTINGS_DIALOG_WIDTH + 20 == 560 and CONFIG.SETTINGS_DIALOG_HEIGHT + 20 == 624
+        and CONFIG.EXPORT_DIALOG_WIDTH + 20 == 520 and CONFIG.EXPORT_DIALOG_HEIGHT + 20 == 500)
+    -- Two arrows of 32 with 6 to the days between them, 10, the menu, and
+    -- at the right the gear and Export CSV in 141
+    check("the row of the period fits the smallest window",
+        32 + 6 + CONFIG.RANGE_LABEL_WIDTH + 6 + 32 + 10 + CONFIG.UNIT_MENU_WIDTH + 141
+            <= CONFIG.DIALOG_WIDTH - 2 * CONFIG.DIALOG_PADDING)
     check("the settings no longer name an alignment for the hours: every cell stays at the left of its column",
         CONFIG.ALIGN_HOURS == nil and CONFIG.REPORT_TIME_LENGTH == nil)
 
@@ -692,10 +753,10 @@ local function checkPagesAndShares(check)
         and not utils.directoryExists(exportDir))
 end
 
--- The checks for the Dashboard: the periods its arrows step through, the bar
+-- The checks for the main window: the periods its arrows step through, the bar
 -- under the total, and the bar over the table. A function of their own for
 -- the same reason.
-local function checkDashboard(check)
+local function checkMainWindow(check)
     local dash = Core.GLYPHS.DASH
     local function range(unit, anchor)
         local from, to = Report.unitRange(unit, anchor)
@@ -733,7 +794,7 @@ local function checkDashboard(check)
         and Report.periodPhrase("week", "2026-11-16", "2026-11-22", "2026-11-29") == "Mon 16 " .. dash .. " Sun 22 Nov 2026"
         and Report.periodPhrase("month", "2026-10-01", "2026-10-31", "2026-11-29") == "in October 2026"
         and Report.periodPhrase("all", nil, nil, "2026-11-29") == "in total")
-    check("the Dashboard's periods: week first, then day, month and all time",
+    check("the main window's periods: week first, then day, month and all time",
         Report.DEFAULT_UNIT == "week" and Report.PERIOD_UNITS[1].id == "week" and Report.PERIOD_UNITS[4].id == "all"
         and Report.PERIOD_UNITS[4].label == "All time" and Report.indexOfId(Report.PERIOD_UNITS, "month") == 3
         and Report.indexOfId(Report.PERIOD_UNITS, "this_month") == nil)
@@ -847,7 +908,7 @@ local function checkDashboard(check)
     os.remove(renders)
     os.remove(day)
     os.remove(folder)
-    check("the Dashboard test folder is cleaned up", not utils.directoryExists(folder))
+    check("the main window test folder is cleaned up", not utils.directoryExists(folder))
 end
 
 local function addWindowsChecks()
@@ -1607,7 +1668,7 @@ local function runSelfTest()
     local keepMain, keepScratch = aTimeRow("2026-03-10", 700, "active", keepName, "Main"),
         aTimeRow("2026-03-10", 50, "away", keepName, "Scratch")
     local keepNamedJunk = aTimeRow("2026-03-10", 30, "active", keepName, "Junk")  -- a timeline named like a project
-    local tornRow = "2026-03-10,s,e,40,active,Junk"     -- cut short after the project: the Dashboard counts it
+    local tornRow = "2026-03-10,s,e,40,active,Junk"     -- cut short after the project: the main window counts it
     local tornLine = "2026-03-10,s,e"                   -- cut short before the seconds: no row at all
     local junkAlone = aTimeRow("2026-03-11", 900, "render", "Junk", "T1")
     local junkRender, keepRender = aRenderRow("2026-03-10", "Junk", "T1"), aRenderRow("2026-03-10", keepName, "Main")
@@ -1648,7 +1709,7 @@ local function runSelfTest()
         and Core.readFile(utils.joinPath(keptFolder, "2026-03-11_time.csv")) == fileOf(Core.TIME_HEADER, { junkAlone })
         and Core.readFile(utils.joinPath(keptFolder, "2026-03-10_renders.csv")) == fileOf(Core.RENDER_HEADER, { junkRender }))
     local afterDelete = Report.loadReport(delFolder, nil, nil, nil)
-    check("the Dashboard and exports never read the Deleted folder", afterDelete ~= nil and afterDelete.days == 2
+    check("the main window and exports never read the Deleted folder", afterDelete ~= nil and afterDelete.days == 2
         and afterDelete.total.active == 600 + 300 + 700 + 30 and afterDelete.total.render == nil
         and Report.exportPreview(delFolder, nil, nil).days == 2, afterDelete and afterDelete.total.active)
 
@@ -1983,7 +2044,7 @@ local function runSelfTest()
 
     checkPauseAndColumns(check)
     checkPagesAndShares(check)
-    checkDashboard(check)
+    checkMainWindow(check)
     if WIN then
         WIN.selfTest(check)
     end

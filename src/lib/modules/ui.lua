@@ -210,6 +210,20 @@ local FOOTER_LOGO_HOVER_PNG = "iVBORw0KGgoAAAANSUhEUgAAACIAAAAgCAYAAAB3j6rJAAAAB
 -- 1x1 fully transparent PNG, stretched over the logo as an invisible link
 local TRANSPARENT_PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII="
 
+-- Small images for controls, as base64 PNG. Each is a 2x export, so it stays
+-- sharp on HiDPI screens. A stylesheet and a ui:Icon load images from files
+-- only, never from data URIs, so UI.controlImagePath writes them to the
+-- script's data folder.
+local CONTROL_IMAGES = {
+    -- A gear in the tertiary button's text color (#B4B4B4): 32x32, shown at 16x16
+    gear = { file = "resolvekit_gear.png",
+        png = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAADhlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAAqACAAQAAAABAAAAIKADAAQAAAABAAAAIAAAAACPTkDJAAAE0UlEQVRYCe2WTWhcVRTHZ5JJdBJsRlAsBqFBbVHULhIotgsNUVCcJExTA5ZYqC78aIVqBV1JqBvF2kgaJLqMg4v4kW8JtiUpYkshhqKrdJFiMY2IyKRiRvM1/v6v77zc95wxti71wJ3zfe6559xz38Ri/3WI/9sCDA0N7S4vL99eKBRmWGdbWlouXkvMxD8xHhkZqcLuGdaZ5ubmadenrKzsUfjn4/F4TGt0dPQ7Enkduy9cu1J0WSmFydl8D/QFgh9nvWhyw8huNNrH9yP7NSIryZZMoLOzM8Fpegn2CatWEThZe19fX7UbDVk0gXPpdPor1+bv6JItqK+vvw3HJ1xnErkplUo9OTAwMEnfH6T8t6O/z7VZW1t7x+VFK+nZ2dk/ONRKVFeyAvRwbnV19RFO+JPrxKZdFRUVF8EfIz/KchP4DfuCa08VbwZONjQ09LhyozecAm75A5x2EodNrHJz3ACP5XK5vclksrqysvJLKuclSXX2MCWfub4bJpDNZjfV1NR8Q5C7zJFD5qFPsWZ82TZwEzZJn9d9mYGvhK9zZHP5fP7u9vZ2+XsQugODg4M7Kfultra2H8yAnqvUtrnK+97KysqRTCaTMxth7kWK1rwBeYjF3vFtJLEGltoD6Fqq8ixM0I51LVL69S3oHhz7KVcXfb4Dp889b4aA5Pa1trZmfb4oomUdtKwPZSg2PGELp8HHuF8j5hwYcYItulymEMYhRwIpX9bFeL0iur+/n4MkX0L3mHjsxintcSstBzmG+GXpAF3Mt5aWlj6ist9fFa3/BlOQSCR2rouvUrY5AfLLy8tHJNXmVVVVE+jehm3UEi2ZdLKRrXxEA9W0LFtscymDBAiii1QKTlnPdXKMdsiQTSa1RAM7fF3Mt9Ul9UBvhtFRHCRAoHmUJ/yAZ6AvOcZ223W7rOyT9LJRy5Iwne8X+PgPlhNunQymgEC9iLU8oI+HIfTQXC8E94sAR4kXxCLhHvZTJWNBAtFdmILLZG7ioD04j3PSRtbDfKgmZCBaWDphH7YaEcXY/2KyYAcTGGbkzhoNbtKci9dtB50TrY1tc8l8nfcmwDfJphiQ6AWTl0ogzlTcidHPMmSTpP/IxDRqi4uL6vtrqFSBCdGS2RjKVj7yBeZYwYklYCq+Fha4fdKIbeYm78dZr5UScOG6HiKS201lxhnTp6APEDBB/7db4FAC9PQgm6vELqzClPsC7ynWnNtYmmH0KfblYzxeabMRZo9bSMCrrPhoAvrrpX8/3h8QGZD1EvxlyC3iBcj0yGz0MZpbWFi4t6Oj44rnVOIndAfIbBE7fUwMfofI8GlVycZMSEJJVpp12F+irecyW4Wv5Su6z3xK4VAFzIiZ7eWUTxOklQqeNDnlyyD7AP5Wk0Xwj/CbXRnjfID/AO+7MpcOVcAUU1NTB7mpu9zNpSOYxs8+ThItsF5Fvpd7UccH5yEJXeAt6RkeHn7clbl00YfI/+923jUUTbAXQBUmp0pXaNu7xgtTPY1moyP7cHp6+oTDh8iiCYQsfKa7u/sGyv+cq4PXhISAavSSqN4Jzf8hEvw0ZBBhirYgYuOxdQCEeuzCXxKYn58fYHNVautGmytQ0Uvo7hCl9ceFV3IXp9dbv8I9eTNq8z9/LRX4E1ytABb+HCNGAAAAAElFTkSuQmCC" },
+    -- An up and a down chevron (#969696), for a menu drawn without its box:
+    -- 16x24, shown at 8x12
+    chevrons = { file = "resolvekit_chevrons.png",
+        png = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAYCAYAAADzoH0MAAAAAXNSR0IArs4c6QAAADhlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAAqACAAQAAAABAAAAEKADAAQAAAABAAAAGAAAAAAn7RgJAAAA6ElEQVQ4EbWTYQ6DIAyFBS+2nQe9wPw7dwHlPNvFNMszeaZgi5pNEwKh73tUWqrqym8YhhtG6QxvBcdxfNR1/cbA2tI5LQDAe9/L2DzPXdM0L7mH9cZAgwlpJolBDgMALLPJTVYDDWbKpdhiUBIwfUvjUCbcNIV5itzHHGPsnHNP7k3TdE/KWIIBhRB63gtNlvlIw0jgrF6yF63PpiT1SRX2LhH5y3JuqoCOg8D6UQlT49u2/cjSWCY5DAbsf1qZ6WinIHboMdEkb1fuY9Yuef0FKdRMNBhM8hZokve8BVNvzrJhTNGvgS/7QMygYt4CbAAAAABJRU5ErkJggg==" },
+}
+
 -- Rich-text link to the website around the given image, sized to the footer
 -- logo. Keep the tags free of whitespace, or Qt renders it as underlined link
 -- text beside the image.
@@ -1070,6 +1084,25 @@ local function createFooterLogo(ui)
     end
 
     return ui:Label(label)
+end
+
+--- Path of one of the small control images on disk: "gear" (for a button's
+-- ui:Icon{ File = path }, shown at 16x16) or "chevrons" (for a stylesheet's
+-- image: url("path"), shown at 8x12). The file is written to the script's
+-- data folder the first time it is asked for.
+-- @param name string "gear" or "chevrons"
+-- @return string|nil The path, with forward slashes on every platform (a
+--         stylesheet reads "\" as an escape); nil when the image is unknown,
+--         the file cannot be written, or its path cannot stand inside a
+--         stylesheet's quotes. Build the control without the image then.
+function UI.controlImagePath(name)
+    local image = CONTROL_IMAGES[name]
+    local write = UI._writeEmbeddedFile
+    local path = image and write and write(image.file, image.png) or nil
+    if not path or path:find('["\n]') then
+        return nil
+    end
+    return (path:gsub("\\", "/"))
 end
 
 --- Creates a reusable footer element for script dialogs

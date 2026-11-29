@@ -221,6 +221,7 @@ ResolveKit.runWithDialogBusy = UI.runWithDialogBusy
 
 -- UI Elements
 ResolveKit.createFooter = UI.createFooter
+ResolveKit.controlImagePath = UI.controlImagePath
 ResolveKit.fitDialogHeight = UI.fitDialogHeight
 ResolveKit.prewarmDialogSections = UI.prewarmDialogSections
 ResolveKit.toggleDialogSections = UI.toggleDialogSections
