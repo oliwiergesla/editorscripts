@@ -405,10 +405,25 @@ local function processTimeline(project, timelineInfo, newName, targetResolution,
 
     local widthSet = duplicatedTimeline:SetSetting("timelineResolutionWidth", targetResolution.width)
     local heightSet = duplicatedTimeline:SetSetting("timelineResolutionHeight", targetResolution.height)
-    if not widthSet or not heightSet then
+
+    -- Judge by what the duplicate reads back: one at another resolution
+    -- carries the new name all the same, so it must not count as created.
+    -- Only when nothing can be read back do the writes' own answers decide.
+    local actualWidth = tonumber(duplicatedTimeline:GetSetting("timelineResolutionWidth"))
+    local actualHeight = tonumber(duplicatedTimeline:GetSetting("timelineResolutionHeight"))
+    local resolutionSet
+    if actualWidth and actualHeight then
+        resolutionSet = actualWidth == tonumber(targetResolution.width)
+            and actualHeight == tonumber(targetResolution.height)
+    else
+        resolutionSet = widthSet and heightSet
+    end
+    local wrongResolution = nil
+    if not resolutionSet then
+        wrongResolution = string.format("%sx%s", tostring(actualWidth or "?"), tostring(actualHeight or "?"))
         utils.printWarning("Could not set resolution " .. targetResolution.width .. "x" ..
                            targetResolution.height .. " for: " .. newName ..
-                           " (timeline was created; verify its settings)")
+                           " (it was created and is " .. wrongResolution .. ")")
     end
 
     local clipsDeleted = 0
@@ -449,6 +464,11 @@ local function processTimeline(project, timelineInfo, newName, targetResolution,
         end
     end
 
+    if wrongResolution then
+        -- The duplicate stays: removing it is the user's call
+        return true, nil, clipsDeleted, wrongResolution
+    end
+
     utils.printSuccess("Created: " .. newName)
     return true, nil, clipsDeleted
 end
@@ -466,10 +486,22 @@ if not ctx then
     return
 end
 
-local project = ctx.project
-local mediaPool = ctx.mediaPool
 local ui = ctx.ui
 local dispatcher = ctx.dispatcher
+
+-- The window stays open across a project switch: every action works on the
+-- project that is open now, never on the one the script was started in.
+-- Returns: project, mediaPool, or nil after saying on screen that none is open
+local function openProject()
+    local project, mediaPool = utils.refreshProject(ctx)
+    if not project then
+        utils.printError(mediaPool or "No project is open")
+        utils.showErrorDialog(ui, dispatcher,
+            "No project is open.\nOpen a project and try again.", "No Project Open")
+        return nil
+    end
+    return project, mediaPool
+end
 
 -- Build dialog once; it stays open while timelines are processed
 -- (progress window opens on top)
@@ -620,6 +652,11 @@ local function runCreate(selectedResolution, autoDetect, resetVersion, removeDis
     print("Reset Version: " .. resetLabel)
     print("Remove Disabled Clips: " .. (removeDisabled and "Yes" or "No"))
 
+    local project, mediaPool = openProject()
+    if not project then
+        return
+    end
+
     -- Get selected timelines from Media Pool (check directly in handler)
     local selectedTimelines = utils.requireSelectedTimelines(project, mediaPool, ui, dispatcher)
     if not selectedTimelines then
@@ -685,6 +722,9 @@ local function runCreate(selectedResolution, autoDetect, resetVersion, removeDis
     local successCount = 0
     local failedCount = 0
     local failedTimelines = {}
+    -- Duplicates that exist but did not take the resolution: neither created
+    -- as asked nor failed
+    local wrongResolutionTimelines = {}
     local totalClipsDeleted = 0
 
     -- Create progress window
@@ -705,9 +745,17 @@ local function runCreate(selectedResolution, autoDetect, resetVersion, removeDis
             progress.update(i, op.name, string.format('[%d/%d] Processing: %s -> %s\n', i, timelineCount, op.name, op.newName))
         end
 
-        local success, procErr, clipsDeleted = processTimeline(project, op, op.newName, selectedResolution, removeDisabled)
+        local success, procErr, clipsDeleted, wrongResolution = processTimeline(project, op, op.newName, selectedResolution, removeDisabled)
 
-        if success then
+        if success and wrongResolution then
+            totalClipsDeleted = totalClipsDeleted + (clipsDeleted or 0)
+            table.insert(wrongResolutionTimelines, { name = op.newName, resolution = wrongResolution })
+
+            if progress then
+                progress.update(i, op.newName, utils.statusLine("WARN",
+                    string.format('Created at the wrong resolution (%s): %s', wrongResolution, op.newName)) .. '\n')
+            end
+        elseif success then
             successCount = successCount + 1
             totalClipsDeleted = totalClipsDeleted + (clipsDeleted or 0)
 
@@ -734,8 +782,13 @@ local function runCreate(selectedResolution, autoDetect, resetVersion, removeDis
     -- Final summary update
     if progress then
         local summaryMsg = string.format("Complete: %d created, %d failed", successCount, failedCount)
+        if #wrongResolutionTimelines > 0 then
+            summaryMsg = string.format("Complete: %d created, %d at the wrong resolution, %d failed",
+                successCount, #wrongResolutionTimelines, failedCount)
+        end
         progress.update(timelineCount, summaryMsg, string.format('Complete: %d/%d succeeded\n', successCount, timelineCount), true)
-        utils.sleep(1)
+        -- Long enough to read when something needs a look afterwards
+        utils.sleep(#wrongResolutionTimelines > 0 and 3 or 1)
         progress.hide()
     end
 
@@ -746,6 +799,14 @@ local function runCreate(selectedResolution, autoDetect, resetVersion, removeDis
 
     if totalClipsDeleted > 0 then
         print("Total disabled clips removed: " .. totalClipsDeleted)
+    end
+
+    if #wrongResolutionTimelines > 0 then
+        utils.printWarning("Created at the wrong resolution, " .. #wrongResolutionTimelines
+            .. " timeline(s). They were kept; check or delete them:")
+        for _, entry in ipairs(wrongResolutionTimelines) do
+            print("  - " .. entry.name .. " (is " .. entry.resolution .. ")")
+        end
     end
 
     if failedCount > 0 then
