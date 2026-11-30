@@ -4,7 +4,7 @@ This file provides guidance to AI coding agents (Claude Code, Codex, Cursor, and
 
 ## Overview
 
-This is a collection of Lua scripts for DaVinci Resolve 20 that automate timeline operations, media management, and rendering workflows. Scripts are accessed within Resolve via `Workspace → Scripts`.
+This is a collection of Lua scripts for DaVinci Resolve 20 and later that automate timeline operations, media management, and rendering workflows. Scripts are accessed within Resolve via `Workspace → Scripts`.
 
 ## Documentation Resources
 
@@ -12,15 +12,15 @@ This is a collection of Lua scripts for DaVinci Resolve 20 that automate timelin
 Every Resolve install ships the current API docs locally; prefer these over any website for API questions:
 - **macOS:** `/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/` — `DaVinciResolveScript.pyi` (the full function reference; Python type stubs, but the same API Lua calls), `README.md` (concepts, settings/property keys, deprecated functions and calling conventions) and `CHANGELOG.md` (API changes per Resolve version — useful for `MIN_RESOLVE` pins). Since Resolve 21.1 the README no longer lists functions, and the changelog omits some additions — the `.pyi` is the only complete list. Installs older than 21.1 ship `README.txt` / `CHANGELOG.txt` instead, with the function list inside the README.
 - **Windows:** `%PROGRAMDATA%\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting\` (same files)
-- A local gitignored snapshot of these files may exist outside this repo — convenient to read, but always check its `Last Updated:` line (row 1) against the shipped README before trusting it. A stale snapshot silently hides newly added APIs, so prefer the shipped files above whenever the dates differ.
+- A local gitignored snapshot of these files may exist outside this repo. It is convenient to read, but compare it with the shipped files before trusting it: use `diff`, not the README's `Last Updated:` line, which does not always change when the text does. A stale snapshot silently hides newly added APIs, so prefer the shipped files above whenever they differ.
 - Official example scripts live in `Examples/` next to the README — occasionally useful for API usage the docs describe tersely (their code style predates this repo's conventions; don't pattern-match from them).
 
-### External API Documentation
-- **Resolve Developer Documentation** (a few versions behind — prefer the shipped README above for API questions): https://resolvedevdoc.readthedocs.io/en/latest/index.html
-- **UI Elements pages** — the ONLY documentation of the Fusion UIManager (not covered by the official README):
-  - **Functions:** https://resolvedevdoc.readthedocs.io/en/latest/UI_elements_func.html
-  - **Attributes:** https://resolvedevdoc.readthedocs.io/en/latest/UI_elements_attrb.html
-  - **Events:** https://resolvedevdoc.readthedocs.io/en/latest/UI_elements_events.html
+### UI Manager Documentation
+The files above do not cover the Fusion UIManager (`ui`, `dispatcher`, dialogs). No single source is complete, so read them in this order:
+- **`README.txt` in `Workflow Integrations/`** (shipped, the folder beside `Scripting/`) — its UIManager sections cover what the stubs leave out: the `UIDispatcher` functions, `HGroup`/`VGroup`/gaps and `Weight`, the event names per element, the keys an event handler receives, and the `Events` attribute. It also lists the main attributes and functions per element, with arguments. It is an introduction, not a full list, and has no Timer or Stack.
+- **`ui_api.pyi`** — type stubs served by the MCP server inside the Resolve app (`ResolveMCP`, tool `get_scripting_api`); not on disk. The fullest list of element functions and attributes, Timer and Stack included, but names only: most entries carry no arguments, types or description, so an empty argument list means "not documented", not "takes none". It has no events, no `UIDispatcher` and no layout elements.
+- **Unofficial website** (written for Resolve 17; many entries are marked untested) — the same lists as the shipped README, with a one-line Python example per function. Use it only for an argument form the two sources above leave open, and never for the Resolve API itself: https://resolvedevdoc.readthedocs.io/en/latest/UI_elements_func.html
+- None of them lists `WindowFlags` values or says which attributes Resolve ignores. For those, the UI Rules below and `ui.lua` are the reference, and they win when a source disagrees with them.
 
 ### Project Structure
 ```
@@ -34,7 +34,7 @@ editorscripts/
 │   │   └── tools/             # Utility tools embedded into every installer (dependency-free)
 │   ├── lib/
 │   │   ├── ResolveKit.lua     # Main utility library (facade)
-│   │   └── modules/           # core, timeline, ui, filesystem, media, platform
+│   │   └── modules/           # core, timeline, ui, filesystem, media
 │   │       ├── docgen/        # Report writers, required by the one script that uses them
 │   │       └── time_tracker/  # The parts of the Time Tracker script (see Scripts in Several Files)
 │   └── scripts/                # Production scripts (snake_case, flat)
@@ -104,7 +104,7 @@ Functions return `value, nil` on success and `nil, "error message"` on failure. 
 
 All runtime files a script generates (settings, state, undo data, logs, launchers) go in hidden folders **next to the script itself** — never in `$HOME`:
 - `.data/` for state/settings/logs — get the path via `utils.getDataDir()` (create with `utils.createDirectory` before writing)
-- `.bin/` for generated shell launchers (StreamDeck scripts)
+- `.bin/` for generated launchers (the files Stream Deck buttons run)
 
 A scratch folder inside a folder the user chose (thumbnails for a report) is claimed with `utils.createNewDirectory`, which is true only when that call made the folder; `utils.createDirectory` is also true for one that was already there. Try another name when the claim is refused, keep the folder until the run ends, and remove only the files the run wrote. Two runs into the same folder then never share one.
 
@@ -156,7 +156,6 @@ See `ui.lua` for complete dialog builder functions. Critical non-obvious rules:
 - Must call `disp:ExitLoop()` to close dialog and resume script execution
 - `ComboBox.CurrentIndex` is 0-based (set initial selection with `combo.CurrentIndex = 0`)
 - **Token buttons** insert via the native `lineEdit:Insert("{" .. token .. "}")` — it lands at the cursor and replaces any selection. Never append to `.Text` by concatenation; that jumps the token to the end and resets the cursor.
-- Common elements: `ComboBox`, `Tree` (multi-select with checkboxes), `TextEdit` (scrollable), `Label`, `Button`
 - **Persistent dialogs run processing inside button handlers** (dialog stays open; progress window opens on top) — never ExitLoop-then-process-then-rebuild the dialog. Any handler that calls the Resolve API or opens a progress window/sub-dialog must run via `utils.runWithDialogBusy(dialog, fn, ...)`: it greys out the `DialogContent` group and drops clicks while the event loop is blocked (queued clicks on enabled-looking buttons would otherwise fire after processing), and always re-enables even if `fn` errors. Instant UI-only handlers (token inserts, section toggles, clipboard copy) stay unwrapped.
 - **A dialog that stays open follows the open project.** The user switches projects under it, so a handler that works on the project starts with `utils.refreshProject(ctx)` (it sets `ctx.project` and `ctx.mediaPool` to the project open now, or returns `nil, error`) and says on screen when no project is open. Never keep `ctx.project` or `ctx.mediaPool` in a file-level local.
 - **Dialogs with several pages use the sidebar layout**: build the body with `utils.createSidebarLayout(ui, {pages = ...})` (the result is the dialog's `MainContent`, followed by the usual `VGap(0, 1)` and footer) and call `utils.wireSidebarPages(win, width, pages, {initial, onShow})` after `applyDialogPlatformAttributes` and BEFORE `fitDialogHeight`. It lays every page out once while the window is hidden and refits the window on each switch. Do not flip page `Hidden` flags yourself.
@@ -192,13 +191,18 @@ Use `utils.createFooter(ui, {scriptName, version})`. Key constraints:
 Always collect items then process in a single API call. Never call `timeline:DeleteClips({clip})` inside a loop — collect all clips first, then call `timeline:DeleteClips(allClips)` once.
 
 ### Mutating-Call UI Tick
-Single mutating calls (`AddMarker`, `DeleteMarkerAtFrame`, per-item `DeleteClips`, changed-value `SetSetting`, `SetName`) block until Resolve's next UI refresh: ~16.6 ms median on a 60 Hz display, while the same calls' minimums are sub-ms — the wait is the tick, not the work. Per-item loops therefore cap at ~60 ops/sec; batch APIs pay the tick once (batch `DeleteClips` ~0.1 ms/item; `DeleteMarkersByColor("All")` clears any count in ~1 ms). This is the *why* behind the Batch API Calls rule. Measured July 2026 (macOS, Resolve 21, local project).
+In a loop, single mutating calls (`AddMarker`, `DeleteMarkerAtFrame`, per-item `DeleteClips`, changed-value `SetSetting`, `SetName`) cost about one display refresh each: ~16.6 ms median on a 60 Hz display, while the same calls' minimums are sub-ms. Per-item loops therefore cap at ~60 ops/sec; batch APIs pay that once (batch `DeleteClips` ~0.1 ms/item; `DeleteMarkersByColor("All")` clears any count in ~1 ms). This is the *why* behind the Batch API Calls rule. Measured July 2026 (macOS, Resolve 21, local project).
+
+A mutating call also returns before Resolve has finished, and the next API call, read or write, waits for the rest. So time a whole sequence, never one call: a lone write after a pause can cost far less (a settled resolution write measured 5 ms), and removing a call can make the one after it slower.
 
 ### Caching for Lookups
 Build hash tables for O(1) access instead of repeated iteration — see `renamer.lua`'s `clipsByUniqueId` undo map. Scope the cache to one operation unless the keys are provably stable; caches held across UI events go stale when the user edits the project underneath them.
 
 ### Full-Dict Property Reads
 `clip:GetClipProperty()` with no argument returns the full property dict (~260 keys) in one call; `GetMetadata()` and `GetSetting()` have the same no-arg form. Measured July 2026 (macOS, local project): a single-key read is ~0.08–0.15 ms, the full dict ~0.45 ms — **break-even at ~3 keys**. Reading **3+ properties from the same clip: take one no-arg snapshot and index it** (keys match the per-key names); at 1–2 properties keep per-key reads — they're faster. Exception: `GetMetadata()`'s no-arg dict costs the same as one single-key read (~0.1 ms) — snapshot at 2+ metadata keys, always. Keep the same `or ""` / nil fallbacks on dict lookups that a per-key read would need, and guard the snapshot itself (`GetClipProperty() or {}`).
+
+### Deprecated Call Forms
+Since Resolve 21.1 the official README lists `GetSetting`/`SetSetting`, `GetProperty`/`SetProperty` and the single-key `GetClipProperty(name)`/`GetMetadata(name)` as deprecated, in favor of `GetSettings`/`SetSettings`, `GetProperties`/`SetProperties` and the no-argument dict reads. They still work, and scripts keep them: never convert a call only to clear a deprecation. A script pinned to `"20.0"` must feature-detect a replacement before calling it, and for 1–2 keys the single-key read is the faster one (above).
 
 ### Batch AppendToTimeline
 Batch `mediaPool:AppendToTimeline()` calls in groups of 100-200 clips (200 on macOS/Linux, 100 on Windows). Measured July 2026 (macOS): chunk size 25–400 makes little difference — per-clip cost is dominated by how full the timeline already is (~0.9 ms near-empty, ~4.3 ms at ~1150 items), so very large builds slow down as they grow regardless of chunking.
@@ -223,11 +227,11 @@ Batch `mediaPool:AppendToTimeline()` calls in groups of 100-200 clips (200 on ma
 - Never iterate all project timelines inside another loop
 - Cache `string.rep()` results if generating same separators repeatedly
 - Use `utils.sleep(n)` for cross-platform delays (not `os.execute('sleep n')`)
-- `SetSetting()` has a built-in no-change fast path (same-value write ~0.17 ms vs ~19 ms for a real change) — never build manual diff-before-write for settings
+- `SetSetting()` has a built-in no-change fast path (a same-value write is ~0.17 ms; a real change costs 5–19 ms depending on what ran just before) — never build manual diff-before-write for settings
 
 ## Timeline Naming Conventions
 
-Scripts use pattern-based naming: resolution suffix (`_1080x1920`), version suffix (`_V1`), type markers (`_WEB_`, `_SOCIAL_`). Example: `MyVideo_WEB_1080x1920_V2`. See `timeline.lua` for name manipulation utilities.
+Scripts use pattern-based naming: a resolution suffix (`_1080x1920`) and a version suffix (`_V1`), in either order at the end of the name. Example: `MyVideo_1080x1920_V2`. See `timeline.lua` for name manipulation utilities.
 
 ## Common Pitfalls
 
@@ -251,10 +255,9 @@ Scripts use pattern-based naming: resolution suffix (`_1080x1920`), version suff
 
 ### Media Pool Bins
 - **DO NOT** resolve a bin by recursing the tree and taking the first name match — a same-named bin nested in an unrelated branch wins silently
-- **DO** scope name lookups to direct children of a known parent (`GetSubFolderList()` scan, e.g. `utils.getBin`) and compare folders by `GetUniqueId()` — Resolve allows duplicate bin names, `AddSubFolder` does not enforce uniqueness, and there is no `GetParentFolder` to recover parentage after the fact
+- **DO** scope name lookups to direct children of a known parent (`GetSubFolderList()` scan, e.g. `utils.getBin`) and compare folders by `GetUniqueId()` — Resolve allows duplicate bin names and `AddSubFolder` does not enforce uniqueness. `GetParentFolder` (on `Folder` and `MediaPoolItem`) recovers parentage only on Resolve 21.1.2+: feature-detect it and leave the pin where it is
 
 ### UI Dialogs
-- Fusion instance REQUIRED for UIManager — use `utils.initializeWithUI()`
 - Modal dialogs block execution — design multi-step flows carefully
 
 ### `dofile()` Global Isolation
@@ -273,19 +276,15 @@ Scripts use pattern-based naming: resolution suffix (`_1080x1920`), version suff
 
 ## Adding New Scripts
 
-1. Place in appropriate directory:
-   - `src/scripts/` for production scripts (builds to dist/)
-   - `sandbox/` for testing and experimenting
-   - `personal/` for private scripts
-   - `personal/archive/` for archived/deprecated scripts
-   - `tools/` for build helpers and dev utilities
-2. Follow standard script structure above (SCRIPT_INFO first line, `VERSION = "0.1.0"`)
-3. Import ResolveKit: `local utils = require("ResolveKit")`
+1. Place it in `src/scripts/` (production scripts, built to `dist/`); build helpers and dev utilities go in `tools/`.
+2. Follow the Standard Script Structure above.
+
+Experiments, private scripts and retired scripts are kept outside this repo. `personal/` and `sandbox/` are gitignored for local copies, and `build.sh` also builds a local `personal/` when one is present.
 
 ### Script Lifecycle
-- **New script:** Start in `sandbox/`, move to `src/scripts/` when ready
+- **New script:** Develop it outside `src/scripts/`, move it in when ready
 - **Release:** Build from `src/scripts/` to `dist/` using `./build.sh`
-- **Archived:** Move deprecated scripts to `personal/archive/`
+- **Retired:** Remove it from `src/scripts/`; installed copies stay (see All-in-one installer)
 
 ### Version Bumps
 Never bump `SCRIPT_INFO.VERSION` automatically. Versions are bumped manually when publishing for release.
@@ -337,39 +336,24 @@ A script too large for one file keeps its parts in `src/lib/modules/<script_name
 ## Undocumented / Lesser-Known API Notes
 
 ### Marker/Flag vs Clip Color Palettes (different sets!)
-Markers/flags and clip colors use two **different** 16-color palettes — never share one color list between them:
-- **Marker & flag colors** (`AddMarker`, `GetMarkers`, `AddFlag`, `GetFlagList`), in Resolve's menu order: Blue, Cyan, Green, Yellow, Red, Pink, Purple, Fuchsia, Rose, Lavender, Sky, Mint, Lemon, Sand, Cocoa, Cream
-- **Clip colors** (`SetClipColor`/`GetClipColor` on media pool and timeline items), in Resolve's menu order: Orange, Apricot, Yellow, Lime, Olive, Green, Teal, Navy, Blue, Purple, Violet, Pink, Tan, Beige, Brown, Chocolate
-- Only Yellow, Green, Blue, Purple, Pink exist in both. Notably there is **no Orange marker/flag** and **no Red or Cyan clip color** — passing a name from the wrong palette silently fails or never matches when filtering.
+Markers/flags and clip colors use two **different** 16-color palettes; the stubs list them in Resolve's menu order as `MarkerColor`/`FlagColor` and `ClipColor`. Never share one color list between them: only Yellow, Green, Blue, Purple and Pink exist in both, there is **no Orange marker/flag** and **no Red or Cyan clip color**, and a name from the wrong palette silently fails or never matches when filtering.
 
 ### Framerate Setting Gotcha
-`timeline:SetSetting("timelineFrameRate", value)` requires integer strings:
-- 23.976 → `"23"`, 29.97 → `"29"`, 59.94 → `"59"`, 119.88 → `"119"`
-- NTSC/drop-frame: 30→29, 60→59, 24→23
+`timeline:SetSetting("timelineFrameRate", value)` takes the truncated integer as a string, and nothing else:
+- 23.976 → `"23"`, 29.97 → `"29"`, 59.94 → `"59"`, 119.88 → `"119"`; whole rates as they are (`"24"`, `"25"`, `"30"`, `"50"`, `"60"`). The setting reads back as the full number (23.976).
+- Refused (returns false, nothing changes): the decimal strings and the `" DF"` suffix that the official README and stubs give (`"23.976"`, `"29.97"`, `"29.97 DF"`, `"29 DF"`). `SetSettings` refuses the same values.
+- Drop frame is a separate key, `timelineDropFrameTimecode` (`"1"` or `"0"`). Switching it on is accepted at 29.97, 59.94 and 119.88 and refused at 23.976, 24, 25, 30 and 60. The flag stays stored through a frame rate change and applies again at the next of those three rates, so write it explicitly after setting one of them.
+- On a drop-frame timeline the frame rate still reads back as the plain number: only `timelineDropFrameTimecode` and the `;` in `GetStartTimecode()` show it.
+
+Measured November 2026 (macOS, Resolve 21.2, an empty timeline with `useCustomSettings` on; the project-level setting was not checked).
 
 ### Timeline Lifecycle (Create / Duplicate / Delete)
 - `mediaPool:CreateEmptyTimeline(name)` (~80 ms) creates the timeline in the CURRENT media pool folder and switches the current timeline to it — save/restore both around scripted creation
 - `DuplicateTimeline` works on a non-current source, **but the duplicate becomes the current timeline** — every call in a duplication loop embeds an implicit ~130–190 ms switch and leaves the user parked on the last duplicate; restore the saved current timeline after duplication batches
 - `mediaPool:DeleteTimelines([timelines])` deletes in one batched call
 
-### AppendToTimeline Extended Options
-`mediaPool:AppendToTimeline()` supports precise placement:
-```lua
-{
-    mediaPoolItem = item,
-    startFrame = 0,
-    endFrame = 100,
-    trackIndex = 2,        -- target track number
-    recordFrame = 500,     -- exact timeline position
-    mediaType = 1          -- 1=Video, 2=Audio
-}
-```
-
 ### Cloud/Server Project Detection
-`projectManager:GetCurrentDatabase()` returns a table with database info. If `IpAddress` field exists, it's a cloud/server project. Cloud projects need longer delays between API calls (~+2s).
-
-### GetAudioMapping
-`clip:GetAudioMapping()` returns a JSON string (not a table) with `track_mapping`. Parse with a JSON decoder to count audio tracks per media pool item.
+`projectManager:GetCurrentDatabase()` carries an `IpAddress` only for a server or cloud database. Those projects need longer delays between API calls (~+2s).
 
 ### SRT Subtitle Import Workflow
 1. Generate SRT file
@@ -384,9 +368,6 @@ Markers/flags and clip colors use two **different** 16-color palettes — never 
 
 ### Render Settings Are Sticky Across Jobs
 `SetRenderSettings` MERGES onto the project's current render settings: any key you don't pass keeps its last-set value for the next `AddRenderJob`, and `LoadRenderPreset` does NOT clear previously overridden keys — a batch mixing per-job overrides (`VideoQuality`, `MultiPassEncode`) must restate them on every job or they leak into later jobs. `EncodeBitrate` is not a supported key (use `VideoQuality`). Resolve 21.0.4 added three more sticky keys worth restating in any script that renders a mark in/out range: `UseFullExtents` (Bool), `AddFrameHandles` (int), and `DataBurnIn` (string, e.g. `"Same as project"` / `"None"`). `UseFullExtents` is the dangerous one — if it is left on from a previous job or from the Deliver page UI, it silently overrides `MarkIn`/`MarkOut` and renders the whole timeline.
-
-### ImportTimelineFromFile Options
-`mediaPool:ImportTimelineFromFile(xmlPath, {timelineName = "name"})` accepts an options table.
 
 ### Resolve Heartbeat Check
 `resolve:GetProductName()` returns nil if the Resolve connection is lost. Good heartbeat check for long-running scripts.
