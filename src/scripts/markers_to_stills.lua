@@ -1164,7 +1164,12 @@ local function processTimelines(ctx, timelines, outputPath, options, gallery, al
         -- Every path needs the timeline current - direct exports included
         -- (see exportStillAtFrame: an unopened timeline renders black)
         if not utils.setCurrentTimeline(ctx.project, timeline) then
-            utils.printError("Failed to set timeline as current: " .. timelineName)
+            -- Its markers count as failed, or the summary would read as if
+            -- the timeline had never been selected
+            errorCount = errorCount + #timelineInfo.markers
+            currentMarker = currentMarker + #timelineInfo.markers
+            utils.printError(string.format("Failed to set timeline as current: %s (%d marker(s) not exported)",
+                timelineName, #timelineInfo.markers))
             goto continue_timeline
         end
 
@@ -1178,7 +1183,13 @@ local function processTimelines(ctx, timelines, outputPath, options, gallery, al
         if not isGalleryMode and options.createSubfolders then
             local safeName = utils.sanitizeFilename(timelineName)
             exportDir = outputPath .. utils.PATH_SEP .. safeName
-            utils.createDirectory(exportDir)
+            if not utils.createDirectory(exportDir) then
+                errorCount = errorCount + #timelineInfo.markers
+                currentMarker = currentMarker + #timelineInfo.markers
+                utils.printError(string.format("Could not create the folder for %s (%d marker(s) not exported): %s",
+                    timelineName, #timelineInfo.markers, exportDir))
+                goto continue_timeline
+            end
         end
 
         print(string.format("\n[Timeline: %s]%s", timelineName, isDropFrame and " (drop-frame)" or ""))
@@ -1343,8 +1354,6 @@ if not ctx then
     return
 end
 
-local project = ctx.project
-local mediaPool = ctx.mediaPool
 local ui = ctx.ui
 local dispatcher = ctx.dispatcher
 
@@ -1354,7 +1363,7 @@ exportFrameSupported = resolveVersion ~= nil
 jpegQualityAvailable = exportFrameSupported or utils.IS_MACOS
 
 utils.printSuccess("Connected to DaVinci Resolve")
-local projectName = project:GetName()
+local projectName = ctx.project:GetName()
 utils.printSuccess("Project: " .. (projectName or "Unknown"))
 
 -- Load saved preferences (using new nested structure)
@@ -1368,6 +1377,15 @@ local function runExport(options)
     -- This ensures settings persist even if no timeline is selected
     savedPrefs = options.prefs
     savePreferences(savedPrefs)
+
+    -- The dialog stays open across a project switch: every export works on
+    -- the project that is open now, never on the one the script started in
+    local project, mediaPool = utils.refreshProject(ctx)
+    if not project then
+        utils.printError(mediaPool or "No project is open")
+        utils.showErrorDialog(ui, dispatcher, "No project is open.\nOpen a project and try again.", "No Project Open")
+        return
+    end
 
     -- Check for selected timelines BEFORE showing directory picker
     utils.printSection("FINDING SELECTED TIMELINES")
