@@ -46,7 +46,7 @@ Run **Workspace → Scripts → EditorScripts → Marker Sync** to open the wind
 
 - **Copied markers aren't saved.** The copied set is kept only while the window is open, and the dropdowns reset to their defaults on every launch.
 
-- **Markers can land past the end.** Resolve silently accepts markers beyond a timeline's end, so pasting onto a shorter timeline places the extra markers invisibly past its end; they only appear if the timeline is later extended.
+- **Markers past the end are left out.** A marker that would start beyond the end of the destination timeline is not pasted and is counted as an Error. A range that starts inside the timeline but runs past its end is shortened to fit.
 
 ## Compatibility
 

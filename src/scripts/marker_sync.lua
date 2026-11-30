@@ -124,22 +124,97 @@ local function addMarker(timeline, frame, data, duration)
     return ok and added
 end
 
--- Put back every marker of `original` that is no longer on the timeline. A
--- marker that cannot be restored is named in the console.
--- Returns: true when all of them are back
+-- True when two marker records describe the same marker
+local function sameMarker(a, b)
+    return a.name == b.name
+        and (a.note or "") == (b.note or "")
+        and a.color == b.color
+        and (tonumber(a.duration) or 1) == (tonumber(b.duration) or 1)
+        and (a.customData or "") == (b.customData or "")
+end
+
+-- Make the timeline's markers equal the snapshot `original` again: take off
+-- every marker that is not in it or differs from it, put back what is
+-- missing, then read the timeline once more. The verdict comes from that
+-- last read, never from what the delete and add calls answered: a marker
+-- left on an original frame is not the original marker.
+-- Returns: true, or false plus the sorted frames that are still not as they
+-- were, the number of markers left that are not the snapshot's, and the
+-- number of the snapshot's markers that are missing or changed. When the
+-- timeline cannot be read at all: false and nothing else.
 local function restoreMarkers(timeline, original)
-    local remaining = timeline:GetMarkers()
-    if not remaining then
+    local current = timeline:GetMarkers()
+    if not current then
         return false
     end
-    local allBack = true
-    for frame, data in pairs(original) do
-        if not remaining[frame] and not addMarker(timeline, frame, data) then
-            allBack = false
-            utils.printError(string.format("  Lost marker at frame %d: %s", frame, tostring(data.name)))
+    for frame, data in pairs(current) do
+        if not original[frame] or not sameMarker(data, original[frame]) then
+            pcall(timeline.DeleteMarkerAtFrame, timeline, frame)
         end
     end
-    return allBack
+
+    current = timeline:GetMarkers() or {}
+    for frame, data in pairs(original) do
+        if not current[frame] then
+            addMarker(timeline, frame, data)
+        end
+    end
+
+    current = timeline:GetMarkers()
+    if not current then
+        return false
+    end
+    local wrong, left, lost = {}, 0, 0
+    for frame, data in pairs(original) do
+        if not current[frame] then
+            wrong[#wrong + 1] = frame
+            lost = lost + 1
+        elseif not sameMarker(current[frame], data) then
+            wrong[#wrong + 1] = frame
+            lost = lost + 1
+            left = left + 1
+        end
+    end
+    for frame in pairs(current) do
+        if not original[frame] then
+            wrong[#wrong + 1] = frame
+            left = left + 1
+        end
+    end
+    table.sort(wrong)
+    return #wrong == 0, wrong, left, lost
+end
+
+-- List marker frames for a message, the first `limit` of them
+local function frameList(frames, limit)
+    local shown = {}
+    for i = 1, math.min(#frames, limit) do
+        shown[i] = tostring(frames[i])
+    end
+    return table.concat(shown, ", ") .. (#frames > limit and ", ..." or "")
+end
+
+-- Restore the snapshot after a failed overwrite, say in the console how it
+-- went, and make the counters say what is on the timeline now. When the
+-- timeline is not as it was, `stats.unrestored` is set: the frames that
+-- differ, or an empty list when the timeline could not be read to check.
+local function rollBack(timeline, original, stats, what)
+    local restored, wrong, left, lost = restoreMarkers(timeline, original)
+    if restored then
+        utils.printError(what .. "; the existing markers were put back")
+        stats.added, stats.deleted = 0, 0
+        return
+    end
+    if not wrong then
+        stats.unrestored = {}
+        utils.printError(what .. ", and the timeline's markers could not be read to check them")
+        return
+    end
+    stats.unrestored = wrong
+    stats.added, stats.deleted = left, lost
+    utils.printError(string.format(
+        "%s, and the existing markers could NOT all be put back. %d marker frame(s) differ from before: %s",
+        what, #wrong, frameList(wrong, 20)))
 end
 
 -- Process markers for a single timeline
@@ -186,14 +261,13 @@ local function processTimelineMarkers(timeline, source, overwrite, conflictMode,
         local ok, cleared = pcall(timeline.DeleteMarkersByColor, timeline, "All")
         if not ok or not cleared then
             stats.errors = stats.errors + 1
-            utils.printError("Could not clear the existing markers")
-            restoreMarkers(timeline, original)
+            -- A clear that failed may still have removed some
+            rollBack(timeline, original, stats, "Could not clear the existing markers")
             return stats
         end
         stats.deleted = utils.countMarkers(original)
     end
 
-    local addedFrames = {}
     for _, entry in ipairs(planned) do
         local frame = entry.frame
         -- After an overwrite's clear the timeline is empty: nothing can conflict
@@ -214,7 +288,6 @@ local function processTimelineMarkers(timeline, source, overwrite, conflictMode,
 
         if addMarker(timeline, frame, entry.marker, entry.duration) then
             stats.added = stats.added + 1
-            addedFrames[#addedFrames + 1] = frame
             if existing then
                 stats.overwritten = stats.overwritten + 1
             end
@@ -222,13 +295,8 @@ local function processTimelineMarkers(timeline, source, overwrite, conflictMode,
             -- Resolve refused a marker that passed the checks above: take the
             -- new markers off and put the old ones back, rather than leave
             -- the timeline half replaced
-            for _, added in ipairs(addedFrames) do
-                pcall(timeline.DeleteMarkerAtFrame, timeline, added)
-            end
-            local restored = restoreMarkers(timeline, original)
-            utils.printError("Overwrite failed while adding markers"
-                .. (restored and "; the existing markers were put back" or ""))
-            stats.added, stats.deleted, stats.errors = 0, 0, stats.errors + 1
+            rollBack(timeline, original, stats, "Overwrite failed while adding markers")
+            stats.errors = stats.errors + 1
             return stats
         else
             stats.errors = stats.errors + 1
@@ -329,6 +397,9 @@ local function pasteMarkersToSelection(project, mediaPool, ui, dispatcher, overw
         totalItems = #selected
     })
 
+    -- Timelines a failed overwrite could not put back as they were
+    local unrestored = {}
+
     if progress then progress.show() end
     for i, item in ipairs(selected) do
         local timeline = item.timeline
@@ -352,6 +423,9 @@ local function pasteMarkersToSelection(project, mediaPool, ui, dispatcher, overw
         totalStats.overwritten = totalStats.overwritten + stats.overwritten
         totalStats.deleted = totalStats.deleted + stats.deleted
         totalStats.errors = totalStats.errors + stats.errors
+        if stats.unrestored then
+            unrestored[#unrestored + 1] = { name = timelineName, frames = stats.unrestored }
+        end
 
         -- Update progress with result
         local resultMsg = utils.statusLine(stats.errors > 0 and "WARN" or "OK", string.format('Added: %d | Skipped: %d | Errors: %d',
@@ -366,6 +440,25 @@ local function pasteMarkersToSelection(project, mediaPool, ui, dispatcher, overw
         progress.update(#selected, 'Complete!', completeMsg, true)
         utils.sleep(2)
         progress.hide()
+    end
+
+    -- There is no undo for this, so it is said on screen as well
+    if #unrestored > 0 then
+        local lines = {}
+        for i = 1, math.min(#unrestored, 6) do
+            local entry = unrestored[i]
+            lines[i] = #entry.frames > 0
+                and string.format("%s (frames %s)", entry.name, frameList(entry.frames, 8))
+                or entry.name
+        end
+        if #unrestored > 6 then
+            lines[#lines + 1] = string.format("and %d more", #unrestored - 6)
+        end
+        utils.showErrorDialog(ui, dispatcher,
+            "The overwrite failed and the markers that were there could not all be put back:\n\n"
+                .. table.concat(lines, "\n")
+                .. "\n\nCheck these timelines. The Console has the details.",
+            "Markers Not Restored")
     end
 
     -- Update session stats
@@ -542,13 +635,25 @@ if not ctx then
     return
 end
 
-local project = ctx.project
-local mediaPool = ctx.mediaPool
 local ui = ctx.ui
 local dispatcher = ctx.dispatcher
 
 utils.printSuccess("Connected to DaVinci Resolve")
-utils.printSuccess("Project: " .. project:GetName())
+utils.printSuccess("Project: " .. ctx.project:GetName())
+
+-- The window stays open across a project switch: every action works on the
+-- project that is open now, never on the one the script was started in.
+-- Returns: project, mediaPool, or nil after saying on screen that none is open
+local function openProject()
+    local project, mediaPool = utils.refreshProject(ctx)
+    if not project then
+        utils.printError(mediaPool or "No project is open")
+        utils.showErrorDialog(ui, dispatcher,
+            "No project is open.\nOpen a project and try again.", "No Project Open")
+        return nil
+    end
+    return project, mediaPool
+end
 
 -- Create dialog
 local dialogResult = buildMarkerSyncDialog(ui, dispatcher)
@@ -560,6 +665,11 @@ local function doCopy()
     print()
     utils.printSeparator("-", 50)
     print("COPY MARKERS")
+
+    local project, mediaPool = openProject()
+    if not project then
+        return
+    end
 
     -- Check selection directly in handler (dialogs only work from here)
     local selected = utils.requireSelectedTimelines(project, mediaPool, ui, dispatcher,
@@ -575,6 +685,11 @@ local function doPaste()
     print()
     utils.printSeparator("-", 50)
     print("PASTE MARKERS")
+
+    local project, mediaPool = openProject()
+    if not project then
+        return
+    end
 
     -- Check if markers have been copied first (dialogs only work from handler)
     if not copiedMarkers then
@@ -602,6 +717,11 @@ local function doOverwrite()
     print()
     utils.printSeparator("-", 50)
     print("OVERWRITE MARKERS")
+
+    local project, mediaPool = openProject()
+    if not project then
+        return
+    end
 
     -- Check if markers have been copied first
     if not copiedMarkers then
