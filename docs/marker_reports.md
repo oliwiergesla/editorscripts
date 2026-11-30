@@ -48,7 +48,7 @@ Run **Workspace → Scripts → EditorScripts → Marker Reports**, then select 
 
 - **Thumbnails on Windows are downscaled from Resolve 21.2.** On older versions Windows embeds frame grabs at full resolution, so thumbnail reports are larger there. macOS always downscales.
 
-- **A temporary hidden folder appears during export.** A folder named `.report_tmp` holds thumbnail files inside your chosen output folder while the export runs. It cleans itself up, but a crash can leave it behind; it is safe to delete.
+- **A temporary hidden folder appears during export.** A folder whose name starts with `.report_tmp` holds thumbnail files inside your chosen output folder while the export runs. It cleans itself up, but a crash can leave it behind; it is safe to delete.
 
 - **Thumbnails open each timeline.** The script makes each timeline current while it grabs thumbnails. This ensures the timeline has been opened in the session, otherwise the thumbnails come out completely black. Text Only mode skips this and is much faster.
 

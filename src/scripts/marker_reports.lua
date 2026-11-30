@@ -329,11 +329,35 @@ local function writeReports(meta, destDir, rows, formats, withThumbs)
     return written, errors
 end
 
--- Remove the hidden temp dir and the thumbnail JPEGs we created in it (best-effort).
-local function cleanupReportTmp(tmpDir, rows)
+-- Make the scratch folder for one run's thumbnails, inside the output folder.
+-- Every run gets a folder of its own: two exports into one folder would
+-- otherwise read and delete each other's frames. The folder is claimed, not
+-- just named: createNewDirectory refuses one that is already there, so two
+-- runs that pick the same name (same second, same clock reading) cannot both
+-- get it, and the one refused takes the next name. The run keeps the folder
+-- until it ends (removeReportTmp).
+-- Returns: the folder, or nil when none could be made
+local function claimReportTmp(outputPath)
+    local stamp = string.format("%d_%06d", os.time(), math.floor(os.clock() * 1000000) % 1000000)
+    local base = outputPath .. utils.PATH_SEP .. ".report_tmp_" .. stamp
+    for attempt = 1, 20 do
+        local dir = attempt == 1 and base or (base .. "_" .. attempt)
+        if utils.createNewDirectory(dir) then
+            return dir
+        end
+    end
+    return nil
+end
+
+-- Remove the thumbnail JPEGs of one timeline's rows (best-effort)
+local function removeThumbnails(rows)
     for _, r in ipairs(rows) do
         if r.jpegPath then os.remove(r.jpegPath) end
     end
+end
+
+-- Remove the run's scratch folder once its thumbnails are gone (best-effort).
+local function removeReportTmp(tmpDir)
     if utils.IS_WINDOWS then
         -- os.remove cannot remove a folder there, and a dot does not hide
         -- one. RemoveDirectoryA takes an empty folder only, like os.remove
@@ -412,6 +436,7 @@ local function processTimelines(ctx, timelines, outputPath, options)
     local writtenReportPaths = {}  -- every file this run wrote, for the cancel rollback
     local failedTimelines = 0
     local lastFinalized = 0
+    local runTmpDir = nil  -- this run's scratch folder, claimed on first use and kept to the end
 
     -- ExportFrame thumbnails leave every playhead alone, so the user is put
     -- back on the timeline they started on after the batch
@@ -436,12 +461,16 @@ local function processTimelines(ctx, timelines, outputPath, options)
         local tmpDir = nil
         local renderThumbs = false
         if options.withThumbs then
-            if utils.setCurrentTimeline(ctx.project, timeline) then
-                renderThumbs = true
-                tmpDir = outputPath .. utils.PATH_SEP .. ".report_tmp"
-                utils.createDirectory(tmpDir)
-            else
+            if not utils.setCurrentTimeline(ctx.project, timeline) then
                 utils.printWarning("Could not set timeline as current - report will have no thumbnails")
+            else
+                runTmpDir = runTmpDir or claimReportTmp(outputPath)
+                if runTmpDir then
+                    renderThumbs = true
+                    tmpDir = runTmpDir
+                else
+                    utils.printWarning("Could not create a folder for the thumbnails in the output folder - report will have no thumbnails")
+                end
             end
         end
 
@@ -525,9 +554,7 @@ local function processTimelines(ctx, timelines, outputPath, options)
             end
         end
 
-        if tmpDir then
-            cleanupReportTmp(tmpDir, rows)
-        end
+        removeThumbnails(rows)
 
         if runCancelled then break end
 
@@ -537,6 +564,10 @@ local function processTimelines(ctx, timelines, outputPath, options)
             progress.update(tIdx, timelineName,
                 string.format('[%d/%d] %s - done', tIdx, totalTimelines, timelineName))
         end
+    end
+
+    if runTmpDir then
+        removeReportTmp(runTmpDir)
     end
 
     if originalTimeline then
@@ -816,8 +847,6 @@ if not ctx then
     return
 end
 
-local project = ctx.project
-local mediaPool = ctx.mediaPool
 local ui = ctx.ui
 local dispatcher = ctx.dispatcher
 
@@ -826,7 +855,7 @@ exportFrameSupported = resolveVersion ~= nil
     and (resolveVersion.major > 21 or (resolveVersion.major == 21 and resolveVersion.minor >= 2))
 
 utils.printSuccess("Connected to DaVinci Resolve")
-local projectName = project:GetName()
+local projectName = ctx.project:GetName()
 utils.printSuccess("Project: " .. (projectName or "Unknown"))
 
 -- Load saved preferences
@@ -839,6 +868,15 @@ local function runExport(options)
     -- This ensures settings persist even if no timeline is selected
     savedPrefs = options.prefs
     savePrefs(savedPrefs)
+
+    -- The dialog stays open across a project switch: every export works on
+    -- the project that is open now, never on the one the script started in
+    local project, mediaPool = utils.refreshProject(ctx)
+    if not project then
+        utils.printError(mediaPool or "No project is open")
+        utils.showErrorDialog(ui, dispatcher, "No project is open.\nOpen a project and try again.", "No Project Open")
+        return
+    end
 
     -- Check for selected timelines BEFORE showing directory picker
     utils.printSection("FINDING SELECTED TIMELINES")
