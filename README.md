@@ -8,6 +8,7 @@ Created by [Oliwier Gesla](https://oliwiergesla.com.au).
 - [Scripts](#scripts)
 - [Installation Guide](#installation-guide)
 - [Compatibility](#compatibility)
+- [Support the project](#support-the-project)
 - [License](#license)
 
 ### Get the installer from the [latest release](https://github.com/oliwiergesla/editorscripts/releases/latest)
@@ -50,6 +51,12 @@ Once installed, run any script from **Workspace → Scripts → EditorScripts**.
 
 - **DaVinci Resolve:** **Studio** 20 and newer. The free version of DaVinci Resolve is not supported.
 - **Platforms:** macOS, Windows. Linux is untested.
+
+## Support the project
+
+EditorScripts is free and open source. If it saves you time, you can support its development with a coffee.
+
+<a href="https://buymeacoffee.com/editorscripts"><img src="assets/EditorScripts_BuyMeACoffee.png" alt="Buy me a coffee" width="210"></a>
 
 ## License
 
