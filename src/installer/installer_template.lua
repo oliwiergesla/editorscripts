@@ -323,83 +323,228 @@ local function isNewerVersion(a, b)
     return false
 end
 
--- Reads the VERSION literal from an installed script/tool file (survives
--- minification). Returns nil if the file is missing or has no parsable version.
-local function getInstalledVersion(path)
-    local f = io.open(path, "r")
+-- Suffix of the file a script or tool is staged in, next to its destination,
+-- and of the place the no-ffi replacement on Windows keeps the old file for a
+-- moment. Neither ends in .lua, so Resolve's Scripts menu never lists one.
+local STAGE_SUFFIX = ".editorscripts-tmp"
+local ASIDE_SUFFIX = ".editorscripts-old"
+
+-- Windows without ffi only: a replacement that could not be undone leaves the
+-- previous file under the aside name and nothing under its own. Put it back
+-- before the installed file is looked at again, so the next run starts from
+-- the last good copy.
+local function restoreAside(dest)
+    if platform ~= "Windows" then
+        return
+    end
+    local aside = dest .. ASIDE_SUFFIX
+    if not bmd.fileexists(dest) and bmd.fileexists(aside) then
+        os.rename(aside, dest)
+    end
+end
+
+-- Whole contents of a file, or nil when it cannot be read
+local function readFileBytes(path)
+    local f = io.open(path, "rb")
     if not f then
         return nil
     end
     local content = f:read("*all")
     f:close()
-    return content and content:match('VERSION%s*=%s*"([^"]+)"') or nil
+    return content
 end
 
--- Installs/updates the bundled utility tools into Tools/. Skips tools whose
--- installed version is already >= the embedded one (never downgrades).
+-- How an installed file stands against the embedded one. The installed
+-- version is the first VERSION literal in the file (it survives minification).
+-- Returns: state, installedVersion. state is
+--   "missing"  no file, or one with no version in it: install
+--   "older"    its version is lower: update
+--   "newer"    its version is higher: leave it (never downgrade)
+--   "same"     same version, same contents: nothing to do
+--   "differs"  same version, other contents (cut short, edited, another
+--              build under the same number): write it again
+-- Line endings are not compared: installers before 1.2 wrote in text mode,
+-- which stores CRLF on Windows.
+local function installedState(path, version, content)
+    restoreAside(path)
+    local installed = readFileBytes(path)
+    local installedVersion = installed and installed:match('VERSION%s*=%s*"([^"]+)"') or nil
+    if not installedVersion then
+        return "missing", nil
+    end
+    if isNewerVersion(version, installedVersion) then
+        return "older", installedVersion
+    end
+    if isNewerVersion(installedVersion, version) then
+        return "newer", installedVersion
+    end
+    local installedText = installed:gsub("\r\n", "\n")
+    local embeddedText = content:gsub("\r\n", "\n")
+    if installedText == embeddedText then
+        return "same", installedVersion
+    end
+    return "differs", installedVersion
+end
+
+-- Put staged in dest's place. On macOS and Linux a rename replaces the old
+-- file in one step. On Windows it does not, and the old file is never removed
+-- first: when the replacement fails it is still there, as it was. MoveFileExA
+-- is tried for a fifth of a second, because another program reading the file
+-- makes it fail.
+-- NOTE: dependency-free copy of replaceFileWindows() and restoreAside() in
+-- src/lib/modules/filesystem.lua (the installer cannot require ResolveKit) -
+-- keep both in sync.
+-- Returns: true, or false, or false and the path the old file is left under
+-- when it could not be put back
+local function replaceFile(staged, dest)
+    if os.rename(staged, dest) then
+        return true
+    end
+    local existing = platform == "Windows" and io.open(dest, "rb")
+    if not existing then
+        return false
+    end
+    existing:close()
+
+    local loaded, ffi = pcall(require, "ffi")
+    if loaded then
+        pcall(ffi.cdef, "int MoveFileExA(const char*, const char*, unsigned long);")
+        local called, moved = pcall(function()
+            for attempt = 1, 10 do
+                if ffi.C.MoveFileExA(staged, dest, 0x1 + 0x8) ~= 0 then  -- REPLACE_EXISTING, WRITE_THROUGH
+                    return true
+                end
+                if attempt < 10 and bmd.wait then
+                    bmd.wait(0.02)
+                end
+            end
+            return false
+        end)
+        if called then
+            return moved
+        end
+    end
+
+    -- No ffi: move the old file aside, and back when the new one cannot take
+    -- its place. dest exists here, so an aside file left by an earlier run is
+    -- not the only copy of anything and can go.
+    local aside = dest .. ASIDE_SUFFIX
+    os.remove(aside)
+    if not os.rename(dest, aside) then
+        return false
+    end
+    if os.rename(staged, dest) then
+        os.remove(aside)
+        return true
+    end
+    for attempt = 1, 10 do
+        if os.rename(aside, dest) then
+            return false
+        end
+        if attempt < 10 and bmd.wait then
+            bmd.wait(0.02)
+        end
+    end
+    -- The old file could not be put back. It stays under the aside name,
+    -- never removed: restoreAside puts it back on the next run, and the
+    -- error names it.
+    return false, aside
+end
+
+-- Write content to destFile so that a failure leaves the file that is there
+-- as it was: the bytes go to a file beside it, are read back and compared,
+-- and only then take its place. close() flushes the last bytes, so it can
+-- fail where write() did not (a full or disconnected volume).
+-- Returns: true or nil, error
+local function writeFileChecked(destFile, content)
+    local staged = destFile .. STAGE_SUFFIX
+    local file, openErr = io.open(staged, "wb")
+    if not file then
+        return nil, tostring(openErr or "could not create the file")
+    end
+
+    local wrote, writeErr = file:write(content)
+    local closed, closeErr = file:close()
+
+    local err
+    if not wrote then
+        err = writeErr or "the file was not written completely"
+    elseif not closed then
+        err = closeErr or "the file was not written completely"
+    elseif readFileBytes(staged) ~= content then
+        err = "the written file does not match what was sent (is the disk full?)"
+    else
+        local replaced, leftAs = replaceFile(staged, destFile)
+        if leftAs then
+            err = "the existing file could not be replaced or put back. It is kept as "
+                .. leftAs .. ": run the installer again to restore it, or rename it back by hand"
+        elseif not replaced then
+            err = "the existing file could not be replaced (is it open in another program?)"
+        end
+    end
+    if err then
+        os.remove(staged)
+        return nil, tostring(err)
+    end
+    return true, nil
+end
+
+-- Installs/updates the bundled utility tools into Tools/. A tool is left
+-- alone when the installed one is newer (never downgrades) or the same.
+-- Returns: the names of the tools that could not be installed (empty when
+-- all went well)
 local function installTools(installPath)
     local toolsDir = installPath .. "Tools" .. pathSep
     bmd.createdir(toolsDir)
 
+    local failed = {}
     for _, tool in ipairs(TOOLS) do
         local destFile = toolsDir .. tool.filename
-        local installedVersion = getInstalledVersion(destFile)
+        local state, installedVersion = installedState(destFile, tool.version, tool.content)
 
-        if installedVersion and not isNewerVersion(tool.version, installedVersion) then
+        if state == "newer" or state == "same" then
             consolePrint("[EditorScripts Installer] Tool up to date, skipped: "
                 .. tool.name .. " (installed v" .. installedVersion .. ")")
         else
-            local file, writeErr = io.open(destFile, "w")
-            if not file then
+            local ok, writeErr = writeFileChecked(destFile, tool.content)
+            if not ok then
+                failed[#failed + 1] = tool.name
                 consolePrint("[EditorScripts Installer] WARNING: Could not install tool "
                     .. tool.name .. ": " .. tostring(writeErr))
+            elseif state == "older" then
+                consolePrint("[EditorScripts Installer] Updated tool: " .. tool.name
+                    .. " v" .. installedVersion .. " -> v" .. tool.version)
+            elseif state == "differs" then
+                consolePrint("[EditorScripts Installer] Repaired tool: "
+                    .. tool.name .. " v" .. tool.version)
             else
-                file:write(tool.content)
-                file:close()
-                if installedVersion then
-                    consolePrint("[EditorScripts Installer] Updated tool: " .. tool.name
-                        .. " v" .. installedVersion .. " -> v" .. tool.version)
-                else
-                    consolePrint("[EditorScripts Installer] Installed tool: "
-                        .. tool.name .. " v" .. tool.version)
-                end
+                consolePrint("[EditorScripts Installer] Installed tool: "
+                    .. tool.name .. " v" .. tool.version)
             end
         end
     end
+    return failed
 end
 
--- Writes one embedded script entry into installPath and verifies it landed.
-local function writeScriptFile(installPath, entry)
-    local destFile = installPath .. entry.filename
-
-    local file, writeErr = io.open(destFile, "w")
-    if not file then
-        consolePrint("[EditorScripts Installer] ERROR: Could not write to: " .. destFile)
-        return false, "Could not write to the scripts folder.\nError: " .. (writeErr or "unknown")
+-- One line for the result views when utility tools could not be installed,
+-- or nil when they all were
+local function toolFailureText(toolsFailed)
+    if not toolsFailed or #toolsFailed == 0 then
+        return nil
     end
-
-    file:write(entry.content)
-    file:close()
-
-    -- Verify the file was written
-    local verify = io.open(destFile, "r")
-    if not verify then
-        consolePrint("[EditorScripts Installer] ERROR: File could not be verified after writing.")
-        return false, "File could not be verified after writing.\nCheck permissions and try again."
-    end
-    verify:close()
-
-    return true, nil
+    return "Could not install: " .. table.concat(toolsFailed, ", ") .. ".\nRun the installer again."
 end
 
 -- Installs the given script entries, then the bundled utility tools.
--- opts.skipUpToDate = true skips entries whose installed version is already
--- >= the embedded one (never downgrades); false always overwrites (classic
--- single-script behavior). opts.announceEach = true prints one console line
--- per installed/updated entry (suite mode; the single-script flow prints its
--- own summary instead). Returns a results list ({entry, status =
--- "installed"|"updated"|"skipped"|"failed", installedVersion, err}), plus
--- allOk and the first error message.
+-- opts.skipUpToDate = true leaves an entry alone when the installed script is
+-- newer (never downgrades) or the same, and writes one again whose contents
+-- differ under the same version ("repaired"); false always overwrites
+-- (classic single-script behavior). opts.announceEach = true prints one
+-- console line per installed/updated entry (suite mode; the single-script
+-- flow prints its own summary instead). Returns a results list ({entry,
+-- status = "installed"|"updated"|"repaired"|"skipped"|"failed",
+-- installedVersion, err}), plus allOk, the first error message and the names
+-- of the utility tools that could not be installed.
 local function installScripts(installPath, entries, opts)
     opts = opts or {}
     bmd.createdir(installPath)
@@ -410,10 +555,9 @@ local function installScripts(installPath, entries, opts)
 
     for _, entry in ipairs(entries) do
         local destFile = installPath .. entry.filename
-        local installedVersion = getInstalledVersion(destFile)
+        local state, installedVersion = installedState(destFile, entry.version, entry.content)
 
-        if opts.skipUpToDate and installedVersion
-            and not isNewerVersion(entry.version, installedVersion) then
+        if opts.skipUpToDate and (state == "newer" or state == "same") then
             consolePrint("[EditorScripts Installer] Up to date, skipped: "
                 .. entry.name .. " (installed v" .. installedVersion .. ")")
             results[#results + 1] = { entry = entry, status = "skipped", installedVersion = installedVersion }
@@ -426,9 +570,15 @@ local function installScripts(installPath, entries, opts)
                 end
             end
 
-            local ok, err = writeScriptFile(installPath, entry)
+            local ok, err = writeFileChecked(destFile, entry.content)
             if ok then
-                if installedVersion then
+                if opts.skipUpToDate and state == "differs" then
+                    if opts.announceEach then
+                        consolePrint("[EditorScripts Installer] Repaired: " .. entry.name
+                            .. " v" .. entry.version)
+                    end
+                    results[#results + 1] = { entry = entry, status = "repaired", installedVersion = installedVersion }
+                elseif installedVersion then
                     if opts.announceEach then
                         consolePrint("[EditorScripts Installer] Updated: " .. entry.name
                             .. " v" .. installedVersion .. " -> v" .. entry.version)
@@ -442,26 +592,30 @@ local function installScripts(installPath, entries, opts)
                     results[#results + 1] = { entry = entry, status = "installed" }
                 end
             else
+                consolePrint("[EditorScripts Installer] ERROR: Could not install "
+                    .. entry.name .. ": " .. tostring(err))
                 allOk = false
-                firstErr = firstErr or err
+                firstErr = firstErr or ("Could not write to the scripts folder.\nError: " .. tostring(err))
                 results[#results + 1] = { entry = entry, status = "failed", err = err }
             end
         end
     end
 
-    -- Install bundled utility tools; failure here must never fail the main install
-    local toolsOk, toolsErr = pcall(installTools, installPath)
-    if not toolsOk then
-        consolePrint("[EditorScripts Installer] WARNING: Utility tools install failed: " .. tostring(toolsErr))
+    -- Install bundled utility tools; a failure here never fails the scripts,
+    -- but it is reported
+    local toolsRan, toolsFailed = pcall(installTools, installPath)
+    if not toolsRan then
+        consolePrint("[EditorScripts Installer] WARNING: Utility tools install failed: " .. tostring(toolsFailed))
+        toolsFailed = { "the utility tools" }
     end
 
-    return results, allOk, firstErr
+    return results, allOk, firstErr, toolsFailed
 end
 
 -- Classic single-script install: always overwrites, reports one result.
 local function performInstall(installPath)
     local entry = SCRIPTS[1]
-    local _, allOk, firstErr = installScripts(installPath, SCRIPTS, { skipUpToDate = false })
+    local _, allOk, firstErr, toolsFailed = installScripts(installPath, SCRIPTS, { skipUpToDate = false })
     if not allOk then
         return false, firstErr
     end
@@ -469,7 +623,7 @@ local function performInstall(installPath)
     consolePrint("[EditorScripts Installer] Successfully installed: " .. entry.name .. " v" .. entry.version)
     consolePrint("[EditorScripts Installer] Location: " .. installPath .. entry.filename)
 
-    return true, nil
+    return true, nil, toolsFailed
 end
 
 -- ============================================================================
@@ -768,6 +922,15 @@ local function showInstallerDialog()
         win:RecalcLayout()
     end
 
+    -- Utility tools that could not be installed are named under the success
+    -- text: the script itself is in place
+    local function showToolFailure(toolsFailed)
+        local toolFailure = toolFailureText(toolsFailed)
+        if toolFailure then
+            itm.SuccessMessage.Text = script.name .. " is ready to use.\n" .. toolFailure
+        end
+    end
+
     -- ========================================================================
     -- EVENT HANDLERS
     -- ========================================================================
@@ -800,8 +963,9 @@ local function showInstallerDialog()
             return
         end
 
-        local success, errMsg = performInstall(installPath)
+        local success, errMsg, toolsFailed = performInstall(installPath)
         if success then
+            showToolFailure(toolsFailed)
             switchState("success")
         else
             itm.FailureMessage.Text = errMsg or "Could not write to the scripts folder.\nCheck permissions and try again."
@@ -814,8 +978,9 @@ local function showInstallerDialog()
             return
         end
 
-        local success, errMsg = performInstall(installPath)
+        local success, errMsg, toolsFailed = performInstall(installPath)
         if success then
+            showToolFailure(toolsFailed)
             switchState("success")
         else
             itm.FailureMessage.Text = errMsg or "Could not write to the scripts folder.\nCheck permissions and try again."
@@ -865,13 +1030,19 @@ local function showSuiteDialog()
     -- Per-script install status, computed once and shared by both windows
     local statuses = {}
     for i, entry in ipairs(SCRIPTS) do
-        local installed = installPath and getInstalledVersion(installPath .. entry.filename) or nil
+        local state, installed = "missing", nil
+        if installPath then
+            state, installed = installedState(installPath .. entry.filename, entry.version, entry.content)
+        end
         if not installPath then
             statuses[i] = { text = "Install path unknown", checked = true }
-        elseif not installed then
+        elseif state == "missing" then
             statuses[i] = { text = "Not installed", checked = true }
-        elseif isNewerVersion(entry.version, installed) then
+        elseif state == "older" then
             statuses[i] = { text = "Update available: v" .. installed .. " → v" .. entry.version, checked = true }
+        elseif state == "differs" then
+            -- Same version, other contents: cut short, edited, or another build
+            statuses[i] = { text = "Needs repair (v" .. installed .. ")", checked = true }
         else
             statuses[i] = { text = "Up to date (v" .. installed .. ")", checked = false }
         end
@@ -888,7 +1059,7 @@ local function showSuiteDialog()
             end
         end
 
-        local results, allOk = installScripts(installPath, entries,
+        local results, allOk, _, toolsFailed = installScripts(installPath, entries,
             { skipUpToDate = true, announceEach = true })
 
         local byEntry = {}
@@ -905,6 +1076,8 @@ local function showSuiteDialog()
                 lines[i] = "Installed v" .. entry.version
             elseif r.status == "updated" then
                 lines[i] = "Updated v" .. r.installedVersion .. " → v" .. entry.version
+            elseif r.status == "repaired" then
+                lines[i] = "Repaired (v" .. entry.version .. ")"
             elseif r.status == "skipped" then
                 lines[i] = "Up to date, skipped (v" .. r.installedVersion .. ")"
             else
@@ -912,7 +1085,7 @@ local function showSuiteDialog()
             end
         end
 
-        return lines, allOk
+        return lines, allOk, toolsFailed
     end
 
     -- ========================================================================
@@ -1170,7 +1343,7 @@ local function showSuiteDialog()
     -- Opens in the checkbox select view, or directly in the results view when
     -- resultLines is given (main-window Install path). Returns "back" when
     -- the user wants the main window again, nil otherwise.
-    local function showSelectWindow(resultLines, resultsOk)
+    local function showSelectWindow(resultLines, resultsOk, resultsToolsFailed)
         local winID = "ESSuiteSelectWin"
         local DIALOG_PADDING = 28
         local DIALOG_WIDTH = 380
@@ -1257,6 +1430,7 @@ local function showSuiteDialog()
             ui:VGap(12),
 
             ui:Label{
+                ID = "ResultsHint",
                 Text = "Find the scripts in Workspace → Scripts → EditorScripts.",
                 Alignment = { AlignHCenter = true },
                 Font = ui:Font{ PixelSize = 12 },
@@ -1355,11 +1529,17 @@ local function showSuiteDialog()
 
         local itm = win:GetItems()
 
-        local function showResults(lines, allOk)
+        local function showResults(lines, allOk, toolsFailed)
             for i = 1, #SCRIPTS do
                 itm["ResultStatus" .. i].Text = lines[i]
             end
-            itm.ResultsTitle.Text = allOk and "Installation Complete" or "Finished with Errors"
+            -- Utility tools that could not be installed are named in place
+            -- of the hint, and the run counts as one with errors
+            local toolFailure = toolFailureText(toolsFailed)
+            if toolFailure then
+                itm.ResultsHint.Text = toolFailure
+            end
+            itm.ResultsTitle.Text = (allOk and not toolFailure) and "Installation Complete" or "Finished with Errors"
             itm.SelectView.Hidden = true
             itm.ResultsView.Hidden = false
             win:Resize({DIALOG_WIDTH, DIALOG_HEIGHT})
@@ -1408,7 +1588,7 @@ local function showSuiteDialog()
 
         -- Show directly in the results view (main-window Install path)
         if resultLines then
-            showResults(resultLines, resultsOk)
+            showResults(resultLines, resultsOk, resultsToolsFailed)
         end
 
         -- Ctrl+W / Ctrl+F4 hotkey to close window
