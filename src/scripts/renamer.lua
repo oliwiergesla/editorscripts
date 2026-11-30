@@ -64,6 +64,51 @@ local CONFIG = {
 -- HELPER FUNCTIONS
 -- ============================================================================
 
+-- MediaPoolItem:SetName came with Resolve 20.2. On 20.0 and 20.1 a clip is
+-- named through its "Clip Name" property, which its GetName() does not follow
+-- there, and a timeline through its Timeline object (GetName() follows that).
+-- PHASE-OUT: once MIN_RESOLVE reaches 20.2, replace getItemName(clip) with
+-- clip:GetName() and setItemName(clip, name) with clip:SetName(name), then
+-- delete the three functions and doUndo's timelineOf.
+
+-- Session-memoized probe for MediaPoolItem:SetName(): a property of the
+-- running Resolve build, the same for every item
+local itemSetNameSupported = nil
+local function hasItemSetName(clip)
+    if itemSetNameSupported == nil then
+        itemSetNameSupported = (type(clip.SetName) == "function")
+    end
+    return itemSetNameSupported
+end
+
+-- Current name of a Media Pool item
+-- @param clip - The MediaPoolItem
+-- @return its name
+local function getItemName(clip)
+    if hasItemSetName(clip) or clip:GetClipProperty("Type") == "Timeline" then
+        return clip:GetName()
+    end
+    return clip:GetClipProperty("Clip Name")
+end
+
+-- Rename a Media Pool item
+-- @param clip - The MediaPoolItem to rename
+-- @param newName - The new name
+-- @param timeline - The item's Timeline object, when it is a timeline (only
+--        read below Resolve 20.2)
+-- @return true when Resolve took the name
+local function setItemName(clip, newName, timeline)
+    if hasItemSetName(clip) then
+        return clip:SetName(newName)
+    end
+    if clip:GetClipProperty("Type") == "Timeline" then
+        return timeline ~= nil and timeline:SetName(newName)
+    end
+    -- Resolve 20.0 returns false here even when it took the name
+    clip:SetClipProperty("Clip Name", newName)
+    return clip:GetClipProperty("Clip Name") == newName
+end
+
 -- Rename selected clips to their original filename (from file path)
 -- @param mediaPool - The media pool object
 -- @return table { success: number, failed: number, skipped: number, errors: table }
@@ -100,13 +145,13 @@ local function renameClipsToOriginalFilename(mediaPool)
                 if not filename or filename == "" then
                     results.skipped = results.skipped + 1
                 else
-                    local currentName = clip:GetName()
+                    local currentName = getItemName(clip)
 
                     -- Skip if already has correct name
                     if currentName == filename then
                         results.skipped = results.skipped + 1
                     else
-                        local success = clip:SetName(filename)
+                        local success = setItemName(clip, filename)
                         if success then
                             results.success = results.success + 1
                         else
@@ -229,7 +274,7 @@ end
 local function makeClipRecord(clip, props)
     local filePath = props["File Path"] or ""
     return {
-        name = clip:GetName(),
+        name = getItemName(clip),
         clipItem = clip,
         filePath = filePath,
         extension = utils.getExtension(filePath),
@@ -393,7 +438,7 @@ local function getAllClipNames(mediaPool)
 
     local names = {}
     for _, clip in ipairs(clips) do
-        local name = clip:GetName()
+        local name = getItemName(clip)
         if name then
             names[name] = true
         end
@@ -884,7 +929,7 @@ local function applyChanges(previews, isCloneMode)
                     end
                 end
             else
-                success = preview.clipItem:SetName(preview.newName)
+                success = setItemName(preview.clipItem, preview.newName, preview.timeline)
                 if success then
                     -- Undo records only what was really renamed
                     local id = preview.clipItem:GetUniqueId()
@@ -1360,12 +1405,23 @@ local function main()
             if uid then clipsByUniqueId[uid] = clip end
         end
 
+        -- Below Resolve 20.2 a timeline is renamed through its Timeline object
+        -- (see setItemName), found with one lookup for the whole undo
+        local lookupTimeline = nil
+        local function timelineOf(clip)
+            if undoData.mode ~= "Timelines" or hasItemSetName(clip) then
+                return nil
+            end
+            lookupTimeline = lookupTimeline or utils.getTimelineLookup(project, nil, clip)
+            return lookupTimeline and lookupTimeline(clip)
+        end
+
         -- Only an item whose rename back was refused stays in the record, for
         -- another try (a timeline's old name can be taken in the meantime)
         local retry = {}
         for _, item in ipairs(undoData.items) do
             local clip = clipsByUniqueId[item.uniqueId]
-            local currentName = clip and clip:GetName()
+            local currentName = clip and getItemName(clip)
             if not clip then
                 failCount = failCount + 1
                 print(string.format("  FAILED: Item not found (%s)", item.originalName))
@@ -1376,7 +1432,7 @@ local function main()
                 -- Renamed again since the batch: the newer name is left alone
                 failCount = failCount + 1
                 print(string.format("  Skipped (renamed since): %s", currentName))
-            elseif clip:SetName(item.originalName) then
+            elseif setItemName(clip, item.originalName, timelineOf(clip)) then
                 restoredCount = restoredCount + 1
                 print(string.format("  Restored: %s -> %s", currentName, item.originalName))
             else
