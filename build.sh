@@ -242,7 +242,7 @@ generate_scripts_fragment() {
     local out_file="$1"
     local field="$2"
     shift 2
-    : > "$out_file"
+    : > "$out_file" || return 1
 
     local i=1
     while [ $# -gt 0 ]; do
@@ -251,7 +251,7 @@ generate_scripts_fragment() {
         local filename="$3"
         shift 3
 
-        cat >> "$out_file" <<FRAG
+        cat >> "$out_file" <<FRAG || return 1
     {
         name = "$(lua_escape "$name")",
         version = "$(lua_escape "$version")",
@@ -337,8 +337,7 @@ build_script() {
     echo "  Source: $source_path"
 
     # Create temp and dist directories
-    mkdir -p "$BUILD_TMP"
-    mkdir -p "$dist_path"
+    mkdir -p "$BUILD_TMP" "$dist_path" || return 1
 
     local bundled="$BUILD_TMP/bundled.lua"
     local minified="$BUILD_TMP/minified.lua"
@@ -367,8 +366,8 @@ build_script() {
         log_error "  Unexpected luabundler footer; update the entry tail-call fix"
         return 1
     fi
-    { sed '$d' "$bundled"; printf 'local __bundle_main = __bundle_require("__root")\nreturn __bundle_main\n'; } > "$bundled.notail"
-    mv "$bundled.notail" "$bundled"
+    { sed '$d' "$bundled" && printf 'local __bundle_main = __bundle_require("__root")\nreturn __bundle_main\n'; } > "$bundled.notail" || return 1
+    mv "$bundled.notail" "$bundled" || return 1
 
     # Step 2: Minify
     log_info "  Minifying..."
@@ -384,12 +383,15 @@ build_script() {
 
     # Step 3: Add header
     log_info "  Adding header..."
-    generate_header "$display_name" "$version" > "$with_header"
-    cat "$minified" >> "$with_header"
+    generate_header "$display_name" "$version" > "$with_header" || return 1
+    cat "$minified" >> "$with_header" || return 1
 
     # Step 4: Copy to dist
     local dist_script="$dist_path/$script_filename"
-    cp "$with_header" "$dist_script"
+    if ! cp "$with_header" "$dist_script"; then
+        log_error "  Could not write $dist_script"
+        return 1
+    fi
     local final_size
     final_size=$(wc -c < "$dist_script" | tr -d ' ')
     log_success "  Script: $dist_script ($final_size bytes)"
@@ -407,25 +409,29 @@ build_script() {
         -e "s|{{TOOL2_NAME}}|$(sed_escape "${TOOL_NAMES[1]}")|g" \
         -e "s|{{TOOL2_VERSION}}|$(sed_escape "${TOOL_VERSIONS[1]}")|g" \
         -e "s|{{TOOL2_FILENAME}}|$(sed_escape "${TOOL_NAMES[1]}.lua")|g" \
-        "$TEMPLATE" > "$installer_temp"
+        "$TEMPLATE" > "$installer_temp" || return 1
 
     # Generate the 1-entry SCRIPTS-table fragment, then embed it and the
     # payloads (the fragment pair must come first: it introduces the
     # {{SCRIPT1_CONTENT}} placeholder the next pair fills)
     local fragment="$BUILD_TMP/scripts_fragment.lua"
-    generate_scripts_fragment "$fragment" content "$display_name" "$version" "$install_filename"
+    generate_scripts_fragment "$fragment" content "$display_name" "$version" "$install_filename" || return 1
 
     # A single-script installer embeds its script whole: no shared ending
     local empty_tail="$BUILD_TMP/empty_tail.lua"
-    : > "$empty_tail"
+    : > "$empty_tail" || return 1
 
     local dist_installer="$dist_path/$installer_filename"
-    lua "$EMBED_TOOL" "$installer_temp" "$dist_installer" \
+    if ! lua "$EMBED_TOOL" "$installer_temp" "$dist_installer" \
         "raw:{{SCRIPTS_TABLE}}" "$fragment" \
         "{{SCRIPT1_CONTENT}}" "$dist_script" \
         "{{COMMON_TAIL}}" "$empty_tail" \
         "{{TOOL1_CONTENT}}" "${TOOL_FILES[0]}" \
-        "{{TOOL2_CONTENT}}" "${TOOL_FILES[1]}"
+        "{{TOOL2_CONTENT}}" "${TOOL_FILES[1]}"; then
+        log_error "  Installer embed failed"
+        rm -f "$dist_installer"
+        return 1
+    fi
 
     # The script the installer would write must equal the standalone build
     if ! lua "$SUITE_PAYLOAD_TOOL" verify "$dist_installer" "$dist_script"; then
@@ -504,8 +510,7 @@ build_suite() {
         fi
     done
 
-    mkdir -p "$BUILD_TMP"
-    mkdir -p "$suite_dist"
+    mkdir -p "$BUILD_TMP" "$suite_dist" || return 1
 
     # Generate the N-entry SCRIPTS-table fragment
     local fragment="$BUILD_TMP/suite_fragment.lua"
@@ -520,9 +525,9 @@ build_suite() {
     # embedded whole, exactly as in a single-script installer.
     local split_dir="$BUILD_TMP/suite_split"
     rm -rf "$split_dir"
-    mkdir -p "$split_dir"
+    mkdir -p "$split_dir" || return 1
     local empty_tail="$BUILD_TMP/empty_tail.lua"
-    : > "$empty_tail"
+    : > "$empty_tail" || return 1
 
     local payload_field="content"
     local payload_files=("${sorted_files[@]}")
@@ -543,7 +548,7 @@ build_suite() {
         return 1
     fi
 
-    generate_scripts_fragment "$fragment" "$payload_field" "${triplets[@]}"
+    generate_scripts_fragment "$fragment" "$payload_field" "${triplets[@]}" || return 1
 
     # Replace metadata placeholders
     local installer_temp="$BUILD_TMP/suite_installer_temp.lua"
@@ -556,7 +561,7 @@ build_suite() {
         -e "s|{{TOOL2_NAME}}|$(sed_escape "${TOOL_NAMES[1]}")|g" \
         -e "s|{{TOOL2_VERSION}}|$(sed_escape "${TOOL_VERSIONS[1]}")|g" \
         -e "s|{{TOOL2_FILENAME}}|$(sed_escape "${TOOL_NAMES[1]}.lua")|g" \
-        "$TEMPLATE" > "$installer_temp"
+        "$TEMPLATE" > "$installer_temp" || return 1
 
     # Embed the fragment first, then every payload it references
     local embed_args=("raw:{{SCRIPTS_TABLE}}" "$fragment")
@@ -567,16 +572,25 @@ build_suite() {
     embed_args+=("{{TOOL1_CONTENT}}" "${TOOL_FILES[0]}")
     embed_args+=("{{TOOL2_CONTENT}}" "${TOOL_FILES[1]}")
 
+    # Written in the temp folder and moved into dist only once it is verified,
+    # so dist never holds an installer that did not pass
     local dist_installer="$suite_dist/$installer_filename"
-    if ! lua "$EMBED_TOOL" "$installer_temp" "$dist_installer" "${embed_args[@]}"; then
+    local staged_installer="$BUILD_TMP/$installer_filename"
+    if ! lua "$EMBED_TOOL" "$installer_temp" "$staged_installer" "${embed_args[@]}"; then
         log_error "Suite installer embed failed"
+        rm -f "$staged_installer"
         return 1
     fi
 
     # Every script the installer would write must equal its standalone build
-    if ! lua "$SUITE_PAYLOAD_TOOL" verify "$dist_installer" "${sorted_files[@]}"; then
+    if ! lua "$SUITE_PAYLOAD_TOOL" verify "$staged_installer" "${sorted_files[@]}"; then
         log_error "Suite installer payload does not match the built scripts"
-        rm -f "$dist_installer"
+        rm -f "$staged_installer"
+        return 1
+    fi
+    if ! mv "$staged_installer" "$dist_installer" || [ ! -s "$dist_installer" ]; then
+        log_error "Suite installer could not be moved into $suite_dist"
+        rm -f "$staged_installer" "$dist_installer"
         return 1
     fi
 
@@ -599,17 +613,31 @@ echo "============================================================"
 echo "  EditorScripts Build Pipeline"
 echo "============================================================"
 
-check_dependencies
-
-# Build the utility tools once; every installer embeds them
-build_tools
-
 # Determine which scripts to build
 FILTER="${1:-}"
 BUILT=0
 FAILED=0
 TOTAL=0
 SUITE_FAILED=0
+SUITE_BUILD_FAILED=0
+
+# A full build replaces the all-in-one installer of this version. The old one
+# goes before the first step that can fail (the dependency check and the
+# tools included), so a build that stops anywhere cannot leave it behind
+# under the name of the release.
+SUITE_KEBAB=$(kebab_name "$SUITE_NAME")
+SUITE_INSTALLER="$DIST_DIR/$SUITE_KEBAB/$SUITE_KEBAB-v${SUITE_VERSION}-installer.lua"
+if [ -z "$FILTER" ]; then
+    rm -f "$SUITE_INSTALLER"
+fi
+
+# Start from an empty temp folder: nothing a stopped build left is reused
+cleanup
+
+check_dependencies
+
+# Build the utility tools once; every installer embeds them
+build_tools
 
 # Collect all source files from configured directories
 ALL_SOURCES=()
@@ -647,7 +675,10 @@ done
 # Generate the suite installer only on a clean full build: a filtered run has
 # just one fresh payload, and scavenging stale dist folders is fragile
 if [ -z "$FILTER" ] && [ "$SUITE_FAILED" -eq 0 ] && [ "${#SUITE_SCRIPT_NAMES[@]}" -gt 0 ]; then
-    build_suite || log_error "Suite installer build failed"
+    if ! build_suite; then
+        log_error "Suite installer build failed"
+        SUITE_BUILD_FAILED=1
+    fi
 elif [ -n "$FILTER" ] && [ "$TOTAL" -gt 0 ]; then
     log_info "Suite installer not regenerated (single-script build); run ./build.sh to refresh"
 elif [ "$SUITE_FAILED" -gt 0 ]; then
@@ -674,5 +705,21 @@ elif [ "$FAILED" -eq 0 ]; then
 else
     log_warn "Build complete: $BUILT/$TOTAL succeeded, $FAILED failed"
 fi
+# A full build of production scripts with no failure counted must have left
+# its installer in dist. The old one was removed at the start, so a file
+# there now is this build's, moved in after it passed verify.
+if [ -z "$FILTER" ] && [ "${#SUITE_SCRIPT_NAMES[@]}" -gt 0 ] && [ "$SUITE_FAILED" -eq 0 ] \
+    && [ "$SUITE_BUILD_FAILED" -eq 0 ] && [ ! -s "$SUITE_INSTALLER" ]; then
+    SUITE_BUILD_FAILED=1
+fi
+if [ "$SUITE_BUILD_FAILED" -gt 0 ]; then
+    log_error "The all-in-one installer was NOT built"
+fi
 echo "============================================================"
 echo ""
+
+# Exit status: a script that failed, an all-in-one installer that failed, or
+# nothing built at all (no sources, or a filter that matched none)
+if [ "$TOTAL" -eq 0 ] || [ "$FAILED" -gt 0 ] || [ "$SUITE_BUILD_FAILED" -gt 0 ]; then
+    exit 1
+fi
