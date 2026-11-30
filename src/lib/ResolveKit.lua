@@ -75,6 +75,7 @@ local ResolveKit = {}
 ResolveKit.initialize = Core.initialize
 ResolveKit.getResolveVersion = Core.getResolveVersion
 ResolveKit.resolveAtLeast = Core.resolveAtLeast
+ResolveKit.refreshProject = Core.refreshProject
 
 -- Wraps Core.initializeWithUI to surface failures on screen: console output
 -- is invisible when a script is launched from the Scripts menu, so a failed
@@ -244,6 +245,7 @@ ResolveKit.sanitizeFilename = FileSystem.sanitizeFilename
 ResolveKit.fileExists = FileSystem.fileExists
 ResolveKit.directoryExists = FileSystem.directoryExists
 ResolveKit.createDirectory = FileSystem.createDirectory
+ResolveKit.createNewDirectory = FileSystem.createNewDirectory
 ResolveKit.getFilename = FileSystem.getFilename
 ResolveKit.getExtension = FileSystem.getExtension
 ResolveKit.joinPath = FileSystem.joinPath

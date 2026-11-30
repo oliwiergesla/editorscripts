@@ -279,6 +279,23 @@ function Core.getMediaPool(project)
     return mediaPool, nil
 end
 
+-- Point a context at the project that is open now. A dialog stays open across
+-- a project switch, so a handler that works on the project calls this first
+-- and never relies on the project the script was started in.
+-- Returns: project, mediaPool or nil, error (ctx is then left as it was)
+function Core.refreshProject(ctx)
+    local project, err = Core.getCurrentProject(ctx and ctx.resolve)
+    if not project then
+        return nil, err
+    end
+    local mediaPool, poolErr = Core.getMediaPool(project)
+    if not mediaPool then
+        return nil, poolErr
+    end
+    ctx.project, ctx.mediaPool = project, mediaPool
+    return project, mediaPool
+end
+
 -- Initialize Resolve with full error checking
 -- minResolveVersion: optional version pin - either the script's SCRIPT_INFO
 -- table (its MIN_RESOLVE field is used) or a bare "major.minor" string;

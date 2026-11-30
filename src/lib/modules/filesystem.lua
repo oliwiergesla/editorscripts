@@ -22,6 +22,11 @@ local FileSystem = {}
 function FileSystem.sanitizeFilename(name)
     -- Replace illegal path characters with underscore
     local sanitized = name:gsub('[<>:"/\\|?*]', '_')
+    -- A name of dots only is no name: "." and ".." are the folder itself and
+    -- its parent, so a path built from one would leave the chosen folder
+    if not sanitized:find("[^%.]") then
+        sanitized = sanitized == "" and "_" or sanitized:gsub("%.", "_")
+    end
     return sanitized
 end
 
@@ -37,6 +42,16 @@ function FileSystem.createDirectory(path)
         return true
     end
     return bmd.createdir(path)
+end
+
+-- Create a directory that must not be there yet. Returns true only when THIS
+-- call made it: bmd.createdir reports false for a directory that exists, and
+-- here that is a refusal, where createDirectory takes it for success. Two
+-- runs that pick the same name can therefore never both be given the folder
+-- (macOS: three processes racing for 5000 names, each name went to one).
+-- Use it to claim a scratch folder.
+function FileSystem.createNewDirectory(path)
+    return bmd.createdir(path) == true
 end
 
 -- Check if directory exists using Fusion's native bmd.direxists()
@@ -103,13 +118,82 @@ local IS_WINDOWS = package.config:sub(1, 1) == "\\"
 -- distinctive enough never to be a file of the user's.
 local TEMP_SUFFIX = ".editorscripts-tmp"
 
+-- Where the no-ffi replacement on Windows keeps the old file for a moment
+local ASIDE_SUFFIX = ".editorscripts-old"
+
+-- Windows without ffi only: a replacement that could not be undone leaves the
+-- previous file under the aside name and nothing under its own. Put it back
+-- before the file is read or replaced again, so the last good copy is never
+-- passed over or written over.
+local function restoreAside(path)
+    if not IS_WINDOWS then
+        return
+    end
+    local aside = path .. ASIDE_SUFFIX
+    if not FileSystem.fileExists(path) and FileSystem.fileExists(aside) then
+        os.rename(aside, path)
+    end
+end
+
+-- Put tmp in path's place on Windows, where rename does not replace a file.
+-- The old file is never removed first: when the replacement fails it is
+-- still there, as it was. MoveFileExA does it in one step and is tried for a
+-- fifth of a second, because another program reading the file makes it fail.
+-- Returns: true, or false, or false and the path the old file is left under
+-- when it could not be put back
+local function replaceFileWindows(tmp, path)
+    local loaded, ffi = pcall(require, "ffi")  -- not require("ffi"): the bundler would look for a file
+    if loaded then
+        pcall(ffi.cdef, "int MoveFileExA(const char*, const char*, unsigned long);")
+        local called, moved = pcall(function()
+            for attempt = 1, 10 do
+                if ffi.C.MoveFileExA(tmp, path, 0x1 + 0x8) ~= 0 then  -- REPLACE_EXISTING, WRITE_THROUGH
+                    return true
+                end
+                if attempt < 10 and bmd and bmd.wait then
+                    bmd.wait(0.02)
+                end
+            end
+            return false
+        end)
+        if called then
+            return moved
+        end
+    end
+
+    -- No ffi: move the old file aside, and back when the new one cannot take
+    -- its place. path exists here, so an aside file left by an earlier call
+    -- is not the only copy of anything and can go.
+    local aside = path .. ASIDE_SUFFIX
+    os.remove(aside)
+    if not os.rename(path, aside) then
+        return false
+    end
+    if os.rename(tmp, path) then
+        os.remove(aside)
+        return true
+    end
+    for attempt = 1, 10 do
+        if os.rename(aside, path) then
+            return false
+        end
+        if attempt < 10 and bmd and bmd.wait then
+            bmd.wait(0.02)
+        end
+    end
+    -- The old file could not be put back. It stays under the aside name,
+    -- never removed: restoreAside puts it back on the next read or write, and
+    -- the caller's error names it.
+    return false, aside
+end
+
 -- Write a file through a temporary sibling and rename it into place, so a
 -- failed or interrupted write never leaves a damaged file under the final
 -- name. content is a string, or a function(file) that writes to the open file
 -- and returns true or nil, error. The write AND the final close must both
 -- succeed before the old file is replaced: close() flushes the last buffered
 -- bytes, so it can fail where write() reported success (full or disconnected
--- volume).
+-- volume). A replacement that fails leaves the old file as it was.
 -- Returns: true on success or nil, error
 function FileSystem.writeFileAtomic(path, content)
     -- Next to the destination, so the rename stays on one volume; created
@@ -130,12 +214,17 @@ function FileSystem.writeFileAtomic(path, content)
 
     local err
     if called and wrote and closed then
+        restoreAside(path)
         local renamed, renameErr = os.rename(tmp, path)
-        if not renamed and IS_WINDOWS and os.remove(path) then
+        if not renamed and IS_WINDOWS and FileSystem.fileExists(path) then
             -- Windows rename does not replace an existing file
-            renamed, renameErr = os.rename(tmp, path)
-            if not renamed then
-                return nil, "Could not replace " .. path .. "; its new contents are in " .. tmp
+            local leftAs
+            renamed, leftAs = replaceFileWindows(tmp, path)
+            renameErr = "Could not replace " .. path .. ": it may be open in another program"
+            if leftAs then
+                renameErr = "Could not replace " .. path .. ", and the previous file could not be put back."
+                    .. " It is kept as " .. leftAs .. " and is put back the next time the file is used"
+                    .. " (or rename it back by hand)"
             end
         end
         if renamed then
@@ -838,6 +927,7 @@ function FileSystem.readJSONFile(path)
         return nil, "No file path provided"
     end
 
+    restoreAside(path)
     local file = io.open(path, "r")
     if not file then
         return nil, "Could not open file: " .. path
@@ -1090,6 +1180,7 @@ function FileSystem.loadSettings()
         return {}, nil
     end
 
+    restoreAside(userPath)
     local userFile = io.open(userPath, "r")
     if not userFile then
         return {}, nil
