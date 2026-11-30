@@ -25,6 +25,7 @@ Created by [Oliwier Gesla](https://oliwiergesla.com.au).
 - **[Renamer](docs/renamer.md)** — Batch rename timelines and clips.
 - **[Script Launcher](docs/script_launcher.md)** — Launch any Resolve script from a Stream Deck.
 - **[Settings Sync](docs/settings_sync.md)** — Copy timeline settings from one timeline to many.
+- **[Time Tracker](docs/time_tracker.md)** — Log the hours you spend on each project, automatically.
 - **[Version Up](docs/version_up.md)** — Duplicate timelines with an incremented version number.
 
 <img src="assets/EditorScripts_Installer.png" alt="EditorScripts" width="100%">
