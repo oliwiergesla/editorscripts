@@ -179,12 +179,15 @@ local function buildMacPlatform(scriptPath)
                     .. " - do not edit; rerun the script from Resolve's menu to regenerate.",
                 'export LUA_PATH="/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Modules/Lua/?.lua;;"',
                 "export EDITORSCRIPTS_CLI=1",
-                string.format('exec "%s" "%s" "$@" >/dev/null 2>&1', FUSCRIPT_MAC, targetScriptPath),
+                -- Single-quoted (shellQuote): inside double quotes the shell
+                -- would still expand $, backticks and backslashes in a path
+                string.format('exec %s %s "$@" >/dev/null 2>&1',
+                    utils.shellQuote(FUSCRIPT_MAC), utils.shellQuote(targetScriptPath)),
                 "",
             }, "\n")
         end,
         makeExecutable = function(path)
-            os.execute(string.format('chmod +x "%s"', path))
+            os.execute("chmod +x " .. utils.shellQuote(path))
         end,
     }
 end
@@ -1234,13 +1237,21 @@ local function runSetupUI(ctx)
             return
         end
 
-        local timeline = ctx.project:GetCurrentTimeline()
+        -- The window stays open across a project switch: test in the
+        -- project that is open now
+        local project, projectErr = utils.refreshProject(ctx)
+        if not project then
+            utils.printError(projectErr or "No project is open")
+            return
+        end
+
+        local timeline = project:GetCurrentTimeline()
         if not timeline then
             utils.printError("No timeline is currently open.")
             return
         end
 
-        local result, err = toggleNode(ctx.resolve, ctx.project, timeline, parsed)
+        local result, err = toggleNode(ctx.resolve, project, timeline, parsed)
         if not result then
             utils.printError(err)
             return

@@ -222,12 +222,15 @@ local function buildMacPlatform(scriptPath)
                     .. " - do not edit; rerun the script from Resolve's menu to regenerate.",
                 'export LUA_PATH="/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Modules/Lua/?.lua;;"',
                 "export EDITORSCRIPTS_CLI=1",
-                string.format('exec "%s" "%s" "$@" >/dev/null 2>&1', FUSCRIPT_MAC, targetScriptPath),
+                -- Single-quoted (shellQuote): inside double quotes the shell
+                -- would still expand $, backticks and backslashes in a path
+                string.format('exec %s %s "$@" >/dev/null 2>&1',
+                    utils.shellQuote(FUSCRIPT_MAC), utils.shellQuote(targetScriptPath)),
                 "",
             }, "\n")
         end,
         makeExecutable = function(path)
-            os.execute(string.format('chmod +x "%s"', path))
+            os.execute("chmod +x " .. utils.shellQuote(path))
         end,
         -- Start the target in its own fuscript process; nohup + & so this
         -- short-lived resolver can exit while the target keeps running.
@@ -240,13 +243,17 @@ local function buildMacPlatform(scriptPath)
             for _, value in ipairs(targetArgs or {}) do
                 quoted[#quoted + 1] = " " .. utils.shellQuote(value)
             end
-            local code = os.execute(string.format('nohup "%s" "%s"%s > "%s" 2>&1 &',
-                FUSCRIPT_MAC, targetPath, table.concat(quoted), targetLogPath))
+            -- targetPath is whatever a script in the Scripts folder is
+            -- called, so every path is single-quoted like the arguments
+            local code = os.execute(string.format('nohup %s %s%s > %s 2>&1 &',
+                utils.shellQuote(FUSCRIPT_MAC), utils.shellQuote(targetPath),
+                table.concat(quoted), utils.shellQuote(targetLogPath)))
             return execSucceeded(code)
         end,
         -- Run the installed launcher exactly as a Stream Deck press would
         runLauncher = function(launcherPath, slug)
-            os.execute(string.format('"%s" %s > /dev/null 2>&1 &', launcherPath, slug))
+            os.execute(string.format('%s %s > /dev/null 2>&1 &',
+                utils.shellQuote(launcherPath), utils.shellQuote(slug)))
         end,
     }
 end
