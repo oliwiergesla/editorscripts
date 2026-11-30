@@ -1,3 +1,5 @@
+<img src="../assets/EditorScripts_TimeTracker.png" alt="Time Tracker" width="100%">
+
 # Time Tracker
 
 Time Tracker records how long you spend on each DaVinci Resolve project. It runs in the background and saves your hours on your computer.
