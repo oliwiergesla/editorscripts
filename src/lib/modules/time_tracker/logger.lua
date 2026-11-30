@@ -1091,6 +1091,17 @@ local function runLogger(P)
     local carried = { page = "", project = "", timeline = nil, rendering = false }
     local tracking = false          -- true while a real project is being logged
     local quietUntil = 0            -- no API calls before this time
+
+    -- Windows, as Resolve launches: Resolve starts its script server and
+    -- joins it half a second later. A script that asks that server for
+    -- Resolve in between is told there is none, and the server, left with
+    -- nobody, quits. Resolve then stands still for 10 s, ends the oldest
+    -- fuscript process it finds (this logger) and starts a second server.
+    -- Seen live, and in Resolve's own log as "Terminating old script server".
+    -- So the logger that launch started asks nothing until that is long over.
+    if WIN and WIN.startedByResolve() then
+        quietUntil = startT + CONFIG.LAUNCH_QUIET_S
+    end
     local apiUp, everSampledApi, lastFlushError = nil, false, nil
     local pollCount = 0
 
@@ -1228,6 +1239,9 @@ local function runLogger(P)
 
     log.write(string.format("%s v%s logger started, session %s, log folder: %s",
         Core.SCRIPT_INFO.NAME, Core.SCRIPT_INFO.VERSION, session, Core.logDir(settings)))
+    if quietUntil > 0 then
+        log.write("Started as Resolve launches; no script calls for " .. CONFIG.LAUNCH_QUIET_S .. " s")
+    end
 
     while true do
         -- Paused by the window while it changes rows in the daily files:

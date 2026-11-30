@@ -66,6 +66,7 @@ local CONFIG = {
     GAP_S = 120,                    -- unexplained hole between polls: credit nothing
     WAKE_INPUT_SLACK_S = 2,         -- input this close before a wake counts as "since the wake"
     QUIET_S = 15,                   -- no API calls this long after a project closes or a quit begins
+    LAUNCH_QUIET_S = 15,            -- Windows: nor this long after Resolve's launch started the logger (see runLogger)
     HEARTBEAT_FRESH_S = 20,         -- heartbeat younger than this = logger alive
     HUNG_AFTER_S = 90,              -- heartbeat older than this = kill before respawn
     PAUSE_EXPIRES_S = 120,          -- a pause older than this, with no window at work on the files, was left by one that died
@@ -678,6 +679,33 @@ if detectOS() == "windows" then
             end
             local handle = C.OpenProcess(0x00100000, 0, found)   -- SYNCHRONIZE: enough to see it end
             return found, handle ~= nil and handle or nil
+        end
+
+        -- Whether Resolve.exe itself started this process. True of the
+        -- logger the startup hook starts as Resolve launches, where the hook
+        -- runs inside Resolve; a hook that runs with a script starts the
+        -- logger from that script's own process.
+        function WIN.startedByResolve()
+            local snapshot = C.CreateToolhelp32Snapshot(2, 0)    -- TH32CS_SNAPPROCESS
+            if snapshot == nil or tonumber(ffi.cast("intptr_t", snapshot)) == -1 then
+                return false
+            end
+            local entry = ffi.new("TT_PROCESSENTRY32")
+            entry.dwSize = ffi.sizeof(entry)
+            local mine, parent, resolves = WIN.pid(), nil, {}
+            local more = C.Process32First(snapshot, entry)
+            while more ~= 0 do
+                local pid = tonumber(entry.th32ProcessID)
+                if pid == mine then
+                    parent = tonumber(entry.th32ParentProcessID)
+                end
+                if ffi.string(entry.szExeFile):lower() == "resolve.exe" then
+                    resolves[pid] = true
+                end
+                more = C.Process32Next(snapshot, entry)
+            end
+            C.CloseHandle(snapshot)
+            return parent ~= nil and resolves[parent] == true
         end
 
         local resolvePid, resolveHandle, lastFront = nil, nil, nil
