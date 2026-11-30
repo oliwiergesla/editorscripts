@@ -1073,17 +1073,22 @@ end
 
 -- A small element of a set size, for a row that is higher than it. A row
 -- puts such an element at its top, so it is held in the middle by a gap of
--- equal pull above and below. The fixed gap sets it one pixel lower than
--- that, level with the middle of the small letters beside it.
-local function midRow(ui, element)
-    return ui:VGroup{
-        Weight = 0,
-        Spacing = 0,
-        ui:VGap(0, 1),
-        ui:VGap(2),
-        element,
-        ui:VGap(0, 1),
-    }
+-- equal pull above and below. A fixed gap above it sets it one pixel lower
+-- than that, level with the middle of the small letters beside it. With
+-- raised the gap goes below it instead and sets it one pixel higher: an
+-- element as high as a capital letter (9 px beside 12 px text) then stands
+-- on the line the letters stand on and ends where the capitals end.
+local function midRow(ui, element, raised)
+    local column = { Weight = 0, Spacing = 0, ui:VGap(0, 1) }
+    if not raised then
+        column[#column + 1] = ui:VGap(2)
+    end
+    column[#column + 1] = element
+    if raised then
+        column[#column + 1] = ui:VGap(2)
+    end
+    column[#column + 1] = ui:VGap(0, 1)
+    return ui:VGroup(column)
 end
 
 -- A button of a set size. pixelSize is for a button whose text is one small
@@ -1169,7 +1174,7 @@ local function legendRow(ui)
                 MinimumSize = {LEGEND_SQUARE, LEGEND_SQUARE},
                 MaximumSize = {LEGEND_SQUARE, LEGEND_SQUARE},
                 StyleSheet = "background-color: " .. color .. ";",
-            }),
+            }, true),
             ui:HGap(LEGEND_SQUARE_GAP),
             ui:Label{
                 ID = "LegendText" .. index,
