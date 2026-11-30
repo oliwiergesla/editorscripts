@@ -410,13 +410,25 @@ if not ctx then
     return
 end
 
-local project = ctx.project
-local mediaPool = ctx.mediaPool
 local ui = ctx.ui
 local dispatcher = ctx.dispatcher
 
 utils.printSuccess("Connected to DaVinci Resolve")
-utils.printSuccess("Project: " .. project:GetName())
+utils.printSuccess("Project: " .. ctx.project:GetName())
+
+-- The window stays open across a project switch: every action works on the
+-- project that is open now, never on the one the script was started in.
+-- Returns: project, mediaPool, or nil after saying on screen that none is open
+local function openProject()
+    local project, mediaPool = utils.refreshProject(ctx)
+    if not project then
+        utils.printError(mediaPool or "No project is open")
+        utils.showErrorDialog(ui, dispatcher,
+            "No project is open.\nOpen a project and try again.", "No Project Open")
+        return nil
+    end
+    return project, mediaPool
+end
 
 local operationNames = {
     [CONFIG.MODES.CLEAR] = "Clear In/Out Points",
@@ -434,6 +446,11 @@ local function runOperation(selectedMode)
 
     print()
     utils.printSection(string.upper(operationName))
+
+    local project, mediaPool = openProject()
+    if not project then
+        return
+    end
 
     -- Check selection directly in handler (dialogs only work from here)
     local selectedTimelines = utils.requireSelectedTimelines(project, mediaPool, ui, dispatcher)
