@@ -7,7 +7,7 @@ Time Tracker records how long you spend on each DaVinci Resolve project. It runs
 ## Installation Guide
 
 1. Download the EditorScripts 1.2 or later installer (the file ending in `-installer.lua`).
-2. Open a project in **DaVinci Resolve Studio 21 or later** and drag the file onto the **Fusion** page.
+2. Open a project in **DaVinci Resolve Studio 20 or later** and drag the file onto the **Fusion** page.
 3. Click **Install**, or choose **Custom Installation** to install just Time Tracker.
 
 If you already have Time Tracker, run the new installer and restart Resolve to finish updating.
@@ -57,7 +57,7 @@ Open a project, then close and reopen the Time Tracker window to refresh your ho
 
 ## Compatibility
 
-DaVinci Resolve Studio 21 or later on macOS and Windows.
+DaVinci Resolve Studio 20 or later on macOS and Windows.
 
 ## License
 

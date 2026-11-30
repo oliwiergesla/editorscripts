@@ -1,7 +1,7 @@
 local SCRIPT_INFO = {
     NAME = "Time Tracker",
     VERSION = "1.0.0",
-    MIN_RESOLVE = "21.0",
+    MIN_RESOLVE = "20.0",
 }
 
 -- SPDX-License-Identifier: GPL-3.0-only
