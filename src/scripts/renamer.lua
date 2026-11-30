@@ -1493,7 +1493,13 @@ local function main()
     end
     local _, _, launchProjectId = currentProject()
     undoData = loadUndoData(launchProjectId)
-    if undoData and undoData.mode == currentMode then
+    if undoData and (undoData.mode == "Clips" or undoData.mode == "Timelines") then
+        -- A record found at launch was left by a crash. The window opens in
+        -- the mode it was made in, so that it can be undone: opening in the
+        -- other mode would discard it, as a mode switch does.
+        if undoData.mode ~= currentMode then
+            switchMode(undoData.mode)
+        end
         setUndoVisible(true)
     else
         discardUndo()
